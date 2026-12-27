@@ -14,12 +14,15 @@
     "web": "expo start --web --localhost --port 8081",
     "ios": "expo start --ios",
     "android": "expo start --android",
-    "build:web": "expo export --platform web --output-dir dist",
+    "build:web": "expo export --platform web --output-dir dist --max-workers 3 && node scripts/offline.mjs",
     "desktop": "node scripts/desktop.mjs",
     "desktop:pack": "node scripts/desktop-pack.mjs",
     "icons": "node scripts/generate-icons.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "serve": "node scripts/serve.mjs",
+    "build:mobile": "expo export --platform ios --platform android --output-dir build/mobile --max-workers 3",
+    "test:ui": "node --test tests/web.test.mjs"
   },
   "dependencies": {
     "@expo-google-fonts/inter": "^0.4.3",
@@ -45,6 +48,7 @@
     "electron-builder": "^26.18.0",
     "fake-indexeddb": "^6.2.9",
     "playwright": "^1.66.1",
+    "serve-static": "^2.2.1",
     "tsx": "^4.23.16",
     "typescript": "^5.9.3"
   },
