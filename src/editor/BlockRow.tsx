@@ -252,6 +252,17 @@ export function GrowingInput({ inputRef, style, value, placeholder, ...rest }: G
   return <TextInput ref={inputRef} {...common} style={[bareInput, style]} />;
 }
 
+/** Measure the active character in GrowingInput's web mirror, including wrapped lines. */
+export function webLineBottom(input: TextInput, offset: number) {
+  const textarea = input as unknown as HTMLTextAreaElement;
+  const text = textarea.previousElementSibling?.firstChild;
+  if (text?.nodeType !== Node.TEXT_NODE || offset >= (text.textContent?.length ?? 0)) return textarea.getBoundingClientRect().bottom;
+  const range = document.createRange();
+  range.setStart(text, offset);
+  range.setEnd(text, offset + 1);
+  return range.getBoundingClientRect().bottom;
+}
+
 const BlockInput = memo(function BlockInput({ id, api, value, placeholder, style }: InputProps) {
   return (
     <GrowingInput

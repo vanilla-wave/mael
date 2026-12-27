@@ -165,7 +165,7 @@ export function BlockSheet({ visible, blockType, canUndo, canRedo, onPick, onUnd
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
       <Pressable style={styles.backdrop} onPress={onClose} accessibilityLabel="Закрыть" />
       <View style={styles.sheet} pointerEvents="box-none">
-        <View style={[styles.sheetCard, shadow]}>
+        <ScrollView style={[styles.sheetCard, shadow]} contentContainerStyle={styles.sheetContent}>
           <View style={styles.grabber} />
           <Text style={styles.sheetHeading}>Превратить в</Text>
           <View style={styles.grid}>
@@ -228,7 +228,7 @@ export function BlockSheet({ visible, blockType, canUndo, canRedo, onPick, onUnd
               </Pressable>
             </View>
           </View>
-        </View>
+        </ScrollView>
       </View>
     </Modal>
   );
@@ -291,9 +291,12 @@ const styles = StyleSheet.create({
   backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: colors.backdrop },
   sheet: { flex: 1, justifyContent: 'flex-end' },
   sheetCard: {
+    flexGrow: 0,
     backgroundColor: colors.menu,
     borderTopLeftRadius: 18,
     borderTopRightRadius: 18,
+  },
+  sheetContent: {
     paddingHorizontal: 12,
     paddingBottom: 34,
     paddingTop: 8,

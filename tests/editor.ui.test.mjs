@@ -71,3 +71,28 @@ test('checkbox history survives losing text focus, Escape keeps slash text edita
   await keys.type(' list');
   assert.deepEqual(await values(), ['', 'task', '/todo list']);
 });
+
+test('phone touch commands remain reachable in a long paragraph and at the end of a long note', async t => {
+  const { page, keys, values } = await newNote(t, true);
+  await keys.press('Enter');
+  const paragraph = 'word '.repeat(240);
+  await keys.insertText(paragraph);
+  await keys.type('/');
+  const command = name => page.getByRole('menuitem', { name, exact: true });
+  const first = await command('Текст').boundingBox();
+  assert(first.y > 0 && first.y + first.height <= page.viewportSize().height);
+  await command('Задача').tap();
+  await page.getByRole('checkbox').tap();
+  assert.equal(await page.getByRole('checkbox').getAttribute('aria-checked'), 'true');
+  await page.locator('textarea').last().press('Control+End');
+  await keys.press('Enter');
+  await keys.press('Enter');
+  const lines = Array.from({ length: 250 }, (_, i) => 'line ' + i);
+  await keys.insertText(lines.join('\n'));
+  await keys.type('!');
+  await page.getByLabel('Действия с блоком').tap();
+  await command('Дублировать').tap();
+  assert.deepEqual(await values(), ['', paragraph, ...lines.slice(0, -1), 'line 249!', 'line 249!']);
+  await keys.press('Control+z');
+  assert.deepEqual((await values()).slice(-2), ['line 248', 'line 249!']);
+});

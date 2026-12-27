@@ -10,7 +10,7 @@ import {
   type TextInputKeyPressEventData,
 } from 'react-native';
 import type { Block, Note } from '../core';
-import { BlockRow, GrowingInput, type RowApi, type Selection } from './BlockRow';
+import { BlockRow, GrowingInput, webLineBottom, type RowApi, type Selection } from './BlockRow';
 import { BlockSheet, CommandMenu } from './Menu';
 import {
   COMMANDS,
@@ -121,6 +121,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   const [hoverId, setHoverId] = useState<string | null>(null);
 
   const [slash, setSlashState] = useState<Slash | null>(null);
+  const slashMenu = useRef<View | null>(null);
   const slashRef = useRef<Slash | null>(null);
   const [slashIndex, setSlashIndexState] = useState(0);
   const slashIndexRef = useRef(0);
@@ -140,6 +141,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   const rows = useRef(new Map<string, View>());
   const selections = useRef(new Map<string, Selection>());
   const layouts = useRef(new Map<string, { y: number; height: number }>());
+  const focusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingFocus = useRef<Focus | null>(null);
   const softBreak = useRef(false);
   const [focusTick, bumpFocus] = useReducer((x: number) => x + 1, 0);
@@ -203,14 +205,14 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     } else {
       const native = input as TextInput & { setSelection?: (s: number, e: number) => void };
       native.setSelection?.(start, end);
-      requestAnimationFrame(() => native.setSelection?.(start, end));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const requestFocus = useCallback((f: Focus, delay = 0) => {
+    if (focusTimer.current) clearTimeout(focusTimer.current);
     if (delay) {
-      setTimeout(() => applyFocus(f), delay);
+      focusTimer.current = setTimeout(() => applyFocus(f), delay);
       return;
     }
     pendingFocus.current = f;
@@ -298,13 +300,13 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
 
   useEffect(() => {
     if (!autoFocus) return;
-    const t = setTimeout(() => applyFocus({ id: TITLE, caret: END }), isWeb ? 0 : 60);
-    return () => clearTimeout(t);
+    requestFocus({ id: TITLE, caret: END }, isWeb ? 0 : 60);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => () => {
     if (blurTimer.current) clearTimeout(blurTimer.current);
+    if (focusTimer.current) clearTimeout(focusTimer.current);
   }, []);
 
   // ----- operations -------------------------------------------------------------
@@ -556,8 +558,8 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     if (!isWeb) {
       if (event.nativeEvent.key === 'Backspace') {
         const block = find(id);
-        const sel = selections.current.get(id) ?? { start: 0, end: 0 };
-        if (block && (block.text === '' || (sel.start === 0 && sel.end === 0))) backspace(id);
+        const sel = selections.current.get(id);
+        if (block && (block.text === '' || (sel?.start === 0 && sel.end === 0))) backspace(id);
       }
       return;
     }
@@ -702,6 +704,20 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     }
   };
 
+  useLayoutEffect(() => {
+    if (!isWeb || !slash || !slashMenu.current) return;
+    const input = inputs.current.get(slash.id);
+    const row = rows.current.get(slash.id) as unknown as HTMLElement;
+    if (!input || !row) return;
+    const bottom = webLineBottom(input, slash.start + slash.query.length);
+    const popover = slashMenu.current as unknown as HTMLElement;
+    popover.style.top = (bottom - row.getBoundingClientRect().top + 6) + 'px';
+    // Show the full menu when it fits alongside the current line and page toolbar.
+    if (!slash.query && popover.offsetHeight + 120 <= (window.visualViewport?.height ?? window.innerHeight)) {
+      popover.scrollIntoView({ block: 'nearest' });
+    }
+  }, [slash, metrics]);
+
   // ----- web: block menu keyboard + outside click ------------------------------
 
   useEffect(() => {
@@ -765,6 +781,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
         }
       },
       focus: (id) => {
+        if (focusTimer.current) clearTimeout(focusTimer.current);
         if (blurTimer.current) clearTimeout(blurTimer.current);
         focusedRef.current = id;
         setFocusedId(id);
@@ -878,6 +895,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
           if (slash && slash.id === block.id) {
             overlay = (
               <CommandMenu
+                menuRef={slashMenu}
                 commands={slashCommands}
                 selected={slashIndex}
                 onSelect={setSlashIndex}
