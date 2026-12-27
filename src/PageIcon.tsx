@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { Image, type ImageSourcePropType } from 'react-native';
-import { FileText } from 'lucide-react-native';
+import { FileText } from './icons';
 
 // Locally bundled Microsoft Fluent Emoji (MIT). See assets/icons/LICENSE.
 const sources: Record<string, ImageSourcePropType> = {

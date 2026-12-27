@@ -23,11 +23,7 @@ export function run(cmd, args, opts = {}) {
   });
 }
 
-// Статический экспорт веб-версии в dist/ для десктопа. В отличие от npm run build:web
-// без PWA-обвязки (service worker): Electron и так отдаёт файлы локально.
+// Refresh the offline web build too. Registration is disabled under Electron.
 export function buildWeb() {
-  console.log('› Сборка веб-версии (expo export) в dist/ …');
-  return run(bin('expo'), ['export', '--platform', 'web', '--output-dir', 'dist', '--max-workers', '3'], {
-    env: { CI: '1' },
-  });
+  return run(process.execPath, [process.env.npm_execpath, 'run', 'build:web'], { env: { CI: '1' }, shell: false });
 }

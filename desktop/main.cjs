@@ -6,7 +6,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { Readable } = require('node:stream');
-const { app, BrowserWindow, Menu, protocol, session, shell, nativeTheme } = require('electron');
+const { app, BrowserWindow, Menu, protocol, session, shell } = require('electron');
 
 const SCHEME = 'listy';
 const HOST = 'app';
@@ -191,7 +191,7 @@ function createWindow() {
     minWidth: 360,
     minHeight: 480,
     show: false,
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#17181b' : '#ffffff',
+    backgroundColor: '#ffffff',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     autoHideMenuBar: process.platform !== 'darwin',
     webPreferences: {

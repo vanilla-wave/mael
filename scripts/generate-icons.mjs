@@ -74,6 +74,8 @@ const outputs = [
   ['assets/icon-monochrome.png', 1024, { shape: 'none', scale: 0.66, mono: true }], // Android themed
   ['assets/icon-splash.png', 1024, { shape: 'none', scale: 1.1 }], // заставка на синем фоне
   ['public/icon-256.png', 256, { shape: 'rounded' }],
+  ['public/icon-192.png', 192, { shape: 'square' }],
+  ['public/icon-512.png', 512, { shape: 'square' }],
   ['public/icon-180.png', 180, { shape: 'square' }],
   ['desktop/icon.png', 512, { shape: 'rounded' }],
 ];
