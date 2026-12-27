@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Platform, type View } from 'react-native';
-import type { Store } from '../core';
-import { dropAt, type DropPosition } from './drop';
+import { Platform } from 'react-native';
+import type { Ui } from './context';
+import { dropAt, moveWithUndo, type DropPosition } from './drop';
 
 const MIME = 'application/x-listy-note';
 /** The note being dragged in this window; drags from elsewhere never carry it. */
@@ -9,13 +9,9 @@ let dragging: string | null = null;
 
 /**
  * Native HTML drag and drop for a sidebar tree row (web only; a no-op elsewhere or when disabled).
- * Attach `ref` to the row; `position` is where a drop onto it would land, for an indicator.
+ * Returns where a drop onto this row would land, for an indicator.
  */
-export default function useTreeDrag(id: string, enabled: boolean, store: Store): {
-  ref: React.Ref<View>;
-  position: DropPosition | null;
-} {
-  const [node, setNode] = useState<HTMLElement | null>(null);
+export default function useTreeDrag(id: string, enabled: boolean, ui: Ui, node: HTMLElement | null) {
   const [position, setPosition] = useState<DropPosition | null>(null);
 
   useEffect(() => {
@@ -23,7 +19,7 @@ export default function useTreeDrag(id: string, enabled: boolean, store: Store):
     const ours = (e: DragEvent) => dragging !== null && !!e.dataTransfer?.types.includes(MIME);
     const target = (e: DragEvent) => {
       const rect = node.getBoundingClientRect();
-      return dragging === null ? null : dropAt(store.getSnapshot(), dragging, id, e.clientY - rect.top, rect.height);
+      return dragging === null ? null : dropAt(ui.store.getSnapshot(), dragging, id, e.clientY - rect.top, rect.height);
     };
 
     const onStart = (e: DragEvent) => {
@@ -52,7 +48,7 @@ export default function useTreeDrag(id: string, enabled: boolean, store: Store):
       if (!drop || from === null || e.dataTransfer?.getData(MIME) !== from) return;
       e.preventDefault();
       dragging = null;
-      store.move(from, drop.move.parentId, drop.move.beforeId);
+      moveWithUndo(ui, from, drop.move);
     };
 
     node.draggable = true;
@@ -65,8 +61,7 @@ export default function useTreeDrag(id: string, enabled: boolean, store: Store):
       node.draggable = false;
       setPosition(null);
     };
-  }, [node, id, enabled, store]);
+  }, [node, id, enabled, ui]);
 
-  // On web the ref receives the row's DOM element.
-  return { ref: enabled ? setNode as unknown as React.Ref<View> : null, position };
+  return position;
 }

@@ -1,41 +1,66 @@
-import { memo, useCallback, useState } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Image, Platform, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { ImagePlus, Sticker, Trash } from '../icons';
-import { children, type Note } from '../core';
+import { children, type Note, type Store } from '../core';
 import Editor from '../editor';
 import PageIcon from '../PageIcon';
 import { covers } from '../art';
 import ErrorBoundary from './ErrorBoundary';
 import { useNavigationSnapshot, useSnapshot, useUi } from './context';
 import { Button, Kbd, Tap } from './primitives';
-import { color, font, isWeb, metrics, modKey, text, untitled } from './theme';
-import { head } from './tree';
+import { color, font, isWeb, metrics, newNoteShortcut, text, untitled } from './theme';
+import { head, pathLabel } from './tree';
+import { confirmPurge } from './overlays/Trash';
 
-type Props = { freshId: string | null; insetBottom: number };
+// Reading positions are session-only and independent for each open notebook.
+const readingPositions = new WeakMap<Store, Map<string, number>>();
+
+type Target = { noteId: string; id: string; start: number; end: number };
+type Props = { target: Target | null; freshId: string | null; insetBottom: number };
 
 /** The white canvas: the selected note, a trashed note notice, or the empty state. */
-export default memo(function Page({ freshId, insetBottom }: Props) {
+export default memo(function Page({ target, freshId, insetBottom }: Props) {
   const state = useSnapshot((s) => {
     const id = s.selectedId;
     if (!id || !Object.prototype.hasOwnProperty.call(s.notes, id)) return 'none';
     return s.notes[id].deletedAt === null ? `live:${id}` : `trash:${id}`;
   });
-  if (state === 'none') return <Nothing />;
+  const { store } = useUi();
   const id = state.slice(state.indexOf(':') + 1);
+  if (state === 'none') return <Nothing />;
   if (state.startsWith('trash:')) return <Trashed id={id} />;
-  return <Document key={id} id={id} autoFocus={freshId === id} insetBottom={insetBottom} />;
+  return <Document key={store.editorKey(id)} target={target?.noteId === id ? target : null} id={id} autoFocus={freshId === id} insetBottom={insetBottom} />;
 });
 
-function Document({ id, autoFocus, insetBottom }: { id: string; autoFocus: boolean; insetBottom: number }) {
+function Document({ id, autoFocus, insetBottom, target }: { target: Target | null; id: string; autoFocus: boolean; insetBottom: number }) {
   const ui = useUi();
   const note = useSnapshot((s) => s.notes[id]);
   const { width, height } = useWindowDimensions();
   const [hovered, setHovered] = useState(false);
   const onChange = useCallback(
-    (patch: Partial<Pick<Note, 'title' | 'blocks'>>) =>
-      ui.attempt(() => ui.store.update(id, patch), 'Не удалось применить изменение'),
+    (patch: Partial<Pick<Note, 'title' | 'blocks'>>, base?: Pick<Note, 'title' | 'blocks'>) =>
+      ui.attempt(() => ui.store.update(id, patch, base), 'Не удалось применить изменение'),
     [ui, id],
   );
+
+  const scroll = useRef<ScrollView>(null);
+  const [positions] = useState(() => {
+    let map = readingPositions.get(ui.store);
+    if (!map) readingPositions.set(ui.store, (map = new Map()));
+    return map;
+  });
+  const key = ui.store.editorKey(id);
+  const [savedY] = useState(() => target ? 0 : positions.get(key) ?? 0);
+  useLayoutEffect(() => {
+    if (savedY) scroll.current?.scrollTo({ y: savedY, animated: false });
+    const element = isWeb ? scroll.current?.getScrollableNode() as HTMLElement | undefined : undefined;
+    if (!element) return;
+    // RN Web sends a trailing scroll event with a zero offset after unmount.
+    // Capture the live element instead, before the incoming page changes layout.
+    const remember = () => positions.set(key, element.scrollTop);
+    element.addEventListener('scroll', remember, { passive: true });
+    return () => element.removeEventListener('scroll', remember);
+  }, [key, positions, savedY]);
 
   if (!note) return null;
   const compact = ui.compact;
@@ -49,6 +74,10 @@ function Document({ id, autoFocus, insetBottom }: { id: string; autoFocus: boole
 
   return (
     <ScrollView
+      ref={scroll}
+      contentOffset={{ x: 0, y: savedY }}
+      onScroll={isWeb ? undefined : event => positions.set(key, event.nativeEvent.contentOffset.y)}
+      scrollEventThrottle={48}
       style={styles.flex}
       contentContainerStyle={{ paddingBottom: 140 + insetBottom }}
       keyboardShouldPersistTaps="handled"
@@ -89,7 +118,7 @@ function Document({ id, autoFocus, insetBottom }: { id: string; autoFocus: boole
           </View>
           <View style={{ marginTop: note.icon ? (compact ? 14 : 18) : 0 }}>
             <ErrorBoundary title="Не удалось показать заметку">
-              <Editor key={id} note={note} onChange={onChange} compact={compact} autoFocus={autoFocus} />
+              <Editor reveal={target} note={note} onChange={onChange} compact={compact} autoFocus={autoFocus} />
             </ErrorBoundary>
           </View>
           <ChildLinks id={id} />
@@ -106,6 +135,7 @@ const Cover = memo(function Cover({ id, cover, height, hoverable }: { id: string
     <View
       style={[styles.cover, { height }]}
       onPointerEnter={hoverable ? () => setHovered(true) : undefined}
+      onPointerMove={hoverable && !hovered ? () => setHovered(true) : undefined}
       onPointerLeave={hoverable ? () => setHovered(false) : undefined}
     >
       <Image source={covers[cover]} style={styles.coverImage} resizeMode="cover" accessibilityIgnoresInvertColors />
@@ -172,20 +202,16 @@ function CoverButton({ label, onPress }: { label: string; onPress: () => void })
 
 function Trashed({ id }: { id: string }) {
   const ui = useUi();
-  const title = useSnapshot((s) => s.notes[id]?.title ?? '');
-  const purge = () =>
-    ui.open({
-      type: 'confirm',
-      title: 'Удалить навсегда?',
-      message: `«${title || untitled}» и все вложенные заметки будут удалены без возможности восстановления.`,
-      confirmLabel: 'Удалить навсегда',
-      destructive: true,
-      onConfirm: () => ui.attempt(() => ui.store.purge(id), 'Не удалось удалить заметку'),
-    });
+  const note = useSnapshot(s => s.notes[id]);
+  const path = useSnapshot(s => pathLabel(s, id, untitled));
+  const title = note ? head(note).title : '';
+  const purge = () => confirmPurge(ui, id);
   return (
     <ScrollView contentContainerStyle={styles.notice}>
       <Trash size={28} color={color.textFaint} strokeWidth={1.6} />
       <Text style={styles.noticeTitle} numberOfLines={3}>«{title || untitled}» в корзине</Text>
+      {!!path && <Text style={[text.small, styles.center]}>{path}</Text>}
+      <Text selectable style={[text.body, styles.center]}>{note?.blocks.map(b => b.text).join('\n')}</Text>
       <Text style={[text.small, styles.center]}>Восстановите заметку, чтобы снова её редактировать.</Text>
       <View style={styles.noticeActions}>
         <Button kind="primary" label="Восстановить" onPress={() => ui.attempt(() => ui.store.restore(id), 'Не удалось восстановить заметку')} />
@@ -203,7 +229,7 @@ function Nothing() {
       <Text style={[text.small, styles.center]}>Выберите заметку в списке или начните новую.</Text>
       <View style={styles.noticeActions}>
         <Button kind="primary" label="Новая заметка" onPress={() => ui.createNote(null)} />
-        {isWeb && <Kbd>{`${modKey} N`}</Kbd>}
+        {isWeb && <Kbd>{newNoteShortcut}</Kbd>}
       </View>
     </ScrollView>
   );
@@ -218,7 +244,7 @@ const styles = StyleSheet.create({
   softText: { fontFamily: font.regular, fontSize: 14, color: color.textMuted },
   cover: { width: '100%', overflow: 'hidden', backgroundColor: color.hoverMain },
   coverImage: { width: '100%', height: '100%' },
-  coverActions: { position: 'absolute', right: 16, bottom: 12, flexDirection: 'row', gap: 1, borderRadius: 6, overflow: 'hidden' },
+  coverActions: { position: 'absolute', right: 16, top: 12, flexDirection: 'row', gap: 1, borderRadius: 6, overflow: 'hidden' },
   coverButton: { height: 28, paddingHorizontal: 10, justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.92)' },
   coverButtonText: { fontFamily: font.medium, fontSize: 12.5, color: color.textSoft },
   children: { marginTop: 28, gap: 1 },

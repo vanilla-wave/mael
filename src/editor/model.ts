@@ -33,12 +33,43 @@ export function withType(block: Block, type: BlockType, checked?: boolean): Bloc
   if (type === 'todo') next.checked = checked ?? block.checked ?? false;
   else delete next.checked;
   if (type === 'divider') next.text = '';
+  if (!isList(type)) delete next.indent;
+  return next;
+}
+
+export function isList(type: BlockType): boolean {
+  return type === 'bullet' || type === 'number' || type === 'todo';
+}
+
+function atDepth(block: Block, indent: number): Block {
+  const next = { ...block };
+  if (indent) next.indent = indent;
+  else delete next.indent;
+  return next;
+}
+
+/** Indent the current list item together with any nested list that belongs to it. */
+export function indentList(blocks: Block[], id: string, delta: -1 | 1): Block[] | null {
+  const index = indexOf(blocks, id);
+  const current = blocks[index];
+  if (!current || !isList(current.type)) return null;
+  const depth = current.indent ?? 0;
+  const prev = blocks[index - 1];
+  if (delta < 0 && !depth) return null;
+  if (delta > 0 && (!prev || !isList(prev.type) || (prev.indent ?? 0) < depth)) return null;
+  const next = blocks.slice();
+  for (let i = index; i < blocks.length; i++) {
+    const indent = blocks[i].indent ?? 0;
+    if (i !== index && indent <= depth) break;
+    if (indent + delta > 6) return null;
+    next[i] = atDepth(blocks[i], indent + delta);
+  }
   return next;
 }
 
 /** Type a new block gets when Enter is pressed inside a block of `type`. */
 export function continuationType(type: BlockType): BlockType {
-  return type === 'bullet' || type === 'number' || type === 'todo' ? type : 'text';
+  return isList(type) ? type : 'text';
 }
 
 export const isTextual = (b: Block | undefined): b is Block => !!b && b.type !== 'divider';
@@ -124,14 +155,15 @@ export function splitBlock(blocks: Block[], id: string, start: number, end = sta
   const after = block.text.slice(e);
 
   if (block.text === '' && block.type !== 'text') {
+    if (block.indent) return { blocks: indentList(blocks, id, -1) ?? blocks, focus: { id, caret: 0 } };
     return { blocks: replaceAt(blocks, index, withType(block, 'text')), focus: { id, caret: 0 } };
   }
   if (before === '' && after !== '') {
-    const above = createBlock(continuationType(block.type));
+    const above = atDepth(createBlock(continuationType(block.type)), block.indent ?? 0);
     const current = { ...block, text: after };
     return { blocks: replaceAt(blocks, index, above, current), focus: { id, caret: 0 } };
   }
-  const next = createBlock(continuationType(block.type), after);
+  const next = atDepth(createBlock(continuationType(block.type), after), block.indent ?? 0);
   return {
     blocks: replaceAt(blocks, index, { ...block, text: before }, next),
     focus: { id: next.id, caret: 0 },
@@ -148,6 +180,7 @@ export function backspaceAtStart(doc: Doc, id: string): EditResult | null {
   const index = indexOf(blocks, id);
   const block = blocks[index];
   if (!block) return null;
+  if (block.indent) return { blocks: indentList(blocks, id, -1) ?? blocks, focus: { id, caret: 0 } };
   if (block.type !== 'text' && block.type !== 'divider') {
     return { blocks: replaceAt(blocks, index, withType(block, 'text')), focus: { id, caret: 0 } };
   }
@@ -284,10 +317,12 @@ export function nearestTextual(blocks: Block[], from: number, step: 1 | -1): Blo
 /** List numbers for `number` blocks (1-based, restarting after any other block). */
 export function listNumbers(blocks: Block[]): number[] {
   const out: number[] = [];
-  let n = 0;
+  const levels: number[] = [];
   for (const b of blocks) {
-    n = b.type === 'number' ? n + 1 : 0;
-    out.push(n);
+    const depth = b.indent ?? 0;
+    levels.length = depth + 1;
+    levels[depth] = b.type === 'number' ? (levels[depth] ?? 0) + 1 : 0;
+    out.push(levels[depth]);
   }
   return out;
 }
@@ -302,7 +337,7 @@ const SHORTCUTS: Shortcut[] = [
   { re: /^\[[xXхХ]\][ \u00a0]/, type: 'todo', checked: true },
   { re: /^\[ ?\][ \u00a0]/, type: 'todo' },
   { re: /^[-*+•–][ \u00a0]/, type: 'bullet' },
-  { re: /^\d{1,3}[.)][ \u00a0]/, type: 'number' },
+  { re: /^1[.)][ \u00a0]/, type: 'number' },
   { re: /^[>"“«][ \u00a0]/, type: 'quote' },
 ];
 const DIVIDER_RE = /^(?:-{3,}|\*{3,}|_{3,}|—-+|–-+|—{2,})$/;
@@ -343,7 +378,7 @@ export function parseLine(raw: string): Shortcut_Result {
   }
   if ((m = trimmed.match(/^[-*+•]\s+/))) return { type: 'bullet', text: trimmed.slice(m[0].length) };
   if ((m = trimmed.match(/^\d{1,3}[.)]\s+/))) return { type: 'number', text: trimmed.slice(m[0].length) };
-  if ((m = trimmed.match(/^>\s?/))) return { type: 'quote', text: trimmed.slice(m[0].length) };
+  if ((m = trimmed.match(/^>\s+/))) return { type: 'quote', text: trimmed.slice(m[0].length) };
   return { type: 'text', text: line };
 }
 
@@ -360,67 +395,66 @@ export function serializeBlock(b: Block, number = 1): string {
   }
 }
 
+/** Only explicit web addresses, never implicit links or other URI schemes. */
+export function webLinks(text: string): string[] {
+  const matches = text.match(/\bhttps?:\/\/[^\s<>"«»]+/gi) ?? [];
+  const links = new Set<string>();
+  for (const match of matches) {
+    const url = match.replace(/[.,;:!?]+$/, '').replace(/\)$/, (s) => match.includes('(') ? s : '');
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname && !parsed.username && !parsed.password) links.add(url);
+    } catch { /* Incomplete address being typed. */ }
+  }
+  return [...links];
+}
+
+/** Clipboard representation shared by “Copy note” and the editor. */
+export function serializeDoc(doc: Doc, start = 0, end = doc.blocks.length): string {
+  const numbers = listNumbers(doc.blocks);
+  const body = doc.blocks.map((block, i) => '  '.repeat(block.indent ?? 0) + serializeBlock(block, numbers[i]));
+  body.unshift(doc.title);
+  return body.slice(start === 0 && !doc.title ? 1 : start, end + 1).join('\n');
+}
+
 /**
  * Applies a text change containing line breaks (paste, or Enter on platforms
  * where it arrives as "\n" in the text). Returns null when no newline was inserted.
  */
-export function applyMultilineChange(blocks: Block[], id: string, newTextRaw: string, change?: TextDiff): EditResult | null {
+export function applyMultilineChange(blocks: Block[], id: string, newTextRaw: string, change?: TextDiff, plainPaste = false): EditResult | null {
   const index = indexOf(blocks, id);
   const block = blocks[index];
   if (!isTextual(block)) return null;
   const newText = normalizeNewlines(newTextRaw);
   const diff = change ?? diffText(block.text, newText);
   if (!diff.inserted.includes('\n')) return null;
-  if (diff.inserted === '\n') return splitBlock(blocks, id, diff.start, diff.oldEnd);
+  if (!plainPaste && diff.inserted === '\n') return splitBlock(blocks, id, diff.start, diff.oldEnd);
 
   const before = block.text.slice(0, diff.start);
   const after = block.text.slice(diff.oldEnd);
-  const lines = diff.inserted.split('\n');
-
-  let current: Block = { ...block, text: before + lines[0] };
-  if (before === '' && block.type === 'text' && lines[0].trim()) {
-    const p = parseLine(lines[0]);
-    current = p.type === 'divider' ? withType(block, 'divider') : { ...withType(block, p.type, p.checked), text: p.text };
-  }
-
-  const tail = lines.slice(1);
-  const created: Block[] = [];
-  tail.forEach((line, i) => {
-    const isLast = i === tail.length - 1;
-    if (!line.trim() && !(isLast && after)) return;
-    const p = parseLine(line);
-    created.push(createBlock(p.type, p.text, p.checked));
-  });
-
-  const all = [current, ...created];
-  let focusBlock: Block | undefined;
-  let caret = 0;
-  if (after) {
-    const last = all[all.length - 1];
-    if (last.type === 'divider') {
-      const extra = createBlock('text', after);
-      all.push(extra);
-      focusBlock = extra;
-    } else {
-      all[all.length - 1] = { ...last, text: last.text + after };
-      focusBlock = all[all.length - 1];
-      caret = last.text.length;
-    }
-  } else {
-    focusBlock = nearestTextual(all, all.length - 1, -1);
-    caret = focusBlock ? focusBlock.text.length : 0;
-  }
-  if (all[all.length - 1].type === 'divider' && index === blocks.length - 1) {
-    const extra = createBlock();
-    all.push(extra);
-    focusBlock = extra;
-    caret = 0;
-  }
-
+  // Plain paste must round-trip literal prefixes, blank lines and spaces.
+  // Typing shortcuts are intentionally handled outside this function.
+  const [first, ...rest] = diff.inserted.split('\n');
+  const pasted = rest.map((line) => createBlock('text', line));
+  const last = pasted[pasted.length - 1];
+  const caret = last.text.length;
+  last.text += after;
   return {
-    blocks: replaceAt(blocks, index, ...all),
-    focus: focusBlock ? { id: focusBlock.id, caret } : undefined,
+    blocks: replaceAt(blocks, index, { ...block, text: before + first }, ...pasted),
+    focus: { id: last.id, caret },
   };
+}
+
+/** Keep the first pasted line in the title and place the rest before the body. */
+export function pasteTitle(doc: Doc, change: TextDiff): EditResult {
+  const [first, ...rest] = change.inserted.split('\n');
+  const title = doc.title.slice(0, change.start) + first;
+  const pasted = rest.map((line) => createBlock('text', line));
+  const last = pasted[pasted.length - 1];
+  const caret = last.text.length;
+  last.text += doc.title.slice(change.oldEnd);
+  const body = doc.blocks.length === 1 && doc.blocks[0].type === 'text' && !doc.blocks[0].text ? [] : doc.blocks;
+  return { title, blocks: [...pasted, ...body], focus: { id: last.id, caret } };
 }
 
 // ---------------------------------------------------------------------------
@@ -446,10 +480,10 @@ export const COMMANDS: Command[] = [
   { id: 'number', kind: 'type', label: 'Нумерованный список', description: 'Список с номерами', hint: '1.', keywords: ['number', 'numbered', 'ordered', 'ol', 'list', 'список', 'нумерованный', 'номер', '1.'] },
   { id: 'quote', kind: 'type', label: 'Цитата', description: 'Выделенная цитата', hint: '>', keywords: ['quote', 'blockquote', 'цитата', '>'] },
   { id: 'divider', kind: 'type', label: 'Разделитель', description: 'Горизонтальная линия', hint: '---', keywords: ['divider', 'line', 'hr', 'separator', 'разделитель', 'линия', 'черта', '---'] },
-  { id: 'moveUp', kind: 'action', label: 'Переместить выше', description: '', hint: '⇧⌘↑', keywords: ['move', 'up', 'вверх', 'выше', 'переместить'] },
-  { id: 'moveDown', kind: 'action', label: 'Переместить ниже', description: '', hint: '⇧⌘↓', keywords: ['move', 'down', 'вниз', 'ниже', 'переместить'] },
-  { id: 'duplicate', kind: 'action', label: 'Дублировать', description: '', hint: '⌘D', keywords: ['duplicate', 'copy', 'дублировать', 'копия', 'копировать'] },
-  { id: 'delete', kind: 'action', label: 'Удалить', description: '', hint: 'Del', keywords: ['delete', 'remove', 'удалить', 'убрать', 'стереть'] },
+  { id: 'moveUp', kind: 'action', label: 'Переместить выше', description: '', keywords: ['move', 'up', 'вверх', 'выше', 'переместить'] },
+  { id: 'moveDown', kind: 'action', label: 'Переместить ниже', description: '', keywords: ['move', 'down', 'вниз', 'ниже', 'переместить'] },
+  { id: 'duplicate', kind: 'action', label: 'Дублировать', description: '', keywords: ['duplicate', 'copy', 'дублировать', 'копия', 'копировать'] },
+  { id: 'delete', kind: 'action', label: 'Удалить', description: '', keywords: ['delete', 'remove', 'удалить', 'убрать', 'стереть'] },
 ];
 
 const norm = (s: string) => s.toLowerCase().replace(/ё/g, 'е').trim();
@@ -535,6 +569,12 @@ export class History {
     if (this.undoStack.length > this.limit) this.undoStack.shift();
   }
 
+  clear(): void {
+    this.undoStack = [];
+    this.redoStack = [];
+    this.seal();
+  }
+
   /** Ends the current typing group so the next change starts a new undo step. */
   seal(): void {
     this.lastKey = undefined;
@@ -572,7 +612,7 @@ export function sameBlocks(a: Block[], b: Block[]): boolean {
     const x = a[i];
     const y = b[i];
     if (x === y) continue;
-    if (x.id !== y.id || x.type !== y.type || x.text !== y.text || !!x.checked !== !!y.checked) return false;
+    if (x.indent !== y.indent || x.id !== y.id || x.type !== y.type || x.text !== y.text || !!x.checked !== !!y.checked) return false;
   }
   return true;
 }

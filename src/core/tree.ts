@@ -1,3 +1,4 @@
+import { firstLine } from './search';
 import type { Note, Snapshot } from './types';
 
 type Notes = Record<string, Note>;
@@ -107,7 +108,8 @@ export function replaceContent(notes: Notes, note: Note): Notes {
   for (const id of index.ids) next[id] = notes[id];
   next[note.id] = note;
   const previous = notes[note.id];
-  if (previous.title === note.title && previous.icon === note.icon && previous.favorite === note.favorite) {
+  if (previous.title === note.title && previous.icon === note.icon && previous.favorite === note.favorite &&
+      previous.conflictOf === note.conflictOf && (note.title.trim() || firstLine(previous) === firstLine(note))) {
     navigationKeys.set(next, navigationKey(notes));
   }
   indexes.set(next, index);
@@ -159,10 +161,21 @@ export function isWithin(snapshot: Snapshot, id: string, ancestorId: string): bo
 
 /** Ids of every note under `id` (any state), depth first, excluding `id`. */
 export function descendantIds(snapshot: Snapshot, id: string): string[] {
+  return walkDescendants(snapshot, id);
+}
+
+/** Both restore and permanent deletion stop at an independently deleted subtree. */
+export function deletionGroup(snapshot: Snapshot, id: string): string[] {
+  const when = snapshot.notes[id]?.deletedAt;
+  if (when == null) return [];
+  return [id, ...walkDescendants(snapshot, id, when)];
+}
+
+function walkDescendants(snapshot: Snapshot, id: string, deletedAt?: number): string[] {
   const { parent } = indexOf(snapshot.notes);
   const all = new Map<string, string[]>();
   for (const [child, p] of parent) {
-    if (p === null) continue;
+    if (p === null || (deletedAt !== undefined && snapshot.notes[child].deletedAt !== deletedAt)) continue;
     let list = all.get(p);
     if (!list) all.set(p, (list = []));
     list.push(child);
@@ -173,12 +186,12 @@ export function descendantIds(snapshot: Snapshot, id: string): string[] {
     const cur = stack.pop()!;
     out.push(cur);
     const next = all.get(cur);
-    if (next) stack.push(...next);
+    if (next) for (const child of next) stack.push(child);
   }
   return out;
 }
 
-/** Top-level trashed notes (those whose parent is not trashed too), most recently trashed first. */
+/** One root per deletion group, newest first. Earlier deletions remain visible under trashed parents. */
 export function trashed(snapshot: Snapshot): Note[] {
   const { notes } = snapshot;
   const { parent } = indexOf(notes);
@@ -187,7 +200,7 @@ export function trashed(snapshot: Snapshot): Note[] {
     const note = notes[id];
     if (note.deletedAt === null) continue;
     const p = parent.get(id) ?? null;
-    if (p !== null && notes[p].deletedAt !== null) continue;
+    if (p !== null && notes[p].deletedAt === note.deletedAt) continue;
     out.push(note);
   }
   return out.sort((a, b) => (b.deletedAt as number) - (a.deletedAt as number) || compareNotes(a, b));

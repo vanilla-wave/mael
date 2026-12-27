@@ -5,12 +5,14 @@ export type Block = {
   type: BlockType;
   text: string;
   checked?: boolean;
+  indent?: number;
 };
 
 export type Note = {
   id: string;
   parentId: string | null;
   title: string;
+  conflictOf?: string;
   icon: string;
   cover: string;
   blocks: Block[];
@@ -38,7 +40,19 @@ export type Store = {
   subscribe(callback: () => void): () => void;
   /** Creates a blank note at the end of `parentId` (root when null or unusable), selects it, returns its id. */
   create(parentId: string | null): string;
-  update(id: string, patch: NotePatch): void;
+  update(id: string, patch: NotePatch, base?: Pick<Note, 'title' | 'blocks'>): void;
+  /** Add an already validated backup as new pages. Existing notes are never replaced. */
+  importArchive(json: string): number;
+  refreshForBackup(): Promise<boolean>;
+  unreadableData(): string;
+  /** Disambiguate a failed initial read from later failures to save. */
+  storageState(): 'unavailable' | 'recovery' | 'ready';
+  unreadableCount(): number;
+  isFirstLaunch(): boolean;
+  editorKey(id: string): string;
+  keepBoth(id: string): void;
+  /** Only used before a WebView/tab closes, when asynchronous writes may be cut short. */
+  prepareClose(): boolean;
   select(id: string): void;
   /** Expands or collapses a note in the tree. */
   toggle(id: string): void;

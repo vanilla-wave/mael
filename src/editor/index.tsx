@@ -10,7 +10,10 @@ import {
   type TextInputKeyPressEventData,
 } from 'react-native';
 import type { Block, Note } from '../core';
-import { BlockRow, GrowingInput, webLineBottom, type RowApi, type Selection } from './BlockRow';
+import { useUi } from '../ui/context';
+import { modKey } from '../ui/theme';
+import { installBlockCopy } from './selection';
+import { BlockRow, GrowingInput, type RowApi, type Selection } from './BlockRow';
 import { BlockSheet, CommandMenu } from './Menu';
 import {
   COMMANDS,
@@ -24,12 +27,15 @@ import {
   duplicateBlock,
   filterCommands,
   listNumbers,
+  indentList,
+  isList,
   markdownShortcut,
   moveBlock,
   moveBlockTo,
   nearestTextual,
   normalizeNewlines,
   removeBlock,
+  pasteTitle,
   sameBlocks,
   setBlockType,
   setText,
@@ -45,18 +51,33 @@ import {
   type EditResult,
   type Focus,
   type Slash,
+  type TextDiff,
 } from './model';
 import { colors, getMetrics } from './theme';
+import { adjacentOffset, edgeColumn, ensureVisible, positionMenu } from './web';
 
 export type EditorProps = {
   note: Note;
-  onChange: (patch: Partial<Pick<Note, 'title' | 'blocks'>>) => void;
+  onChange: (patch: Partial<Doc>, base: Doc) => void;
+  reveal?: { id: string; start: number; end: number } | null;
   compact: boolean;
   autoFocus?: boolean;
 };
 
 const isWeb = Platform.OS === 'web';
 const END = Number.MAX_SAFE_INTEGER;
+const types = COMMANDS.filter((c) => c.kind === 'type');
+const slashOptions = (query: string) => filterCommands(query, { actions: false });
+type BlockMenu = { id: string; index: number; insert?: boolean };
+
+// A navigation away from a page must not discard its undo stack. Reuse a
+// stack only for the exact immutable document we left. A replacement from
+// another tab (even if it has the same note id) invalidates the stack.
+const sessions = new WeakMap<Block[], { id: string; title: string; history: History }>();
+function historyFor(note: Note): History {
+  const session = sessions.get(note.blocks);
+  return session?.id === note.id && session.title === note.title ? session.history : new History();
+}
 
 type WebKeyEvent = KeyboardEvent & { target: HTMLTextAreaElement };
 type WebInput = TextInput & Partial<HTMLTextAreaElement>;
@@ -104,20 +125,28 @@ function placeholderFor(block: Block, focused: boolean, onlyBlock: boolean): str
   }
 }
 
-export default function Editor({ note, onChange, compact, autoFocus }: EditorProps) {
+export default function Editor({ note, onChange, compact, autoFocus, reveal }: EditorProps) {
+  const { toast } = useUi();
   const metrics = useMemo(() => getMetrics(compact), [compact]);
-  const gutterMode = isWeb && !compact;
+  const [touch, setTouch] = useState(() => isWeb && typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches);
+  const gutterMode = isWeb && !compact && !touch;
 
   const [doc, setDoc] = useState<Doc>(() => initialDoc(note));
   const docRef = useRef(doc);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
-  const emitted = useRef(new WeakSet<Block[]>());
-  const history = useRef(new History()).current;
+  const base = useRef<Doc>({ title: note.title, blocks: note.blocks });
+  const [history] = useState(() => historyFor(note));
+  const mounted = useRef(false);
+  const currentId = useRef(note.id);
+  currentId.current = note.id;
+  const transfer = useRef<'drop' | 'paste' | null>(null);
+  const nextColumn = useRef<number | null>(null);
 
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const focusedRef = useRef<string | null>(null);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [selection, setSelection] = useState<Set<string> | null>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
 
   const [slash, setSlashState] = useState<Slash | null>(null);
@@ -126,8 +155,8 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   const [slashIndex, setSlashIndexState] = useState(0);
   const slashIndexRef = useRef(0);
 
-  const [menu, setMenuState] = useState<{ id: string; index: number } | null>(null);
-  const menuRef = useRef<{ id: string; index: number } | null>(null);
+  const [menu, setMenuState] = useState<BlockMenu | null>(null);
+  const menuRef = useRef<BlockMenu | null>(null);
   const menuNode = useRef<View | null>(null);
   const menuClosed = useRef<{ id: string; at: number } | null>(null);
   const [sheetFor, setSheetFor] = useState<string | null>(null);
@@ -140,6 +169,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   const inputs = useRef(new Map<string, TextInput>());
   const rows = useRef(new Map<string, View>());
   const selections = useRef(new Map<string, Selection>());
+  const dragOrigin = useRef(0);
   const layouts = useRef(new Map<string, { y: number; height: number }>());
   const focusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingFocus = useRef<Focus | null>(null);
@@ -163,7 +193,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     setSlashIndexState(i);
   }, []);
 
-  const setMenu = useCallback((m: { id: string; index: number } | null) => {
+  const setMenu = useCallback((m: BlockMenu | null) => {
     if (!m && menuRef.current) menuClosed.current = { id: menuRef.current.id, at: Date.now() };
     menuRef.current = m;
     setMenuState(m);
@@ -187,7 +217,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   const applyFocus = useCallback((f: Focus, attempt = 0) => {
     const input = inputFor(f.id);
     if (!input) {
-      if (attempt < 4) requestAnimationFrame(() => applyFocus(f, attempt + 1));
+      if (mounted.current && attempt < 4) requestAnimationFrame(() => applyFocus(f, attempt + 1));
       return;
     }
     const len = textLength(f.id);
@@ -236,13 +266,12 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   // ----- committing changes ---------------------------------------------------
 
   const emit = (prev: Doc, next: Doc) => {
-    const patch: Partial<Pick<Note, 'title' | 'blocks'>> = {};
+    const patch: Partial<Doc> = {};
     if (next.title !== prev.title) patch.title = next.title;
-    if (next.blocks !== prev.blocks) {
-      patch.blocks = next.blocks;
-      emitted.current.add(next.blocks);
-    }
-    onChangeRef.current(patch);
+    if (next.blocks !== prev.blocks) patch.blocks = next.blocks;
+    const source = base.current;
+    base.current = { ...source, ...patch };
+    onChangeRef.current(patch, source);
   };
 
   const commit = useCallback((result: Partial<EditResult> | null | undefined, group?: string) => {
@@ -250,7 +279,10 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     const prev = docRef.current;
     const next: Doc = { title: result.title ?? prev.title, blocks: result.blocks ?? prev.blocks };
     if (next.title !== prev.title || next.blocks !== prev.blocks) {
-      history.record({ ...prev, focus: currentFocus() }, group);
+      const action = transfer.current;
+      transfer.current = null;
+      nextColumn.current = null;
+      history.record({ ...prev, focus: currentFocus() }, action === 'drop' ? 'drop' : action === 'paste' ? undefined : group);
       docRef.current = next;
       setDoc(next);
       emit(prev, next);
@@ -283,26 +315,64 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
 
   // ----- external updates (sync, other windows) ------------------------------
 
-  useEffect(() => {
-    if (focusedRef.current) return;
-    if (note.blocks && emitted.current.has(note.blocks)) return;
+  useLayoutEffect(() => {
+    base.current = { title: note.title, blocks: note.blocks };
     const d = docRef.current;
-    const incoming = note.blocks?.length ? note.blocks : null;
-    const titleChanged = (note.title ?? '') !== d.title;
-    const blocksChanged = incoming ? !sameBlocks(incoming, d.blocks) : !isBlankDoc(d.blocks);
-    if (!titleChanged && !blocksChanged) return;
+    const blocksChanged = note.blocks.length ? !sameBlocks(note.blocks, d.blocks) : !isBlankDoc(d.blocks);
+    if (note.title === d.title && !blocksChanged) return;
+
+    // The store accepted another revision. Never leave a stale focused field
+    // or a snapshot from an older revision able to overwrite that document.
+    history.clear();
+    setSlash(null);
+    setMenu(null);
+    setSheetFor(null);
+    setSelection(null);
     const next = initialDoc(note);
+    const id = focusedRef.current;
+    if (id && inputFor(id)?.isFocused()) {
+      const length = textLength(id);
+      const selection = selectionOf(id);
+      if (id === TITLE || next.blocks.some((b) => b.id === id && b.type !== 'divider')) {
+        const atEnd = selection.start === length && selection.end === length;
+        requestFocus({ id, caret: atEnd ? END : selection.start, end: atEnd ? END : selection.end });
+      } else {
+        focusedRef.current = null;
+        setFocusedId(null);
+      }
+    }
     docRef.current = next;
     setDoc(next);
   }, [note.title, note.blocks]);
 
-  // ----- auto focus -------------------------------------------------------------
+  useLayoutEffect(() => {
+    mounted.current = true;
+    sessions.delete(base.current.blocks);
+    return () => {
+      mounted.current = false;
+      history.seal();
+      const { title, blocks } = base.current;
+      if (history.canUndo || history.canRedo) sessions.set(blocks, { id: currentId.current, title, history });
+    };
+  }, [history]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!autoFocus) return;
-    requestFocus({ id: TITLE, caret: END }, isWeb ? 0 : 60);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const target = { id: TITLE, caret: END };
+    if (isWeb) applyFocus(target);
+    else requestFocus(target, 60);
   }, []);
+
+  useLayoutEffect(() => {
+    if (!reveal) return;
+    const frame = requestAnimationFrame(() => {
+      const { id, start, end } = reveal;
+      if (!inputFor(id)) return;
+      applyFocus({ id, caret: start, end });
+      if (isWeb) ensureVisible(inputFor(id)!, start, true);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [reveal]);
 
   useEffect(() => () => {
     if (blurTimer.current) clearTimeout(blurTimer.current);
@@ -313,12 +383,12 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
 
   const find = (id: string) => docRef.current.blocks.find((b) => b.id === id);
 
-  const selectionOf = (id: string): Selection => {
+  function selectionOf(id: string): Selection {
     const sel = selections.current.get(id);
     if (sel) return sel;
     const len = textLength(id);
     return { start: len, end: len };
-  };
+  }
 
   const focusSibling = (id: string, dir: -1 | 1, at: 'start' | 'end') => {
     const blocks = docRef.current.blocks;
@@ -330,7 +400,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
 
   const enter = (id: string) => {
     if (slashRef.current?.id === id) {
-      const list = filterCommands(slashRef.current.query);
+      const list = slashOptions(slashRef.current.query);
       if (list.length) {
         pick(id, list[Math.min(slashIndexRef.current, list.length - 1)], true);
         return;
@@ -353,6 +423,18 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     const s = slashRef.current;
     const block = blocks.find((b) => b.id === id);
     if (!block) return;
+    if (menuRef.current?.insert && menuRef.current.id === id && typeof cmd !== 'string' && cmd.kind === 'type') {
+      setMenu(null);
+      if (block.type === 'text' && !block.text) {
+        commit(setBlockType(blocks, id, cmd.id as BlockType, 0));
+      } else {
+        const next = blocks.slice();
+        const fresh = createBlock();
+        next.splice(blocks.indexOf(block) + 1, 0, fresh);
+        commit(setBlockType(next, fresh.id, cmd.id as BlockType, 0));
+      }
+      return;
+    }
     if (fromSlash && s && s.id === id) {
       const stripped = stripSlash(block.text, s);
       blocks = setText(blocks, id, stripped.text);
@@ -388,9 +470,26 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       const f = result.focus;
       commit({ ...result, focus: undefined });
       requestFocus(f, 320);
-      return;
+    } else {
+      commit(result);
     }
-    commit(result);
+    if (commandId === 'delete' && result) {
+      const deleted = docRef.current;
+      toast('Блок удалён', {
+        label: 'Отменить',
+        run: () => {
+          if (mounted.current && docRef.current === deleted) undo();
+          else toast('Откройте исходную страницу и отмените последние изменения');
+        },
+      });
+    }
+  };
+
+  // A replacement starts a fresh typing group, including the letters typed
+  // after its first character. Erasing is a separate, repeatable action.
+  const typingGroup = (id: string, change: TextDiff) => {
+    if (!transfer.current && change.inserted && change.oldEnd > change.start) history.seal();
+    return (change.inserted ? 'type:' : 'erase:') + id;
   };
 
   const changeText = (id: string, raw: string) => {
@@ -410,7 +509,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       return;
     }
 
-    const md = markdownShortcut(block.text, text, block.type, change);
+    const md = !transfer.current && markdownShortcut(block.text, text, block.type, change);
     if (md) {
       setSlash(null);
       if (md.type === 'divider') {
@@ -424,25 +523,27 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       return;
     }
 
-    const nextSlash = updateSlash(slashRef.current, id, block.text, text, change);
+    const nextSlash = transfer.current ? null : updateSlash(slashRef.current, id, block.text, text, change);
     if (nextSlash !== slashRef.current) setSlash(nextSlash);
-    commit({ blocks: setText(docRef.current.blocks, id, text) }, `text:${id}`);
+    commit({ blocks: setText(docRef.current.blocks, id, text) }, typingGroup(id, change));
     const { caret } = change;
     selections.current.set(id, { start: caret, end: caret });
   };
 
   const changeTitle = (raw: string) => {
-    let text = normalizeNewlines(raw);
+    const text = normalizeNewlines(raw);
     const prev = docRef.current.title;
-    if (text.includes('\n')) {
-      const d = diffText(prev, text);
-      if (d.inserted === '\n') {
+    const d = diffText(prev, text, selections.current.get(TITLE));
+    if (d.inserted.includes('\n')) {
+      if (d.inserted === '\n' && transfer.current !== 'paste') {
         titleEnter(d.start, d.oldEnd);
         return;
       }
-      text = text.replace(/\s*\n+\s*/g, ' ');
+      commit(pasteTitle(docRef.current, d));
+      return;
     }
-    commit({ title: text }, 'title');
+    commit({ title: text }, typingGroup(TITLE, d));
+    selections.current.set(TITLE, { start: d.caret, end: d.caret });
   };
 
   const titleEnter = (start: number, end: number) => {
@@ -472,21 +573,8 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   };
 
   const addBelow = (id: string) => {
-    const blocks = docRef.current.blocks;
-    const index = blocks.findIndex((b) => b.id === id);
-    const block = blocks[index];
-    if (!block) return;
-    if (block.type === 'text' && block.text === '') {
-      // Reuse the empty block, just open the menu in it.
-      commit({ blocks: setText(blocks, id, '/'), focus: { id, caret: 1 } });
-      setSlash({ id, start: 0, query: '' });
-      return;
-    }
-    const fresh = { ...createBlock(), text: '/' };
-    const next = blocks.slice();
-    next.splice(index + 1, 0, fresh);
-    commit({ blocks: next, focus: { id: fresh.id, caret: 1 } });
-    setSlash({ id: fresh.id, start: 0, query: '' });
+    setSlash(null);
+    setMenu({ id, index: 0, insert: true });
   };
 
   const openMenu = (id: string) => {
@@ -504,15 +592,22 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
 
   // ----- web keyboard -----------------------------------------------------------
 
-  const caretOnEdgeLine = (node: HTMLTextAreaElement, sel: Selection, edge: 'first' | 'last', lineHeight: number) => {
+  const moveVertically = (node: HTMLTextAreaElement, id: string, sel: Selection, dir: -1 | 1) => {
     if (sel.start !== sel.end) return false;
-    const value = node.value ?? '';
-    if (edge === 'first') {
-      if (value.slice(0, sel.start).includes('\n')) return false;
-      return sel.start === 0 || node.clientHeight < lineHeight * 1.5;
+    const x = edgeColumn(node, sel.start, dir);
+    if (x === null) {
+      nextColumn.current = null;
+      return false;
     }
-    if (value.slice(sel.end).includes('\n')) return false;
-    return sel.end === value.length || node.clientHeight < lineHeight * 1.5;
+    const blocks = docRef.current.blocks;
+    const from = id === TITLE ? -1 : blocks.findIndex((b) => b.id === id);
+    const target = nearestTextual(blocks, from + dir, dir)?.id ?? (dir === -1 ? TITLE : null);
+    const input = target && inputFor(target);
+    if (!target || !input) return false;
+    const column = nextColumn.current ?? x;
+    nextColumn.current = column;
+    requestFocus({ id: target, caret: adjacentOffset(input, dir, column) });
+    return true;
   };
 
   const commonShortcuts = (e: WebKeyEvent): boolean => {
@@ -540,16 +635,81 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     const onKey = (e: KeyboardEvent) => {
       if (!(e.target instanceof HTMLTextAreaElement) && !e.isComposing) commonShortcuts(e as WebKeyEvent);
     };
+    const removeCopy = installBlockCopy(root, () => docRef.current, inputFor, setSelection,
+      () => toast(modKey + '+C — скопировать блоки · Esc — продолжить ввод'));
+    const onPointer = (e: PointerEvent) => {
+      history.seal();
+      nextColumn.current = null;
+      setTouch(e.pointerType === 'touch' || e.pointerType === 'pen');
+    };
+    const onMove = (e: KeyboardEvent) => {
+      if (((e.ctrlKey || e.metaKey) && e.code === 'KeyA') ||
+          e.key.startsWith('Arrow') || ['Home', 'End', 'PageDown', 'PageUp', 'Tab'].includes(e.key)) {
+        history.seal();
+      }
+      if (!['ArrowUp', 'ArrowDown'].includes(e.key)) nextColumn.current = null;
+    };
+    const onTransfer = (e: Event) => {
+      if (!(e instanceof InputEvent)) return;
+      if (e.inputType === 'insertFromDrop' || e.inputType === 'deleteByDrag') transfer.current = 'drop';
+      else if (e.inputType === 'insertFromPaste' || e.inputType === 'deleteByCut') transfer.current = 'paste';
+      else transfer.current = null;
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      const text = normalizeNewlines(e.clipboardData?.getData('text/plain') ?? '');
+      if (e.clipboardData?.files.length) {
+        toast('Файлы пока нельзя вставить. Можно вставить текст или ссылку.');
+        if (!text) e.preventDefault();
+      }
+      const node = e.target;
+      const id = focusedRef.current;
+      if (!id || !(node instanceof HTMLTextAreaElement) || !text.includes('\n')) return;
+      if ((inputFor(id) as unknown) !== node) return;
+      // Avoid first laying out the complete document inside a single field.
+      const { selectionStart: start, selectionEnd: oldEnd } = node;
+      const change = { start, oldEnd, inserted: text, caret: start + text.length };
+      const source = docRef.current;
+      const result = id === TITLE ? pasteTitle(source, change)
+        : applyMultilineChange(source.blocks, id, node.value, change, true);
+      if (result) {
+        e.preventDefault();
+        setSlash(null);
+        setMenu(null);
+        commit(result);
+      }
+    };
     const onInput = (e: InputEvent) => {
+      // Mobile web keyboards can omit Backspace keydown (or send key 229).
+      // A hardware Backspace is already cancelled in keyPress, so the browser
+      // will not emit beforeinput for that key.
+      if (e.inputType === 'deleteContentBackward' && e.cancelable && !e.isComposing) {
+        const id = focusedRef.current;
+        const node = e.target;
+        if (id && id !== TITLE && node instanceof HTMLTextAreaElement && node.value === '' &&
+            (inputFor(id) as unknown) === node && find(id)?.text === '') {
+          e.preventDefault();
+          backspace(id);
+          return;
+        }
+      }
       if (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo') return;
       e.preventDefault();
       if (e.inputType === 'historyUndo') undo();
       else redo();
     };
+    root.addEventListener('keydown', onMove, true);
     root.addEventListener('keydown', onKey);
+    root.addEventListener('pointerdown', onPointer, true);
+    root.addEventListener('input', onTransfer, true);
+    root.addEventListener('paste', onPaste, true);
     root.addEventListener('beforeinput', onInput);
     return () => {
+      removeCopy();
+      root.removeEventListener('keydown', onMove, true);
       root.removeEventListener('keydown', onKey);
+      root.removeEventListener('pointerdown', onPointer, true);
+      root.removeEventListener('input', onTransfer, true);
+      root.removeEventListener('paste', onPaste, true);
       root.removeEventListener('beforeinput', onInput);
     };
   }, []);
@@ -578,7 +738,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
 
     const s = slashRef.current;
     if (s && s.id === id) {
-      const list = filterCommands(s.query);
+      const list = slashOptions(s.query);
       if (key === 'ArrowDown' || key === 'ArrowUp') {
         e.preventDefault();
         if (list.length) setSlashIndex((slashIndexRef.current + (key === 'ArrowDown' ? 1 : list.length - 1)) % list.length);
@@ -624,7 +784,26 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       pick(id, SHORTCUT_TYPES[ne.code], false);
       return;
     }
-    const lineHeight = metrics.typo[block.type].lineHeight;
+    if (key === 'Tab' && !mod && !ne.altKey && block.type === 'text' &&
+        /^ *(?:[-+*•]|\d+[.)]|\[[ xXхХ]?\])\s/.test(block.text)) {
+      // A pasted list is deliberately still literal text. Indent it literally.
+      const text = ne.shiftKey ? block.text.replace(/^ {1,2}/, '') : '  ' + block.text;
+      if (text !== block.text) {
+        e.preventDefault();
+        const delta = text.length - block.text.length;
+        commit({ blocks: setText(docRef.current.blocks, id, text),
+          focus: { id, caret: sel.start + delta, end: sel.end + delta } });
+        return;
+      }
+    }
+    if (key === 'Tab' && !mod && !ne.altKey && isList(block.type)) {
+      const blocks = indentList(docRef.current.blocks, id, ne.shiftKey ? -1 : 1);
+      if (blocks) {
+        e.preventDefault();
+        commit({ blocks, focus: { id, caret: sel.start, end: sel.end } });
+        return;
+      }
+    }
     switch (key) {
       case 'Enter':
         if (ne.shiftKey) {
@@ -647,16 +826,8 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
         }
         return;
       case 'ArrowUp':
-        if (!ne.shiftKey && caretOnEdgeLine(node, sel, 'first', lineHeight)) {
-          e.preventDefault();
-          focusSibling(id, -1, 'end');
-        }
-        return;
       case 'ArrowDown':
-        if (!ne.shiftKey && caretOnEdgeLine(node, sel, 'last', lineHeight)) {
-          e.preventDefault();
-          focusSibling(id, 1, 'start');
-        }
+        if (!ne.shiftKey && !mod && moveVertically(node, id, sel, key === 'ArrowUp' ? -1 : 1)) e.preventDefault();
         return;
       case 'ArrowLeft':
         if (!ne.shiftKey && !mod && sel.start === 0 && sel.end === 0) {
@@ -689,11 +860,8 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     if (ne.key === 'Enter') {
       e.preventDefault();
       titleEnter(sel.start, sel.end);
-    } else if (ne.key === 'ArrowDown' && !ne.shiftKey && caretOnEdgeLine(node, sel, 'last', metrics.title.lineHeight)) {
-      if (first) {
-        e.preventDefault();
-        requestFocus({ id: first.id, caret: 0 });
-      }
+    } else if (ne.key === 'ArrowDown' && !ne.shiftKey && moveVertically(node, TITLE, sel, 1)) {
+      e.preventDefault();
     } else if (ne.key === 'ArrowRight' && !ne.shiftKey && sel.start === sel.end && sel.end === node.value.length) {
       if (first) {
         e.preventDefault();
@@ -705,18 +873,37 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   };
 
   useLayoutEffect(() => {
-    if (!isWeb || !slash || !slashMenu.current) return;
-    const input = inputs.current.get(slash.id);
-    const row = rows.current.get(slash.id) as unknown as HTMLElement;
-    if (!input || !row) return;
-    const bottom = webLineBottom(input, slash.start + slash.query.length);
-    const popover = slashMenu.current as unknown as HTMLElement;
-    popover.style.top = (bottom - row.getBoundingClientRect().top + 6) + 'px';
-    // Show the full menu when it fits alongside the current line and page toolbar.
-    if (!slash.query && popover.offsetHeight + 120 <= (window.visualViewport?.height ?? window.innerHeight)) {
-      popover.scrollIntoView({ block: 'nearest' });
-    }
-  }, [slash, metrics]);
+    if (!isWeb) return;
+    const id = slash?.id ?? menu?.id;
+    const row = id && rows.current.get(id);
+    const popup = slash ? slashMenu.current : menuNode.current;
+    if (id && row && popup) positionMenu(popup, row, inputs.current.get(id), slash ? slash.start + slash.query.length + 1 : undefined);
+  }, [slash, menu?.id, metrics]);
+
+  useEffect(() => {
+    if (!isWeb) return;
+    let frame = 0;
+    const onResize = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const id = focusedRef.current;
+        const input = id && inputFor(id);
+        if (id && input && input.isFocused()) ensureVisible(input, selectionOf(id).end);
+        const s = slashRef.current;
+        const key = s?.id ?? menuRef.current?.id;
+        const row = key && rows.current.get(key);
+        const popup = s ? slashMenu.current : menuNode.current;
+        if (key && row && popup) positionMenu(popup, row, inputs.current.get(key), s ? s.start + s.query.length + 1 : undefined);
+      });
+    };
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+    };
+  }, []);
 
   // ----- web: block menu keyboard + outside click ------------------------------
 
@@ -730,7 +917,12 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     const onKey = (ev: KeyboardEvent) => {
       const m = menuRef.current;
       if (!m) return;
-      const list = COMMANDS;
+      if (!['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(ev.key)) {
+        if (ev.key === 'Tab' || ev.key.length === 1) setMenu(null);
+        return;
+      }
+      ev.stopPropagation();
+      const list = m.insert ? types : COMMANDS;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         setMenu(null);
@@ -738,17 +930,17 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();
         const index = (m.index + (ev.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length;
-        setMenu({ id: m.id, index });
+        setMenu({ ...m, index });
       } else if (ev.key === 'Enter') {
         ev.preventDefault();
         pick(m.id, list[m.index], false);
       }
     };
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
     return () => {
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [menu?.id]);
@@ -808,7 +1000,9 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
         if (row) rows.current.set(id, row);
         else rows.current.delete(id);
       },
-      dragBegin: () => {
+      dragBegin: (source, pageY) => {
+        const row = rows.current.get(source) as unknown as HTMLElement;
+        dragOrigin.current = pageY - window.scrollY - row.getBoundingClientRect().top;
         if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
         // Measure rows now: positions shift as blocks are added above them.
         layouts.current.clear();
@@ -821,7 +1015,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
         const blocks = docRef.current.blocks;
         const own = layouts.current.get(id);
         if (!own) return;
-        const pointer = own.y + own.height / 2 + dy;
+        const pointer = own.y + dragOrigin.current + dy;
         let gap = 0;
         for (const b of blocks) {
           const l = layouts.current.get(b.id);
@@ -850,8 +1044,11 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   // ----- render -------------------------------------------------------------------
 
   const numbers = useMemo(() => listNumbers(doc.blocks), [doc.blocks]);
-  const slashCommands = useMemo(() => (slash ? filterCommands(slash.query) : []), [slash]);
+  const slashCommands = useMemo(() => (slash ? slashOptions(slash.query) : []), [slash]);
   const onlyBlank = isBlankDoc(doc.blocks);
+  const focusIndex = doc.blocks.findIndex(b => b.id === focusedId);
+  const previous = nearestTextual(doc.blocks, focusIndex - 1, -1)?.id;
+  const following = nearestTextual(doc.blocks, focusIndex + 1, 1)?.id;
   const sheetBlock = sheetFor ? doc.blocks.find((b) => b.id === sheetFor) : undefined;
   void focusTick;
 
@@ -867,7 +1064,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     <View ref={rootRef} style={styles.root}>
       <GrowingInput
         inputRef={titleRef}
-        value={doc.title}
+        value={!doc.title.trim() && focusedId !== TITLE ? '' : doc.title}
         onChangeText={changeTitle}
         onKeyPress={titleKeyPress}
         onSelectionChange={(e) => selections.current.set(TITLE, e.nativeEvent.selection)}
@@ -883,9 +1080,9 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
               },
             })}
         placeholder="Без названия"
-        placeholderTextColor="#D3D2CE"
+        placeholderTextColor={colors.placeholder}
         accessibilityLabel="Название"
-        style={[metrics.title, styles.title]}
+        style={[metrics.title, styles.title, selection?.has(TITLE) && { backgroundColor: colors.selection }]}
       />
       <View style={{ height: metrics.titleGap }} />
       <View style={styles.blocks}>
@@ -908,12 +1105,14 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
             overlay = (
               <CommandMenu
                 menuRef={menuNode}
-                commands={COMMANDS}
+                commands={menu.insert ? types : COMMANDS}
                 selected={menu.index}
-                onSelect={(index) => setMenu({ id: block.id, index })}
+                onSelect={(index) => setMenu({ ...menu, index })}
                 onPick={(c) => pick(block.id, c, false)}
-                currentType={block.type}
-                heading="Превратить в"
+                currentType={menu.insert ? undefined : block.type}
+                heading={menu.insert ? 'Добавить блок' : 'Превратить в'}
+                undo={!gutterMode && history.canUndo ? () => { setMenu(null); undo(); } : undefined}
+                redo={!gutterMode && history.canRedo ? () => { setMenu(null); redo(); } : undefined}
                 style={popoverStyle(block, 'handle')}
               />
             );
@@ -926,6 +1125,8 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
               metrics={metrics}
               api={api}
               focused={focused}
+              measure={focused || block.id === previous || block.id === following || block.id === reveal?.id}
+              selected={!!selection?.has(block.id)}
               hovered={hoverId === block.id && !drag}
               placeholder={placeholderFor(block, focused, onlyBlank)}
               gutter={gutterMode}
@@ -974,7 +1175,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
 const styles = StyleSheet.create({
   root: { alignSelf: 'stretch' },
   title: { color: colors.title },
-  blocks: { position: 'relative' },
+  blocks: { position: 'relative', zIndex: 1 },
   drop: { position: 'absolute', left: 0, right: 0, height: 3, borderRadius: 1.5, backgroundColor: colors.drop },
   popover: { position: 'absolute', zIndex: 30 },
   inlineMenu: { marginTop: 6, marginBottom: 6, width: '100%', maxWidth: 380 },

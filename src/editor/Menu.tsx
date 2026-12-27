@@ -19,6 +19,7 @@ import {
 } from '../icons';
 import { COMMANDS, type BlockType, type Command, type CommandId } from './model';
 import { colors, fonts, shadow } from './theme';
+import { isMac } from '../ui/theme';
 
 const isWeb = Platform.OS === 'web';
 
@@ -53,9 +54,11 @@ type MenuProps = {
   /** When true, the menu keeps the input focused (slash menu). */
   retainFocus?: boolean;
   menuRef?: React.Ref<View>;
+  undo?: () => void;
+  redo?: () => void;
 };
 
-export function CommandMenu({ commands, selected, onSelect, onPick, currentType, heading, style, retainFocus, menuRef }: MenuProps) {
+export function CommandMenu({ commands, selected, onSelect, onPick, currentType, heading, style, retainFocus, menuRef, undo, redo }: MenuProps) {
   const itemRefs = useRef<(View | null)[]>([]);
 
   useEffect(() => {
@@ -64,6 +67,11 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
     node?.scrollIntoView?.({ block: 'nearest' });
   }, [selected]);
 
+  const shortcuts: Partial<Record<CommandId, string>> = {
+    moveUp: isMac ? '⇧⌘↑' : 'Ctrl Shift ↑',
+    moveDown: isMac ? '⇧⌘↓' : 'Ctrl Shift ↓',
+    duplicate: isMac ? '⌘D' : 'Ctrl D',
+  };
   const firstAction = commands.findIndex((c) => c.kind === 'action');
 
   return (
@@ -75,6 +83,22 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
         nestedScrollEnabled
         showsVerticalScrollIndicator={false}
       >
+        {(undo || redo) && (
+          <View style={styles.sheetUndoRow}>
+            {undo && (
+              <Pressable onPress={undo} accessibilityRole="button" accessibilityLabel="Отменить" style={styles.sheetHalf}>
+                <Undo2 size={17} color={colors.iconActive} />
+                <Text style={styles.label}>Отменить</Text>
+              </Pressable>
+            )}
+            {redo && (
+              <Pressable onPress={redo} accessibilityRole="button" accessibilityLabel="Повторить" style={styles.sheetHalf}>
+                <Redo2 size={17} color={colors.iconActive} />
+                <Text style={styles.label}>Повторить</Text>
+              </Pressable>
+            )}
+          </View>
+        )}
         {commands.length === 0 ? (
           <Text style={styles.empty}>Ничего не найдено</Text>
         ) : (
@@ -84,6 +108,7 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
               const Icon = ICONS[c.id];
               const active = i === selected;
               const isType = c.kind === 'type';
+              const hint = c.hint ?? shortcuts[c.id];
               return (
                 <React.Fragment key={c.id}>
                   {i === firstAction ? (
@@ -94,7 +119,7 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
                       itemRefs.current[i] = r;
                     }}
                     onPress={() => onPick(c)}
-                    onHoverIn={() => onSelect(i)}
+                    onPointerMove={isWeb ? () => { if (!active) onSelect(i); } : undefined}
                     focusable={false}
                     accessibilityRole="menuitem"
                     accessibilityLabel={c.label}
@@ -125,8 +150,8 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
                     </View>
                     {currentType === c.id ? (
                       <Check size={15} color={colors.iconActive} strokeWidth={2.2} />
-                    ) : c.hint && isWeb ? (
-                      <Text style={styles.hint}>{c.hint}</Text>
+                    ) : hint && isWeb ? (
+                      <Text style={styles.hint}>{hint}</Text>
                     ) : null}
                   </Pressable>
                 </React.Fragment>

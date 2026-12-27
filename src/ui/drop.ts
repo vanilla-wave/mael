@@ -1,3 +1,5 @@
+import type { Ui } from './context';
+import { head, pathLabel, revealNote } from './tree';
 import { children, isWithin, parentOf, type Snapshot } from '../core';
 
 export type DropPosition = 'before' | 'after' | 'inside';
@@ -34,4 +36,42 @@ export function dropAt(
   const position = zoneAt(y, height);
   const move = resolveDrop(s, dragId, targetId, position);
   return move ? { position, move } : null;
+}
+
+/** Capture sibling references, not a stale note snapshot. Undo must not discard intervening edits. */
+export function moveWithUndo(ui: Pick<Ui, 'store' | 'attempt' | 'toast'>, id: string, { parentId, beforeId }: DropMove) {
+  const { store } = ui;
+  const previous = store.getSnapshot();
+  const canPlace = (s: Snapshot, parent: string | null, before?: string) =>
+    live(s, id) && (parent === null || (live(s, parent) && !isWithin(s, parent, id))) &&
+    (before === undefined || (live(s, before) && parentOf(s, before) === parent));
+  if (!canPlace(previous, parentId, beforeId)) {
+    ui.toast('Место назначения изменилось. Выберите его ещё раз.');
+    return;
+  }
+  const oldParent = parentOf(previous, id);
+  const siblings = children(previous, oldParent);
+  const next = siblings[siblings.findIndex((n) => n.id === id) + 1]?.id;
+  if (oldParent === parentId && next === beforeId) return;
+  ui.attempt(() => {
+    store.move(id, parentId, beforeId);
+    const after = store.getSnapshot();
+    if (after === previous) return;
+    revealNote(store, id);
+    const path = pathLabel(after, id, 'Без названия') || 'Верхний уровень';
+    const name = head(after.notes[id]).title || 'Без названия';
+    ui.toast(`«${name}» → ${path}`, {
+      label: 'Отменить',
+      run: () => ui.attempt(() => {
+        const current = store.getSnapshot();
+        if (!canPlace(current, oldParent, next) || parentOf(current, id) !== parentId ||
+            current.notes[id].order !== after.notes[id].order) {
+          ui.toast('Порядок страниц изменился. Переместите заметку вручную.');
+          return;
+        }
+        store.move(id, oldParent, next);
+        revealNote(store, id);
+      }, 'Не удалось отменить перенос'),
+    });
+  }, 'Не удалось переместить заметку');
 }

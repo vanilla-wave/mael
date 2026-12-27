@@ -16,8 +16,7 @@ after(async () => {
   server?.close();
 });
 
-async function open(t, width = 1100, height = 800) {
-  const phone = width < 768;
+async function open(t, width = 1100, height = 800, phone = width < 768) {
   const page = await browser.newPage({ viewport: { width, height }, hasTouch: phone, isMobile: phone });
   page.setDefaultTimeout(4000);
   const errors = [];
@@ -156,7 +155,7 @@ test('removing the last branch stays empty across reload and can be undone from 
 
 test('a write failure is visible until retry and the edit survives reload', async t => {
   const { page, button, title } = await open(t, 390, 844);
-  const saved = page.locator('[aria-label="Сохранено"]');
+  const saved = page.getByRole('button', { name: /^Сохранено локально/ });
   await saved.waitFor();
   await page.evaluate(() => {
     const transaction = IDBDatabase.prototype.transaction;
@@ -196,4 +195,132 @@ test('lifting a long press never activates the action beneath the finger', async
   await button('Удалить навсегда').tap();
   await button('Удалить навсегда').last().tap();
   await page.getByText('Корзина пуста').waitFor();
+});
+
+test('a previous deletion survives its parent, a matching descendant is individually recoverable', async t => {
+  const { page, button, menu, title } = await open(t);
+  await button('Фотоальбом').click();
+  await menu('Удалить');
+  await button('Проекты').click();
+  await menu('Удалить');
+  await button('В корзину').click();
+  await button('Корзина').click();
+  const filter = page.getByPlaceholder('Найти в корзине…');
+  await filter.waitFor();
+  assert.equal(await button('Восстановить').count(), 2);
+  await filter.fill('Личный сайт');
+  assert.equal(await button('Восстановить').count(), 1);
+  await filter.fill('Проекты');
+  await button('Удалить навсегда').click();
+  const details = page.getByText(/без возможности восстановления/);
+  assert.match(await details.textContent(), /2 заметки.*Личный сайт/s);
+  assert.doesNotMatch(await details.textContent(), /Фотоальбом/);
+  await button('Удалить навсегда').last().click();
+  await filter.fill('Фотоальбом');
+  await button('Восстановить').click();
+  await button('Открыть').click();
+  assert.equal(await title.inputValue(), 'Фотоальбом');
+  await page.reload();
+  await title.waitFor();
+  assert.equal(await title.inputValue(), 'Фотоальбом');
+  assert.equal(await button('Проекты').count(), 0);
+});
+
+test('undo from the tree restores the selected child and row order', async t => {
+  const { page, title, button } = await open(t);
+  const order = () => page.locator('[draggable=true]').evaluateAll(rows => rows.map(row => row.getAttribute('aria-label')));
+  await button('Список вещей').click();
+  const original = await order();
+  await button('Путешествия').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Удалить', exact: true }).click();
+  await button('В корзину').click();
+  await button('Отменить').click();
+  assert.equal(await title.inputValue(), 'Список вещей');
+  assert.deepEqual(await order(), original);
+});
+
+test('move disambiguates identical names, supports arrows, undo and disabled current position', async t => {
+  const { page, button, menu, title } = await open(t);
+  await button('Фотоальбом').click();
+  await title.fill('Встречи');
+  await button('Лиссабон').click();
+  await title.fill('Встречи');
+  await button('Дневник').click();
+  await menu('Переместить в…');
+  const search = page.getByPlaceholder('Найти страницу…');
+  await search.fill('встречи');
+  const target = page.getByRole('button', { name: /Встречи.*Проекты/ });
+  await target.waitFor();
+  await search.press('ArrowDown');
+  await search.press('Enter');
+  await page.getByRole('link', { name: 'Встречи' }).waitFor();
+  await page.getByRole('link', { name: 'Проекты' }).waitFor();
+  await button('Отменить').click();
+  await page.getByRole('link', { name: 'Встречи' }).waitFor({ state: 'hidden' });
+  await menu('Переместить в…');
+  await page.getByText('Верхний уровень', { exact: true }).click();
+  assert.equal(await page.getByRole('button').filter({ hasText: 'сейчас здесь' }).last().isDisabled(), true);
+});
+
+test('tree actions are keyboard accessible and favorites never reorder the main tree', async t => {
+  const { page, button } = await open(t);
+  const favorite = button('Поездка в Японию').first();
+  await favorite.focus();
+  const action = favorite.getByRole('button', { name: 'Действия', exact: true });
+  await action.waitFor();
+  await page.keyboard.press('Tab');
+  assert.ok(await action.evaluate(element => element === document.activeElement));
+  await page.keyboard.press('Enter');
+  await page.getByRole('menuitem', { name: 'Убрать из избранного' }).waitFor();
+  assert.equal(await page.getByRole('menuitem', { name: /Поднять выше|Опустить ниже/ }).count(), 0);
+});
+
+test('selected tablet rows and phone drawer retain separate touch controls', async t => {
+  for (const width of [320, 820]) {
+    const { page, button } = await open(t, width, width === 320 ? 568 : 920, true);
+    const show = () => button('Показать боковую панель').tap();
+    if (width === 320) await show();
+    const row = button('Дневник');
+    await row.tap();
+    if (width === 320) await show();
+    const more = row.getByRole('button', { name: 'Действия', exact: true });
+    const plus = row.getByRole('button', { name: 'Добавить вложенную заметку' });
+    await more.waitFor();
+    await more.tap({ trial: true });
+    const inside = await row.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= window.innerHeight;
+    });
+    assert.ok(inside, 'the selected row is visible on re-opening');
+    const a = await more.boundingBox(), b = await plus.boundingBox();
+    assert.ok(a.width >= 40 && b.width >= 40 && b.x - a.x - a.width >= 5);
+    await more.tap();
+    await page.getByRole('menuitem', { name: 'Удалить', exact: true }).waitFor();
+  }
+});
+
+test('search brings the selected tree row into view, also when the page is already open', async t => {
+  const { page, button, menu, title } = await open(t, 1100, 470);
+  const search = async () => {
+    await page.keyboard.press('Control+k');
+    const query = page.getByRole('textbox', { name: 'Поиск', exact: true });
+    await query.fill('Дневник');
+    await query.press('Enter');
+    await query.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => {
+      const row = document.querySelector('[draggable=true][aria-label="Дневник"]');
+      if (!row) return false;
+      const box = row.getBoundingClientRect();
+      return document.elementFromPoint(box.left + 50, box.top + box.height / 2)?.closest('[draggable=true]') === row;
+    });
+  };
+  await search();
+  assert.equal(await title.inputValue(), 'Дневник');
+  const first = button('Планы на неделю').last();
+  await first.scrollIntoViewIfNeeded();
+  await page.waitForFunction(() => document.querySelector('[draggable=true][aria-label="Дневник"]').getBoundingClientRect().top > 400);
+  await search();
+  await menu('Новая вложенная заметка');
+  await title.fill('Продолжение дневника');
+  await button('Продолжение дневника').waitFor();
 });

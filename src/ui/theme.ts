@@ -7,8 +7,8 @@ export const color = {
   divider: '#efefed',
   text: '#1f1f1e',
   textSoft: '#4b4b48',
-  textMuted: '#8a8a86',
-  textFaint: '#b2b2ae',
+  textMuted: '#6b6b67',
+  textFaint: '#73736e',
   hover: '#ececea',
   hoverMain: '#f2f2f0',
   pressed: '#e4e4e1',
@@ -40,6 +40,8 @@ export const metrics = {
 export const isWeb = Platform.OS === 'web';
 export const isMac = isWeb && typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 export const modKey = isMac ? '⌘' : 'Ctrl';
+export const desktop = isWeb && typeof location !== 'undefined' && location.protocol === 'listy:';
+export const newNoteShortcut = desktop ? `${modKey} N` : `${modKey} Shift Enter`;
 
 /** Web-only style props (cursor, outline, user-select) that React Native types do not know. */
 export function web(style: Record<string, string | number>): ViewStyle & TextStyle {

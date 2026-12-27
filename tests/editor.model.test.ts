@@ -12,16 +12,20 @@ import {
   duplicateBlock,
   filterCommands,
   listNumbers,
+  indentList,
   markdownShortcut,
   moveBlock,
   moveBlockTo,
   parseLine,
+  pasteTitle,
+  serializeDoc,
   removeBlock,
   setBlockType,
   splitBlock,
   stripSlash,
   toggleChecked,
   updateSlash,
+  webLinks,
 } from '../src/editor/model';
 
 const b = (id: string, type: Block['type'], text = '', checked?: boolean): Block =>
@@ -176,13 +180,13 @@ test('Enter arriving as a newline in the text splits the block', () => {
 
 test('multi-line paste creates blocks and keeps the tail', () => {
   const r = applyMultilineChange([b('a', 'text', 'startEND')], 'a', 'start pasted\n\n- item\n[ ] task\nlastEND')!;
-  assert.deepEqual(shape(r.blocks), ['text:start pasted', 'bullet:item', 'todo:task', 'text:lastEND']);
-  const last = r.blocks[3];
+  assert.deepEqual(shape(r.blocks), ['text:start pasted', 'text:', 'text:- item', 'text:[ ] task', 'text:lastEND']);
+  const last = r.blocks[4];
   assert.deepEqual(r.focus, { id: last.id, caret: 4 });
 
   const md = applyMultilineChange([b('a', 'text', '')], 'a', '# Title\nbody\r\n')!;
-  assert.deepEqual(shape(md.blocks), ['h1:Title', 'text:body']);
-  assert.deepEqual(md.focus, { id: md.blocks[1].id, caret: 4 });
+  assert.deepEqual(shape(md.blocks), ['text:# Title', 'text:body', 'text:']);
+  assert.deepEqual(md.focus, { id: md.blocks[2].id, caret: 0 });
 });
 
 test('soft line breaks already in the block are kept', () => {
@@ -249,4 +253,47 @@ test('a matching prefix in the untouched suffix does not move the paste or slash
   assert.deepEqual(stripSlash('/ttext', next), { text: 'text', caret: 0 });
   assert.deepEqual(diffText('abc', 'ab', { start: 3, end: 3 }), diffText('abc', 'ab'));
   assert.equal(markdownShortcut(' hello', '# hello', 'text'), null);
+});
+
+test('ordinary paste leaves contract numbers, thresholds and whitespace intact', () => {
+  const raw = '12. Проверить\n15. Получить\n\nПорог премии\n>500 заказов  \n  ';
+  const result = applyMultilineChange([b('a', 'text')], 'a', raw)!;
+  assert.equal(serializeDoc({ title: '', blocks: result.blocks }), raw);
+  assert.equal(markdownShortcut('27.', '27. ', 'text'), null);
+  assert.deepEqual(parseLine('>500'), {type:'text', text:'>500'});
+});
+
+test('paste into a title preserves all other lines and the existing document', () => {
+  const doc = { title: 'Начало конца', blocks: [b('a', 'text', 'Старая строка')] };
+  const result = pasteTitle(doc, diffText(doc.title, 'Начало записи\n\nПлан конца', { start: 6, end: 6 }));
+  assert.equal(result.title, 'Начало записи');
+  assert.deepEqual(shape(result.blocks), ['text:', 'text:План конца', 'text:Старая строка']);
+  assert.deepEqual(result.focus, { id: result.blocks[1].id, caret: 4 });
+});
+
+test('whole-note copying includes task state, heading and actual numbering', () => {
+  const doc = { title: 'Маршрут', blocks: [
+    b('a', 'h1', 'Перед поездкой'), b('b','todo','Паспорт',true),
+    b('c', 'number', 'Такси'), b('d', 'number', 'Метро'),
+  ] };
+  assert.equal(serializeDoc(doc), 'Маршрут\n# Перед поездкой\n- [x] Паспорт\n1. Такси\n2. Метро');
+});
+
+test('nested lists preserve numbering and indentation through splits and outdents', () => {
+  const items = [b('a', 'number', 'Дом'), b('b', 'number', 'Ремонт'), b('c', 'number', 'Сад')];
+  const nested = indentList(items, 'b', 1)!;
+  assert.deepEqual(listNumbers(nested), [1, 1, 2]);
+  assert.equal(serializeDoc({title: '', blocks:nested}), '1. Дом\n  1. Ремонт\n2. Сад');
+  const split = splitBlock(nested, 'b', 6)!;
+  assert.equal(split.blocks[2].indent, 1);
+  assert.deepEqual(listNumbers(split.blocks), [1, 1, 2, 2]);
+  assert.deepEqual(indentList(nested, 'b', -1), items);
+  assert.equal(indentList(items, 'a', 1), null);
+  assert.equal(indentList(items, 'b', -1), null);
+});
+
+test('only explicit http(s) links are offered, without trailing punctuation', () => {
+  assert.deepEqual(webLinks('См. https://example.org/выставка. Также (http://example.org/abc)'),
+    ['https://example.org/выставка', 'http://example.org/abc']);
+  assert.deepEqual(webLinks('file:///tmp/a text text http:// https://user:pw@example.org'), []);
 });

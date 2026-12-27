@@ -217,6 +217,17 @@ function createWindow() {
     }
   });
   mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    const { dialog } = require('electron');
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'warning', title: APP_TITLE,
+      message: 'Часть изменений не сохранена',
+      detail: 'Не удалось записать резервную копию. При выходе последние изменения будут потеряны.',
+      buttons: ['Остаться', 'Закрыть без сохранения'], defaultId: 0, cancelId: 0,
+    });
+    // Electron keeps the page open unless this event is explicitly prevented.
+    if (choice === 1) event.preventDefault();
+  });
   mainWindow.on('closed', () => {
     mainWindow = null;
   });

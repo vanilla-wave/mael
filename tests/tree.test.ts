@@ -108,3 +108,77 @@ test('sidebar cache follows selection, expansion, icon, favorites, moves, restor
   assert.deepEqual(rows(store.getSnapshot()), ['header', 't:a@0']);
   await store.flush();
 });
+
+test('a separately deleted branch stays searchable and recoverable when its former parent is purged', async () => {
+  const { children, openStoreWith, memoryBackend } = await import('../src/core');
+  const { deletionGroup } = await import('../src/core/tree');
+  const seed = snap([
+    note('project', null, 0), note('album', 'project', 0), note('photo', 'album', 0),
+    note('site', 'project', 1), note('other', null, 1),
+  ]);
+  const backend = memoryBackend();
+  const store = await openStoreWith(seed, backend, { now: () => 10 });
+  store.trash('album');
+  store.trash('project');
+  assert.deepEqual(trashRoots(store.getSnapshot()).map(n => n.id), ['project', 'album']);
+  assert.deepEqual(deletionGroup(store.getSnapshot(), 'project'), ['project', 'site']);
+  store.purge('project');
+  assert.deepEqual(trashRoots(store.getSnapshot()).map(n => n.id), ['album']);
+  assert.equal(store.getSnapshot().notes.album.parentId, null);
+  const { exportArchive, parseArchive } = await import('../src/core/archive');
+  assert.ok(parseArchive(exportArchive(store.getSnapshot())).notes.album);
+  await store.flush();
+  const next = await openStoreWith(seed, backend);
+  next.restore('album');
+  assert.deepEqual(children(next.getSnapshot(), null).map(n => n.id), ['other', 'album']);
+  assert.deepEqual(children(next.getSnapshot(), 'album').map(n => n.id), ['photo']);
+  assert.equal(next.getSnapshot().notes.site, undefined);
+  await next.flush();
+});
+
+test('a coinciding deletion timestamp further down does not cross another group', async () => {
+  const { deletionGroup } = await import('../src/core/tree');
+  const s = snap([
+    note('a', null, 0, { deletedAt: 10 }), note('b', 'a', 0, { deletedAt: 5 }),
+    note('c', 'b', 0, { deletedAt: 10 }),
+  ]);
+  assert.deepEqual(deletionGroup(s, 'a'), ['a']);
+  assert.equal(trashRoots(s).length, 3);
+});
+
+test('a restored original root keeps its sibling order, also after reload', async () => {
+  const { children, openStoreWith, memoryBackend } = await import('../src/core');
+  const seed = snap([note('a', null, 0), note('b', null, 1), note('c', null, 2)]);
+  const backend = memoryBackend();
+  const store = await openStoreWith(seed, backend);
+  store.trash('b');
+  store.restore('b');
+  await store.flush();
+  const next = await openStoreWith(seed, backend);
+  assert.deepEqual(children(next.getSnapshot(), null).map(n => n.id), ['a', 'b', 'c']);
+});
+
+test('drop indicator spans exactly the expanded descendants', () => {
+  const seed = snap([
+    note('a', null, 0), note('b', null, 1), note('a1', 'a', 0),
+    note('x', 'a1', 0), note('a2', 'a', 1), note('hidden', 'a2', 0),
+  ], ['a', 'a1']);
+  const rows = sidebarItems(seed).filter(item => item.kind === 'row');
+  assert.deepEqual(rows.map(row => [row.id, row.span]), [['a', 3], ['a1', 1], ['x', 0], ['a2', 0], ['b', 0]]);
+});
+
+test('an untitled shortcut follows the first line without invalidating the tree for later edits', async () => {
+  const { openStoreWith, memoryBackend } = await import('../src/core');
+  const store = await openStoreWith(snap([note('a', null, 0, { title: '   ', favorite: true })]), memoryBackend());
+  const row = () => sidebarItems(store.getSnapshot()).find(item => item.kind === 'row');
+  assert.equal(row()?.title, '');
+  const first = { id: 'a', type: 'text' as const, text: 'Дела  ' };
+  store.update('a', { blocks: [first] });
+  assert.equal(row()?.title, 'Дела');
+  const before = row();
+  store.update('a', { blocks: [first, { id: 'b', type: 'text', text: 'Купить билеты' }] });
+  assert.equal(row(), before);
+  store.update('a', { blocks: [{ ...first, text: 'Полезные адреса' }] });
+  assert.equal(row()?.title, 'Полезные адреса');
+  await store.flush();
+});

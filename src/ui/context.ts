@@ -15,6 +15,8 @@ export type MenuItem = {
 export type Overlay =
   | { type: 'menu'; anchor: Rect | null; items: (MenuItem | 'divider')[] }
   | { type: 'search' }
+  | { type: 'archive' }
+  | { type: 'versions'; id: string }
   | { type: 'move'; id: string }
   | { type: 'icon'; id: string }
   | { type: 'cover'; id: string }
@@ -37,10 +39,11 @@ export type Ui = {
   toast(message: string, action?: { label: string; run: () => void }): void;
   /** Runs a store operation and reports a failure instead of crashing the screen. */
   attempt(run: () => void, failure: string): void;
-  selectNote(id: string): void;
+  recentIds(): readonly string[];
+  selectNote(id: string, match?: { blockId: string; start: number; end: number }): void;
   createNote(parentId: string | null): void;
   trashNote(id: string): void;
-  noteMenu(id: string, anchor: Rect | null, place: 'row' | 'page'): void;
+  noteMenu(id: string, anchor: Rect | null, place: 'row' | 'page' | 'favorite'): void;
   toggleSidebar(): void;
 };
 

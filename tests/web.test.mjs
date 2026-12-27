@@ -135,7 +135,7 @@ test('move to another branch from the menu, set an icon, change the cover and pi
   await button('Убрать из избранного').click();
   assert.equal(await button('Лиссабон').count(),1);
   await menu('Добавить обложку');
-  await button('Обложка forest').click();
+  await button('Обложка «Лес»').click();
   await menu('Удалить');
   await page.getByText('Отменить',{exact:true}).click();
   assert.equal(await title.inputValue(),'Лиссабон');

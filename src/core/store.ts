@@ -1,5 +1,7 @@
+import { fold, pathMatcher, searchFields } from './search';
+import { isId, parseArchive, validBlock, validIndent } from './archive';
 import { StaleWrite, type Backend, type WriteBatch } from './backend';
-import { children, compareNotes, descendantIds, isWithin, parentOf, reconcileParents, replaceContent } from './tree';
+import { children, compareNotes, deletionGroup, descendantIds, isWithin, parentOf, reconcileParents, replaceContent } from './tree';
 import type { Block, Note, NotePatch, SaveStatus, Snapshot, Store } from './types';
 
 export type StoreOptions = {
@@ -40,17 +42,22 @@ export function readNote(key: string, raw: unknown, now: number): Note | null {
   }
   if (!isObject(value)) return null;
   if (value.id !== undefined && value.id !== key) return null;
-  if (key === '' || key === '__proto__') return null;
+  if (!isId(key) || (value.conflictOf !== undefined && !isId(value.conflictOf))) return null;
   if (value.blocks !== undefined && !Array.isArray(value.blocks)) return null;
   const blocks: Block[] = [];
+  const ids = new Set<string>();
   for (const b of (value.blocks as unknown[] | undefined) ?? []) {
     if (!isObject(b)) return null;
-    blocks.push({
+    const block = {
       ...b,
+      ...(b.indent !== undefined && !validIndent(b.indent) ? { indent: undefined } : {}),
       id: typeof b.id === 'string' && b.id ? b.id : newId(),
       type: (typeof b.type === 'string' ? b.type : 'text') as Block['type'],
       text: typeof b.text === 'string' ? b.text : '',
-    } as Block);
+    };
+    if (!validBlock(block) || ids.has(block.id)) return null;
+    ids.add(block.id);
+    blocks.push(block);
   }
   const createdAt = num(value.createdAt, now);
   return {
@@ -85,23 +92,6 @@ function readUi(raw: unknown): { selectedId: string | null; expanded: string[] }
   };
 }
 
-/** Normalized search text: lower case, ё folded to е. */
-function fold(s: string): string {
-  return s.toLowerCase().replace(/ё/g, 'е');
-}
-
-const haystacks = new WeakMap<Note, { title: string; body: string }>();
-function haystack(note: Note) {
-  let h = haystacks.get(note);
-  if (!h) {
-    let body = '';
-    for (const b of note.blocks) if (b.text) body += '\n' + b.text;
-    h = { title: fold(note.title), body: fold(body) };
-    haystacks.set(note, h);
-  }
-  return h;
-}
-
 const PATCH_KEYS = ['title', 'icon', 'cover', 'blocks', 'favorite'] as const;
 
 class LocalStore implements Store {
@@ -120,8 +110,13 @@ class LocalStore implements Store {
   private needInit = false;
   /** Stored keys that could not be read: never written, deleted or reused. */
   private unreadable = new Set<string>();
+  private damaged: Array<[string, unknown]> = [];
+  private readFailed = false;
 
   private loaded = false;
+  private firstLaunch = false;
+  private recoveryFailed = false;
+  private pendingRevision?: string;
   private loading: Promise<void> | null = null;
   private writeFailed = false;
   private failures = 0;
@@ -136,6 +131,21 @@ class LocalStore implements Store {
   private revision?: string;
   private inFlight?: WriteBatch;
   private lastTrashTime = 0;
+  // The actively edited version keeps its React key when a collision gives it a new page id.
+  private editorKeys = new Map<string, string>();
+  editorKey = (id: string) => this.editorKeys.get(id) ?? id;
+
+  keepBoth = (id: string) => {
+    const note = this.live(id);
+    if (note?.conflictOf) this.commit(replaceContent(this.snap.notes, { ...note, conflictOf: undefined }), [id]);
+  };
+
+  private fork(id: string): string {
+    const copy = newId();
+    this.editorKeys.set(copy, this.editorKey(id));
+    this.editorKeys.set(id, newId());
+    return copy;
+  }
 
   constructor(seed: Snapshot, backend: Backend, options: StoreOptions) {
     this.backend = backend;
@@ -175,7 +185,9 @@ class LocalStore implements Store {
     let data;
     try {
       data = await this.backend.load();
+      this.readFailed = false;
     } catch {
+      this.readFailed = true;
       // Keep working in memory; nothing is written until a load succeeds.
       this.scheduleRetry();
       return;
@@ -186,15 +198,26 @@ class LocalStore implements Store {
     for (const [key, raw] of data.notes) {
       const note = readNote(key, raw, t);
       if (note) {
-        stored[key] = note;
+        const old = this.base?.[key];
+        stored[key] = old && JSON.stringify(old) === JSON.stringify(note) ? old : note;
         this.lastTrashTime = Math.max(this.lastTrashTime, note.deletedAt ?? 0);
       } else unreadable.add(key);
     }
     this.unreadable = unreadable;
+    this.damaged = [...data.notes.filter(([id]) => unreadable.has(id)), ...data.unreadableJournals ?? []];
     const current = this.snap;
+    this.recoveryFailed = !!data.recoveryFailed;
     this.revision = data.revision;
     this.needInit = !this.base && !data.initialized && data.notes.length === 0;
+    if (this.needInit && this.recoveryFailed) {
+      // With no saved version there is nothing to display until recovery succeeds.
+      this.loaded = false;
+      this.scheduleRetry();
+      this.changed(true);
+      return;
+    }
     if (this.needInit) {
+      this.firstLaunch = true;
       // Keep provisional seed records separate from actual edits until initialization commits.
       this.removed.clear();
     } else {
@@ -218,14 +241,14 @@ class LocalStore implements Store {
         }
         const exists = hasOwn(stored, id) || (base && hasOwn(base, id));
         if (unreadable.has(id) || (exists && !unchanged(id))) {
-          remap.set(id, newId());
+          remap.set(id, this.fork(id));
         }
       }
       const mapId = (id: string) => remap.get(id) ?? id;
       for (const id of this.dirty) {
         const note = current.notes[id];
         const parentId = note.parentId === null ? null : mapId(note.parentId);
-        notes[mapId(id)] = { ...note, id: mapId(id), parentId };
+        notes[mapId(id)] = { ...note, id: mapId(id), parentId, ...(remap.has(id) ? { conflictOf: id } : {}) };
       }
       const ui = this.uiDirty || this.base || remap.size ? current : readUi(data.ui) ?? current;
       this.base = stored;
@@ -235,8 +258,9 @@ class LocalStore implements Store {
       this.snap = this.withUi(notes, selectedId, ui.expanded.map(mapId));
       if (remap.size) this.uiDirty = true;
     }
-    this.loaded = true;
-    this.retryCleanup();
+    this.loaded = !this.recoveryFailed;
+    if (this.recoveryFailed) this.scheduleRetry();
+    else this.retryCleanup();
     this.writeFailed = false;
     this.schedule();
     this.changed(true);
@@ -261,6 +285,19 @@ class LocalStore implements Store {
       this.listeners.delete(entry);
     };
   };
+
+  storageState = () => !this.base && !this.loaded ? 'unavailable' as const :
+    this.recoveryFailed ? 'recovery' as const : 'ready' as const;
+  unreadableCount = () => this.damaged.length;
+  unreadableData = () => JSON.stringify(this.damaged);
+  refreshForBackup = async (): Promise<boolean> => {
+    await this.flush();
+    if (this.status() !== 'saved') return false;
+    // The other tab may have committed notes since this one was last used.
+    await this.load();
+    return !this.readFailed && this.loaded && !this.damaged.length;
+  };
+  isFirstLaunch = () => this.firstLaunch;
 
   status = (): SaveStatus => {
     if (!this.loaded || this.writeFailed) return 'error';
@@ -333,9 +370,12 @@ class LocalStore implements Store {
       put: ids.map((id) => [id, JSON.stringify(notes[id])]),
       remove: [...this.removed],
     };
-    if (this.needInit) batch.initialize = true;
+    if (this.needInit) {
+      batch.initialize = true;
+      batch.edited = [...this.dirty];
+    }
     if (this.uiDirty || this.needInit) batch.ui = JSON.stringify({ selectedId, expanded });
-    if (this.needInit || ids.length || this.removed.size) batch.nextRevision = newId();
+    if (this.needInit || ids.length || this.removed.size) batch.nextRevision = this.pendingRevision ??= newId();
     return batch;
   }
 
@@ -350,6 +390,7 @@ class LocalStore implements Store {
         const uiWritten = this.uiDirty;
         const init = this.needInit;
         const batch = this.pendingBatch();
+        this.pendingRevision = undefined;
         this.inFlight = batch;
         const removedIds = batch.remove;
         this.dirty.clear();
@@ -367,6 +408,7 @@ class LocalStore implements Store {
           if (uiWritten) this.uiDirty = true;
           if (init) this.needInit = true;
           if (error instanceof StaleWrite) {
+            this.inFlight = undefined;
             this.loaded = false;
             await this.load();
             continue;
@@ -398,19 +440,33 @@ class LocalStore implements Store {
     }
   }
 
+  // Close handlers cannot await IndexedDB. Include per-record preimages so a
+  // changed notebook revision alone cannot invalidate an unrelated edit.
+  prepareClose = (): boolean => {
+    if (!this.dirty.size && !this.removed.size && !this.inFlight?.nextRevision && !this.needInit) return true;
+    if (!this.backend.checkpoint || (!this.loaded && !this.base)) return false;
+    const batches: WriteBatch[] = [];
+    const earlier = new Map<string, string | null>();
+    const capture = (batch: WriteBatch) => {
+      if (!batch.nextRevision) return;
+      const previous: Array<[string, string | null]> = [];
+      for (const id of [...batch.put.map(([id]) => id), ...batch.remove]) {
+        const note = this.base?.[id];
+        previous.push([id, earlier.has(id) ? earlier.get(id)! : note ? JSON.stringify(note) : null]);
+      }
+      batches.push({ ...batch, previous });
+      for (const [id, value] of batch.put) earlier.set(id, value);
+      for (const id of batch.remove) earlier.set(id, null);
+    };
+    if (this.inFlight) capture(this.inFlight);
+    if (this.hasPending()) capture(this.pendingBatch(this.inFlight?.nextRevision));
+    return this.backend.checkpoint(batches) === true;
+  };
+
   flush = async (): Promise<void> => {
     if (!this.loaded && this.hasPending()) await this.load();
     else if (this.loading) await this.loading;
-    // A pagehide handler cannot await IndexedDB. Back up both the write already in
-    // progress and any newer edits, in order, until the transaction commits.
-    if (this.loaded && this.backend.checkpoint) {
-      const batches = this.inFlight?.nextRevision ? [this.inFlight] : [];
-      if (this.hasPending()) {
-        const pending = this.pendingBatch(this.inFlight?.nextRevision);
-        if (pending.nextRevision) batches.push(pending);
-      }
-      if (batches.length) this.backend.checkpoint(batches);
-    }
+    this.prepareClose();
     // Wait for a write in progress, then write whatever is still pending (once, even after a failure).
     for (let i = 0; i < 2; i++) {
       if (this.flushing) await this.flushing;
@@ -473,10 +529,40 @@ class LocalStore implements Store {
     return id;
   };
 
-  update = (id: string, patch: NotePatch): void => {
+  importArchive = (json: string): number => {
+    const incoming = parseArchive(json);
+    const pages = Object.values(incoming.notes).sort(compareNotes);
+    if (!pages.length) return 0;
+    const ids = new Map(pages.map(n => [n.id, newId()]));
+    const notes = { ...this.snap.notes };
+    let rootOrder = this.endOrder(null);
+    for (const page of pages) {
+      const id = ids.get(page.id)!;
+      const parentId = page.parentId === null ? null : ids.get(page.parentId)!;
+      const conflictOf = page.conflictOf ? ids.get(page.conflictOf) : undefined;
+      notes[id] = { ...page, id, parentId, conflictOf, order: parentId ? page.order : rootOrder++ };
+      this.lastTrashTime = Math.max(this.lastTrashTime, page.deletedAt ?? 0);
+    }
+    const selected = incoming.selectedId ?? pages.find(n => n.deletedAt === null)?.id;
+    this.commit(notes, ids.values(), {
+      expanded: [...this.snap.expanded, ...incoming.expanded.map(id => ids.get(id)!)],
+      selectedId: selected ? ids.get(selected)! : this.snap.selectedId,
+    });
+    return pages.length;
+  };
+
+  update = (id: string, patch: NotePatch, base?: Pick<Note, 'title' | 'blocks'>): void => {
     const notes = this.snap.notes;
     if (typeof id !== 'string' || !hasOwn(notes, id) || !isObject(patch)) return;
     const prev = notes[id];
+    // A delayed input must never use the revision of a different document.
+    if (base && (prev.title !== base.title ||
+        (prev.blocks !== base.blocks && JSON.stringify(prev.blocks) !== JSON.stringify(base.blocks)))) {
+      const copy = this.fork(id);
+      const draft = { ...prev, ...base, ...patch, id: copy, conflictOf: id, deletedAt: null, updatedAt: this.now() };
+      this.commit({ ...notes, [copy]: draft }, [copy], { selectedId: copy });
+      return;
+    }
     let next: Note | null = null;
     for (const key of PATCH_KEYS) {
       if (!hasOwn(patch, key)) continue;
@@ -580,12 +666,11 @@ class LocalStore implements Store {
     const notes0 = this.snap.notes;
     if (typeof id !== 'string' || !hasOwn(notes0, id) || notes0[id].deletedAt === null) return;
     const note = notes0[id];
-    const when = note.deletedAt;
     const notes = { ...notes0 };
-    const ids = [id, ...descendantIds(this.snap, id).filter((x) => notes0[x].deletedAt === when)];
+    const ids = deletionGroup(this.snap, id);
     for (const x of ids) notes[x] = { ...notes[x], deletedAt: null };
     const p = parentOf(this.snap, id);
-    if (p === null || notes0[p].deletedAt !== null) {
+    if (note.parentId !== null && (p === null || notes0[p].deletedAt !== null)) {
       // The parent is gone or still in the trash: bring the note back at the root.
       notes[id] = { ...notes[id], parentId: null, order: this.endOrder(null) };
     }
@@ -595,7 +680,7 @@ class LocalStore implements Store {
   purge = (id: string): void => {
     const notes0 = this.snap.notes;
     if (typeof id !== 'string' || !hasOwn(notes0, id) || notes0[id].deletedAt === null) return;
-    const ids = [id, ...descendantIds(this.snap, id)];
+    const ids = deletionGroup(this.snap, id);
     const notes = { ...notes0 };
     for (const x of ids) {
       delete notes[x];
@@ -603,11 +688,20 @@ class LocalStore implements Store {
       this.removed.add(x);
     }
     const gone = new Set(ids);
+    // Earlier deletion groups stay independent, with valid parent links even in an export.
+    const detached: string[] = [];
+    let order = this.endOrder(null);
+    for (const note of Object.values(notes)) {
+      if (note.parentId !== null && gone.has(note.parentId)) {
+        notes[note.id] = { ...note, parentId: null, order: order++ };
+        detached.push(note.id);
+      }
+    }
     const expanded = this.snap.expanded.some((x) => gone.has(x))
       ? this.snap.expanded.filter((x) => !gone.has(x))
       : this.snap.expanded;
     const selectedId = this.snap.selectedId !== null && gone.has(this.snap.selectedId) ? null : this.snap.selectedId;
-    this.commit(notes, [], { selectedId, expanded });
+    this.commit(notes, detached, { selectedId, expanded });
   };
 
   search = (query: string): Note[] => {
@@ -616,21 +710,26 @@ class LocalStore implements Store {
     const terms = q.split(/\s+/);
     const scored: Array<{ note: Note; rank: number }> = [];
     const notes = this.snap.notes;
+    const inPath = pathMatcher((note) => {
+      const parent = parentOf(this.snap, note.id);
+      return parent ? notes[parent] : undefined;
+    });
     for (const id in notes) {
       const note = notes[id];
       if (note.deletedAt !== null) continue;
-      const h = haystack(note);
-      let all = true;
+      const h = searchFields(note);
       let inTitle = 0;
+      let onPage = 0;
       for (const term of terms) {
         if (h.title.includes(term)) inTitle++;
-        else if (!h.body.includes(term)) {
-          all = false;
-          break;
-        }
+        else if (!h.body.includes(term)) continue;
+        onPage++;
       }
-      if (!all) continue;
-      const rank = h.title.startsWith(q) ? 0 : h.title.includes(q) ? 1 : inTitle === terms.length ? 2 : inTitle ? 3 : 4;
+      // Never match a whole subtree just because an ancestor matched.
+      if (!onPage) continue;
+      const qualified = onPage < terms.length;
+      if (qualified && !terms.every((term) => h.title.includes(term) || h.body.includes(term) || inPath(note, term))) continue;
+      const rank = qualified ? 5 : h.title.startsWith(q) ? 0 : h.title.includes(q) ? 1 : inTitle === terms.length ? 2 : inTitle ? 3 : 4;
       scored.push({ note, rank });
     }
     scored.sort((a, b) => a.rank - b.rank || b.note.updatedAt - a.note.updatedAt || compareNotes(a.note, b.note));

@@ -1,46 +1,75 @@
 import { useMemo, useState } from 'react';
 import { FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
 import { RotateCcw, Trash as TrashIcon } from '../../icons';
-import { ancestors } from '../../core';
+import type { Note } from '../../core';
+import { deletionGroup } from '../../core/tree';
+import { firstLine, fold } from '../../core/search';
 import PageIcon from '../../PageIcon';
-import { listEqual, useSnapshot, useUi } from '../context';
+import { useSnapshot, useUi, type Ui } from '../context';
 import { IconButton, Tap } from '../primitives';
 import { color, untitled } from '../theme';
-import { relativeTime, trashRoots } from '../tree';
+import { head, pathLabel, plural, relativeTime, trashRoots } from '../tree';
 import { Dialog, dialogStyles } from './Dialog';
 
-type Item = { id: string; title: string; icon: string; deletedAt: number; from: string };
+const name = (note: Note) => head(note).title || untitled;
+
+/** Both entry points show the exact group the store would remove. */
+export function confirmPurge(ui: Ui, id: string) {
+  const snapshot = ui.store.getSnapshot();
+  const ids = deletionGroup(snapshot, id);
+  if (!ids.length) return;
+  const path = pathLabel(snapshot, id, untitled);
+  const names = ids.map((key) => name(snapshot.notes[key]));
+  const count = plural(ids.length, 'заметка будет удалена', 'заметки будут удалены', 'заметок будут удалены');
+  const excerpt = snapshot.notes[id].title.trim() && firstLine(snapshot.notes[id]);
+  const message = [
+    path ? `Из «${path}»` : 'Верхний уровень',
+    `${ids.length} ${count} без возможности восстановления.`,
+    names.map((title) => `• ${title}`).join('\n'),
+    excerpt && `«${excerpt}»`,
+    'Заметки, удалённые отдельно, останутся в корзине.',
+  ].filter(Boolean).join('\n\n');
+
+  ui.open({
+    type: 'confirm',
+    title: 'Удалить навсегда?',
+    message,
+    confirmLabel: 'Удалить навсегда',
+    destructive: true,
+    onConfirm: () => ui.attempt(() => {
+      const latest = ui.store.getSnapshot();
+      const now = deletionGroup(latest, id);
+      if (now.length !== ids.length || now.some((key, i) => key !== ids[i] ||
+          latest.notes[key].deletedAt !== snapshot.notes[key].deletedAt ||
+          latest.notes[key].updatedAt !== snapshot.notes[key].updatedAt)) {
+        ui.toast('Корзина изменилась. Проверьте список ещё раз.');
+        return;
+      }
+      ui.store.purge(id);
+    }, 'Не удалось удалить заметку'),
+  });
+}
 
 export default function Trash() {
   const ui = useUi();
   const [query, setQuery] = useState('');
-  const items = useSnapshot(
-    (s) =>
-      trashRoots(s).map((n): Item => {
-        const parent = ancestors(s, n.id).at(-1);
-        return { id: n.id, title: n.title, icon: n.icon, deletedAt: n.deletedAt ?? 0, from: parent ? parent.title || untitled : '' };
-      }),
-    listEqual,
-  );
+  const snapshot = useSnapshot((s) => s);
+  const { groups, deleted } = useMemo(() => ({
+    groups: trashRoots(snapshot),
+    deleted: Object.values(snapshot.notes).filter((n) => n.deletedAt !== null),
+  }), [snapshot]);
   const shown = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return q ? items.filter((i) => (i.title || untitled).toLowerCase().includes(q)) : items;
-  }, [items, query]);
+    const q = fold(query.trim());
+    if (!q) return groups;
+    // Allow recovery of just a matching page, even if its parent was deleted with it.
+    return deleted.filter((n) => fold(name(n)).includes(q) || n.blocks.some((b) => fold(b.text).includes(q)))
+      .sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0));
+  }, [groups, deleted, query]);
 
-  const purge = (item: Item) =>
-    ui.open({
-      type: 'confirm',
-      title: 'Удалить навсегда?',
-      message: `«${item.title || untitled}» и все вложенные заметки будут удалены без возможности восстановления.`,
-      confirmLabel: 'Удалить навсегда',
-      destructive: true,
-      onConfirm: () => ui.attempt(() => ui.store.purge(item.id), 'Не удалось удалить заметку'),
-    });
-
-  const restore = (item: Item) =>
+  const restore = (item: Note) =>
     ui.attempt(() => {
       ui.store.restore(item.id);
-      ui.toast(`«${item.title || untitled}» восстановлена`, { label: 'Открыть', run: () => {
+      ui.toast(`«${name(item)}» восстановлена`, { label: 'Открыть', run: () => {
         ui.close();
         ui.selectNote(item.id);
       } });
@@ -48,11 +77,12 @@ export default function Trash() {
 
   return (
     <Dialog title="Корзина" width={520}>
-      {(items.length > 6 || !!query) && (
+      {(deleted.length > 1 || !!query) && (
         <TextInput
           value={query}
           onChangeText={setQuery}
           placeholder="Найти в корзине…"
+          accessibilityLabel="Найти в корзине"
           placeholderTextColor={color.textFaint}
           style={dialogStyles.input}
         />
@@ -62,37 +92,38 @@ export default function Trash() {
         keyExtractor={(i) => i.id}
         style={styles.list}
         keyboardShouldPersistTaps="handled"
-        ListEmptyComponent={<Text style={dialogStyles.emptyText}>{items.length ? 'Ничего не найдено' : 'Корзина пуста'}</Text>}
-        renderItem={({ item }) => (
-          <Tap
-            accessibilityRole="button"
-            onPress={() => {
-              ui.close();
-              ui.selectNote(item.id);
-            }}
-            style={({ hovered, pressed }) => [dialogStyles.row, styles.row, (hovered || pressed) && { backgroundColor: color.hoverMain }]}
-          >
-            <PageIcon icon={item.icon} size={19} />
-            <View style={styles.text}>
-              <Text numberOfLines={1} style={[dialogStyles.rowTitle, !item.title && { color: color.textMuted }]}>
-                {item.title || untitled}
-              </Text>
-              <Text numberOfLines={1} style={dialogStyles.rowMeta}>
-                {relativeTime(item.deletedAt)}
-                {item.from ? ` · из «${item.from}»` : ''}
-              </Text>
-            </View>
-            <IconButton label="Восстановить" onPress={() => restore(item)}>
-              <RotateCcw size={16} color={color.textMuted} strokeWidth={1.9} />
-            </IconButton>
-            <IconButton label="Удалить навсегда" hoverColor={color.dangerSoft} onPress={() => purge(item)}>
-              <TrashIcon size={16} color={color.textMuted} strokeWidth={1.9} />
-            </IconButton>
-          </Tap>
-        )}
+        ListEmptyComponent={<Text style={dialogStyles.emptyText}>{deleted.length ? 'Ничего не найдено' : 'Корзина пуста'}</Text>}
+        renderItem={({ item }) => {
+          const from = pathLabel(snapshot, item.id, untitled) || 'Верхний уровень';
+          const excerpt = item.title.trim() && firstLine(item);
+          return (
+            <Tap
+              accessibilityRole="button"
+              onPress={() => {
+                ui.close();
+                ui.selectNote(item.id);
+              }}
+              style={({ hovered, pressed }) => [dialogStyles.row, styles.row, (hovered || pressed) && { backgroundColor: color.hoverMain }]}
+            >
+              <PageIcon icon={item.icon} size={19} />
+              <View style={styles.text}>
+                <Text numberOfLines={1} style={dialogStyles.rowTitle}>{name(item)}</Text>
+                <Text style={dialogStyles.rowMeta}>{from}</Text>
+                {!!excerpt && <Text numberOfLines={1} style={styles.excerpt}>{excerpt}</Text>}
+                <Text style={dialogStyles.rowMeta}>{relativeTime(item.deletedAt ?? 0)}</Text>
+              </View>
+              <IconButton label="Восстановить" size={ui.compact ? 40 : 32} onPress={() => restore(item)}>
+                <RotateCcw size={16} color={color.textMuted} strokeWidth={1.9} />
+              </IconButton>
+              <IconButton label="Удалить навсегда" size={ui.compact ? 40 : 32} hoverColor={color.dangerSoft} onPress={() => confirmPurge(ui, item.id)}>
+                <TrashIcon size={16} color={color.textMuted} strokeWidth={1.9} />
+              </IconButton>
+            </Tap>
+          );
+        }}
       />
-      {!!items.length && (
-        <Text style={dialogStyles.footerHint}>Заметки восстанавливаются вместе со вложенными страницами.</Text>
+      {!!deleted.length && (
+        <Text style={dialogStyles.footerHint}>Вложенные заметки можно найти и восстановить отдельно.</Text>
       )}
     </Dialog>
   );
@@ -100,6 +131,7 @@ export default function Trash() {
 
 const styles = StyleSheet.create({
   list: { flexGrow: 0, flexShrink: 1, paddingVertical: 4 },
-  row: { paddingVertical: 6, paddingRight: 6 },
-  text: { flex: 1, minWidth: 0, gap: 1 },
+  row: { paddingVertical: 8, paddingRight: 6 },
+  text: { flex: 1, minWidth: 0, gap: 2 },
+  excerpt: { ...dialogStyles.rowMeta, color: color.textSoft },
 });

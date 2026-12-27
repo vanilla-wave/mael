@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
@@ -11,6 +11,7 @@ import { openStore, type Store } from './src/core';
 import { seed } from './src/seed';
 import { BrandMark, Button } from './src/ui/primitives';
 import { color, font } from './src/ui/theme';
+import { openNoteLink } from './src/ui/usePageHistory';
 import Workspace from './src/ui/Workspace';
 
 type Boot = { status: 'loading' } | { status: 'ready'; store: Store } | { status: 'failed'; error: unknown };
@@ -22,7 +23,10 @@ export default function App() {
   const load = useCallback(() => {
     setBoot({ status: 'loading' });
     openStore(seed).then(
-      (store) => setBoot({ status: 'ready', store }),
+      (store) => {
+        if (store.storageState() === 'ready') openNoteLink(store);
+        setBoot({ status: 'ready', store });
+      },
       (error) => setBoot({ status: 'failed', error }),
     );
   }, []);
@@ -34,7 +38,7 @@ export default function App() {
     <SafeAreaProvider style={styles.root}>
       <StatusBar style="dark" />
       {boot.status === 'ready' && fontsReady ? (
-        <Workspace store={boot.store} />
+        <Notebook store={boot.store} />
       ) : boot.status === 'failed' ? (
         <View style={styles.center}>
           <BrandMark size={40} />
@@ -51,6 +55,21 @@ export default function App() {
         </View>
       )}
     </SafeAreaProvider>
+  );
+}
+
+function Notebook({ store }: { store: Store }) {
+  const state = useSyncExternalStore(store.subscribe, store.storageState, store.storageState);
+  if (state !== 'unavailable') return <Workspace store={store} />;
+  return (
+    <View style={styles.center} accessibilityRole="alert">
+      <BrandMark size={40} />
+      <Text style={styles.title}>Не удалось прочитать заметки</Text>
+      <Text style={styles.message}>
+        Проверьте доступ к локальному хранилищу. Данные на устройстве не изменены.
+      </Text>
+      <Button kind="primary" label="Попробовать снова" onPress={store.retry} />
+    </View>
   );
 }
 

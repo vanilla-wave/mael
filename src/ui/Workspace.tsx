@@ -1,15 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { usePageHistory } from './usePageHistory';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Animated, AppState, BackHandler, Keyboard, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
-  ArrowDown, ArrowUp, CloudOff, FilePlus, FolderInput, ImageOff, ImagePlus, PanelLeft, Star, Sticker, Trash as TrashIcon,
+  ArrowDown, ArrowUp, CloudOff, Copy, FilePlus, FolderInput, ImageOff, ImagePlus, PanelLeft, Star, Sticker, Trash as TrashIcon,
 } from '../icons';
 import { children, type Store } from '../core';
+import { setStringAsync } from 'expo-clipboard';
+import { serializeDoc } from '../editor/model';
+import { firstLine } from '../core/search';
 import { covers } from '../art';
 import { UiContext, useSaveStatus, useStoreSelector, useUi, type MenuItem, type Overlay, type Rect, type Ui } from './context';
+import { useDialogLayer } from './overlays/useDialogLayer';
 import { Confirm, Menu } from './overlays/Dialog';
+import { PageNotice, Versions } from './Versions';
+import Archive from './overlays/Archive';
 import Move from './overlays/Move';
 import { CoverPicker, IconPicker } from './overlays/Pickers';
 import Search from './overlays/Search';
@@ -32,6 +39,8 @@ export default function Workspace({ store }: { store: Store }) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [overlays, setOverlays] = useState<Overlay[]>([]);
   const [toast, setToast] = useState<Toast | null>(null);
+  const recent = useRef<string[]>([]);
+  const [target, setTarget] = useState<{ noteId: string; id: string; start: number; end: number } | null>(null);
   const [freshId, setFreshId] = useState<string | null>(null);
   const state = useRef({ compact, sidebarOpen, drawerOpen, overlays });
   state.current = { compact, sidebarOpen, drawerOpen, overlays };
@@ -54,8 +63,10 @@ export default function Workspace({ store }: { store: Store }) {
     };
     const closeDrawer = () => setDrawerOpen(false);
 
-    const selectNote = (id: string) =>
+    const selectNote: Ui['selectNote'] = (id, match) =>
       attempt(() => {
+        if (match) setTarget({ noteId: id, id: match.blockId, start: match.start, end: match.end });
+        else setTarget(null);
         store.select(id);
         revealNote(store, id);
         closeDrawer();
@@ -72,7 +83,8 @@ export default function Workspace({ store }: { store: Store }) {
     const doTrash = (id: string) =>
       attempt(() => {
         const before = store.getSnapshot();
-        const title = before.notes[id]?.title || untitled;
+        if (!isLive(before, id)) return;
+        const title = before.notes[id]?.title.trim() || firstLine(before.notes[id]) || untitled;
         const parentId = parentIdOf(before, id);
         store.trash(id);
         const after = store.getSnapshot();
@@ -84,18 +96,19 @@ export default function Workspace({ store }: { store: Store }) {
           label: 'Отменить',
           run: () => attempt(() => {
             store.restore(id);
-            selectNote(id);
+            selectNote(isLive(store.getSnapshot(), before.selectedId) ? before.selectedId : id);
           }, 'Не удалось восстановить заметку'),
         });
       }, 'Не удалось удалить заметку');
 
     const trashNote = (id: string) => {
       const s = store.getSnapshot();
+      if (!isLive(s, id)) return;
       const nested = liveDescendants(s, id).size;
       if (!nested) return doTrash(id);
       open({
         type: 'confirm',
-        title: `Удалить «${s.notes[id]?.title || untitled}»?`,
+        title: `Удалить «${s.notes[id]?.title.trim() || firstLine(s.notes[id]) || untitled}»?`,
         message: `Вместе с ней в корзину попадут ${nested} ${plural(nested, 'вложенная заметка', 'вложенные заметки', 'вложенных заметок')}. Их можно будет восстановить.`,
         confirmLabel: 'В корзину',
         destructive: true,
@@ -108,7 +121,7 @@ export default function Workspace({ store }: { store: Store }) {
       else setSidebarOpen((v) => !v);
     };
 
-    const noteMenu = (id: string, anchor: Rect | null, place: 'row' | 'page') => {
+    const noteMenu = (id: string, anchor: Rect | null, place: 'row' | 'page' | 'favorite') => {
       const s = store.getSnapshot();
       const note = s.notes[id];
       if (!note || note.deletedAt !== null) return;
@@ -124,6 +137,14 @@ export default function Workspace({ store }: { store: Store }) {
           icon: Star,
           run: () => attempt(() => store.update(id, { favorite: !note.favorite }), 'Не удалось изменить избранное'),
         },
+        place === 'page' && {
+          label: 'Копировать заметку', icon: Copy,
+          run: () => {
+            const text = serializeDoc(note);
+            void setStringAsync(text).then(ok => showToast(ok ? 'Заметка скопирована' : 'Буфер обмена недоступен'),
+              () => showToast('Буфер обмена недоступен'));
+          },
+        },
         { label: 'Новая вложенная заметка', icon: FilePlus, run: () => createNote(id) },
         'divider',
         { label: note.icon ? 'Сменить иконку' : 'Добавить иконку', icon: Sticker, run: () => open({ type: 'icon', id }) },
@@ -135,8 +156,8 @@ export default function Workspace({ store }: { store: Store }) {
         },
         'divider',
         { label: 'Переместить в…', icon: FolderInput, run: () => open({ type: 'move', id }) },
-        { label: 'Поднять выше', icon: ArrowUp, disabled: at <= 0, run: () => reorder(siblings[at - 1]?.id) },
-        {
+        place !== 'favorite' && { label: 'Поднять выше', icon: ArrowUp, disabled: at <= 0, run: () => reorder(siblings[at - 1]?.id) },
+        place !== 'favorite' && {
           label: 'Опустить ниже',
           icon: ArrowDown,
           disabled: at < 0 || at >= siblings.length - 1,
@@ -154,54 +175,20 @@ export default function Workspace({ store }: { store: Store }) {
       open({ type: 'menu', anchor, items: items.filter((i): i is MenuItem | 'divider' => i !== false) });
     };
 
-    return { store, compact, open, close, toast: showToast, attempt, selectNote, createNote, trashNote, noteMenu, toggleSidebar };
+    return { store, compact, recentIds: () => recent.current, open, close, toast: showToast, attempt, selectNote, createNote, trashNote, noteMenu, toggleSidebar };
   }, [store, compact]);
 
   // Back/forward history of opened notes.
   const selectedId = useStoreSelector(store, (s) => s.selectedId);
-  const [history, setHistory] = useState<{ stack: string[]; index: number }>({ stack: [], index: -1 });
-  const travelling = useRef<string | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (selectedId) recent.current = [selectedId, ...recent.current.filter(id => id !== selectedId)].slice(0, 12);
+    if (target && target.noteId !== selectedId) setTarget(null);
     if (freshId && selectedId !== freshId) setFreshId(null);
-    if (!selectedId) return;
-    if (travelling.current === selectedId) {
-      travelling.current = null;
-      return;
-    }
-    setHistory(({ stack, index }) => {
-      if (stack[index] === selectedId) return { stack, index };
-      const next = [...stack.slice(0, index + 1), selectedId].slice(-100);
-      return { stack: next, index: next.length - 1 };
-    });
-  }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const findStep = useCallback(
-    (dir: -1 | 1) => {
-      const s = store.getSnapshot();
-      for (let i = history.index + dir; i >= 0 && i < history.stack.length; i += dir) {
-        if (isLive(s, history.stack[i]) && history.stack[i] !== s.selectedId) return i;
-      }
-      return -1;
-    },
-    [store, history],
-  );
-  const canBack = useStoreSelector(store, () => findStep(-1) >= 0);
-  const canForward = useStoreSelector(store, () => findStep(1) >= 0);
-  const travel = useCallback(
-    (dir: -1 | 1) => {
-      const i = findStep(dir);
-      if (i < 0) return;
-      const id = history.stack[i];
-      travelling.current = id;
-      setHistory((h) => ({ ...h, index: i }));
-      ui.selectNote(id);
-    },
-    [findStep, history, ui],
-  );
-  const travelRef = useRef(travel);
-  travelRef.current = travel;
-  const findStepRef = useRef(findStep);
-  findStepRef.current = findStep;
+  }, [selectedId, freshId, target]);
+  const { canBack, canForward, travel, findStep } = usePageHistory(ui, selectedId, () => {
+    setDrawerOpen(false);
+    setOverlays([]);
+  });
 
   // Keyboard: shortcuts on web/desktop, back button on Android.
   useEffect(() => {
@@ -214,7 +201,7 @@ export default function Workspace({ store }: { store: Store }) {
     if (!isWeb) {
       const sub = BackHandler.addEventListener('hardwareBackPress', () => {
         if (escape()) return true;
-        if (findStepRef.current(-1) >= 0) return travelRef.current(-1), true;
+        if (findStep(-1) >= 0) return travel(-1), true;
         return false;
       });
       return () => sub.remove();
@@ -224,7 +211,7 @@ export default function Workspace({ store }: { store: Store }) {
       const top = state.current.overlays.at(-1);
       if (e.key === 'Escape') {
         if (escape()) e.preventDefault();
-        else (document.activeElement as HTMLElement | null)?.blur?.();
+        else if (!(e.target instanceof HTMLTextAreaElement)) (document.activeElement as HTMLElement | null)?.blur?.();
         return;
       }
       if (!mod || e.altKey) return;
@@ -232,7 +219,7 @@ export default function Workspace({ store }: { store: Store }) {
         e.preventDefault();
         if (top?.type === 'search') ui.close();
         else if (!top) ui.open({ type: 'search' });
-      } else if (e.code === 'KeyN' && !e.shiftKey && !top) {
+      } else if (((e.code === 'KeyN' && !e.shiftKey) || (e.code === 'Enter' && e.shiftKey)) && !top) {
         e.preventDefault();
         ui.createNote(null);
       } else if (e.code === 'Backslash' && !top) {
@@ -240,24 +227,32 @@ export default function Workspace({ store }: { store: Store }) {
         ui.toggleSidebar();
       } else if ((e.code === 'BracketLeft' || e.code === 'BracketRight') && !top) {
         e.preventDefault();
-        travelRef.current(e.code === 'BracketLeft' ? -1 : 1);
+        travel(e.code === 'BracketLeft' ? -1 : 1);
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [ui]);
+  }, [ui, travel, findStep]);
 
   // Write pending changes whenever the app leaves the foreground or the page is closed.
   useEffect(() => {
     const flush = () => void store.flush().catch(() => undefined);
     const sub = AppState.addEventListener('change', (next) => next !== 'active' && flush());
     if (!isWeb || typeof window === 'undefined') return () => sub.remove();
+    const closeWindow = (event: BeforeUnloadEvent) => {
+      const safe = store.prepareClose();
+      flush();
+      if (!safe) {
+        event.preventDefault();
+        event.returnValue = true;
+      }
+    };
     window.addEventListener('pagehide', flush);
-    window.addEventListener('beforeunload', flush);
+    window.addEventListener('beforeunload', closeWindow);
     return () => {
       sub.remove();
       window.removeEventListener('pagehide', flush);
-      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('beforeunload', closeWindow);
     };
   }, [store]);
 
@@ -269,6 +264,8 @@ export default function Workspace({ store }: { store: Store }) {
 
   useEffect(() => {
     if (!compact) setDrawerOpen(false);
+    // Menu actions depend on the layout that was visible when it was opened.
+    setOverlays(s => s.at(-1)?.type === 'menu' ? s.slice(0, -1) : s);
   }, [compact]);
 
   const drawerWidth = Math.min(312, Math.round(width * 0.86));
@@ -299,7 +296,8 @@ export default function Workspace({ store }: { store: Store }) {
               insetTop={insets.top}
             />
             <SaveErrorBanner />
-            <Page freshId={freshId} insetBottom={insets.bottom} />
+            <PageNotice />
+            <Page target={target} freshId={freshId} insetBottom={insets.bottom} />
           </View>
           {compact && (
             <Drawer open={drawerOpen} width={drawerWidth} onClose={hideSidebar}>
@@ -329,6 +327,10 @@ function OverlayView({ overlay }: { overlay: Overlay }) {
       return <Menu anchor={overlay.anchor} items={overlay.items} />;
     case 'search':
       return <Search />;
+    case 'versions':
+      return <Versions id={overlay.id} />;
+    case 'archive':
+      return <Archive />;
     case 'move':
       return <Move id={overlay.id} />;
     case 'icon':
@@ -351,9 +353,9 @@ function Drawer({ open, width, onClose, children }: { open: boolean; width: numb
       ({ finished }) => finished && !open && setMounted(false),
     );
   }, [open, progress]);
-  if (!mounted) return null;
+  if (!mounted && !open) return null;
   return (
-    <View style={[StyleSheet.absoluteFill, { zIndex: 40 }]} pointerEvents={open ? 'auto' : 'none'}>
+    <DrawerLayer open={open}>
       <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: color.scrim, opacity: progress }]}>
         <Pressable accessibilityLabel="Закрыть меню" style={StyleSheet.absoluteFill} onPress={onClose} />
       </Animated.View>
@@ -365,6 +367,17 @@ function Drawer({ open, width, onClose, children }: { open: boolean; width: numb
       >
         {children}
       </Animated.View>
+    </DrawerLayer>
+  );
+}
+
+function DrawerLayer({ open, children }: { open: boolean; children: React.ReactNode }) {
+  const ref = useDialogLayer(open);
+  return (
+    <View ref={ref} style={[StyleSheet.absoluteFill, { zIndex: 40 }]} pointerEvents={open ? 'auto' : 'none'}
+      accessibilityViewIsModal={open} accessibilityElementsHidden={!open}
+      importantForAccessibility={open ? 'yes' : 'no-hide-descendants'}>
+      {children}
     </View>
   );
 }
@@ -372,12 +385,17 @@ function Drawer({ open, width, onClose, children }: { open: boolean; width: numb
 function SaveErrorBanner() {
   const status = useSaveStatus();
   const { store } = useUi();
-  if (status !== 'error') return null;
+  const unreadable = useSyncExternalStore(store.subscribe, store.unreadableCount, store.unreadableCount);
+  if (status !== 'error' && !unreadable) return null;
+  const message = store.storageState() === 'recovery'
+    ? 'Открыта сохранённая версия. Не удалось восстановить черновик. Новые изменения пока не записаны.'
+    : status === 'error' ? 'Последние изменения не сохранены. Оставьте окно открытым и повторите запись.'
+      : 'Не удалось прочитать записей — ' + unreadable + '. Исходные данные оставлены в хранилище.';
   return (
     <View style={styles.banner} accessibilityRole="alert">
       <CloudOff size={16} color={color.danger} strokeWidth={2} />
-      <Text style={styles.bannerText}>Хранилище недоступно — последние изменения пока не сохранены.</Text>
-      <Button label="Повторить" onPress={() => store.retry()} style={styles.bannerButton} />
+      <Text style={styles.bannerText}>{message}</Text>
+      {status === 'error' && <Button label="Повторить" onPress={() => store.retry()} />}
     </View>
   );
 }
@@ -417,7 +435,7 @@ const styles = StyleSheet.create({
     paddingLeft: 12, paddingRight: 6, paddingVertical: 6, borderRadius: 8, backgroundColor: color.dangerSoft,
   },
   bannerText: { flex: 1, fontFamily: font.regular, fontSize: 13, color: '#8f2e27' },
-  bannerButton: { height: 28 },
+
   toastLayer: { paddingHorizontal: 16, alignItems: 'center', zIndex: 60 },
   floating: { position: 'absolute', left: 0, right: 0 },
   toast: {

@@ -1,3 +1,4 @@
+import { useOffline } from './useOffline';
 import { Fragment, memo, useMemo, useRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Check, ChevronLeft, ChevronRight, CloudOff, Ellipsis, LoaderCircle, Menu, PanelLeft, Star } from '../icons';
@@ -37,6 +38,13 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
     more.current.measureInWindow((x, y, width, height) => ui.noteMenu(current.id, { x, y, width, height }, 'page'));
   };
 
+  const showPath = () => ui.open({
+    type: 'menu', anchor: null,
+    items: crumbs.map((crumb, index) => ({
+      label: (index + 1) + '. ' + (crumb.title || untitled),
+      run: () => ui.selectNote(crumb.id),
+    })),
+  });
   const visible = ui.compact ? crumbs.slice(-1) : crumbs.length > 4 ? [crumbs[0], null, ...crumbs.slice(-2)] : crumbs;
 
   return (
@@ -64,9 +72,11 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
           <Fragment key={crumb ? crumb.id : 'gap'}>
             {i > 0 && <Text style={styles.slash}>/</Text>}
             {crumb ? (
-              <Crumb crumb={crumb} last={crumb === current} onPress={() => ui.selectNote(crumb.id)} />
+              <Crumb crumb={crumb} last={crumb === current} onPress={crumb === current && crumbs.length > 1 ? showPath : () => ui.selectNote(crumb.id)} />
             ) : (
-              <Text style={styles.gap}>…</Text>
+              <Tap accessibilityRole="button" accessibilityLabel="Показать весь путь" onPress={showPath}>
+                <Text style={styles.gap}>…</Text>
+              </Tap>
             )}
           </Fragment>
         ))}
@@ -75,11 +85,10 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
       {current && (
         <View style={styles.right}>
           <SaveState compact={ui.compact} />
-          {favorite && (
-            <IconButton label="Убрать из избранного" onPress={() => ui.attempt(() => ui.store.update(current.id, { favorite: false }), 'Не удалось изменить избранное')}>
-              <Star size={17} color={color.star} fill={color.star} strokeWidth={1.6} />
-            </IconButton>
-          )}
+          <IconButton label={favorite ? 'Убрать из избранного' : 'Добавить в избранное'}
+            onPress={() => ui.attempt(() => ui.store.update(current.id, { favorite: !favorite }), 'Не удалось изменить избранное')}>
+            <Star size={17} color={favorite ? color.star : color.textMuted} fill={favorite ? color.star : 'none'} strokeWidth={1.7} />
+          </IconButton>
           <IconButton ref={more} label="Действия со страницей" onPress={openMenu}>
             <Ellipsis size={19} color={color.textSoft} strokeWidth={1.9} />
           </IconButton>
@@ -107,6 +116,7 @@ function Crumb({ crumb, last, onPress }: { crumb: NoteHead; last: boolean; onPre
 function SaveState({ compact }: { compact: boolean }) {
   const ui = useUi();
   const status = useSaveStatus();
+  const offline = useOffline();
   if (status === 'error') {
     return (
       <Tap
@@ -122,14 +132,17 @@ function SaveState({ compact }: { compact: boolean }) {
   }
   const saving = status === 'saving';
   return (
-    <View style={styles.status} accessibilityLiveRegion="polite" accessibilityLabel={saving ? 'Сохранение' : 'Сохранено'}>
+    <Tap style={styles.status} accessibilityRole="button" accessibilityLiveRegion="polite"
+      accessibilityLabel={saving ? 'Сохранение' : offline === 'unavailable' ? 'Сохранено локально. Офлайн-запуск недоступен' : 'Сохранено локально. Открыть архив'}
+      onPress={() => ui.open({ type: 'archive' })}>
       {saving ? (
         <LoaderCircle size={13} color={color.textFaint} strokeWidth={2} />
       ) : (
         <Check size={14} color={color.textFaint} strokeWidth={2.2} />
       )}
       {!compact && <Text style={styles.statusText}>{saving ? 'Сохранение…' : 'Сохранено'}</Text>}
-    </View>
+      {offline === 'unavailable' && <CloudOff size={15} color={color.danger} />}
+    </Tap>
   );
 }
 

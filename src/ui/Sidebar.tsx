@@ -1,24 +1,39 @@
-import { memo, useCallback, useMemo, useRef } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import Archive from 'lucide-react-native/icons/archive';
+import type { Store } from '../core';
 import { FlatList, Platform, StyleSheet, Text, View, type ListRenderItem } from 'react-native';
 import { ChevronDown, ChevronRight, ChevronsLeft, Ellipsis, Plus, Search, SquarePen, Trash } from '../icons';
 import PageIcon from '../PageIcon';
 import useTreeDrag from './useTreeDrag';
 import { shallowEqual, useNavigationSnapshot, useUi } from './context';
 import { BrandMark, IconButton, Kbd, Tap } from './primitives';
-import { color, font, isWeb, metrics, modKey, text, untitled, web } from './theme';
-import { sidebarData, type SidebarItem } from './tree';
+import { color, font, isWeb, metrics, modKey, newNoteShortcut, text, untitled, web } from './theme';
+import { onReveal, sidebarData, type SidebarItem } from './tree';
 
 type RowItem = Extract<SidebarItem, { kind: 'row' }>;
 
 const HEADER = 40;
 const EMPTY = 72;
+const scrollPositions = new WeakMap<Store, number>();
+
+// Width and input method are independent on tablets and hybrid laptops.
+function isTouchScreen() {
+  return !isWeb || (typeof window !== 'undefined' &&
+    (navigator.maxTouchPoints > 0 || window.matchMedia?.('(any-pointer: coarse), (pointer: coarse)').matches));
+}
 
 type SidebarProps = { width: number; onCollapse: () => void; insetTop?: number; insetBottom?: number };
 
 export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBottom = 0 }: SidebarProps) {
   const ui = useUi();
-  const { rows: items, trashCount } = sidebarData(useNavigationSnapshot(true));
-  const rowHeight = ui.compact ? 40 : metrics.row;
+  const snapshot = useNavigationSnapshot(true);
+  const { rows: items, trashCount } = sidebarData(snapshot);
+  const touch = ui.compact || isTouchScreen();
+  const rowHeight = touch ? 44 : metrics.row;
+  const list = useRef<FlatList<SidebarItem>>(null);
+  const viewport = useRef(0);
+  const scrollTop = useRef(0);
+  const mounted = useRef(false);
 
   const offsets = useMemo(() => {
     const out: number[] = [];
@@ -30,6 +45,38 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
     out.push(y);
     return out;
   }, [items, rowHeight]);
+
+  const selectedKey = 't:' + snapshot.selectedId;
+  const selectedIndex = items.findIndex((row) => row.key === selectedKey);
+  const selection = useRef<number | undefined>(undefined);
+  selection.current = offsets[selectedIndex];
+  const revealSelected = useCallback(() => {
+    if (!viewport.current) return;
+    const selectedY = selection.current;
+    const previous = scrollPositions.get(ui.store) ?? 0;
+    let offset = mounted.current ? scrollTop.current : previous;
+    if (selectedY !== undefined && (selectedY < offset || selectedY + rowHeight > offset + viewport.current)) {
+      offset = Math.max(0, selectedY - Math.floor((viewport.current - rowHeight) / 2));
+    }
+    mounted.current = true;
+    if (Math.abs(offset - scrollTop.current) >= 1) {
+      list.current?.scrollToOffset({ offset, animated: false });
+    }
+  }, [rowHeight, ui.store]);
+
+  // Wait for the expanded list to finish layout. Never jump back to the selection
+  // when the user is browsing another branch and expands it by hand.
+  useLayoutEffect(() => {
+    let frame = requestAnimationFrame(revealSelected);
+    const unsubscribe = onReveal(ui.store, () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(revealSelected);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      unsubscribe();
+    };
+  }, [revealSelected, snapshot.selectedId, ui.store]);
 
   const getItemLayout = useCallback(
     (_: ArrayLike<SidebarItem> | null | undefined, index: number) => ({
@@ -43,13 +90,13 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
   const renderItem = useCallback<ListRenderItem<SidebarItem>>(
     ({ item }) =>
       item.kind === 'row' ? (
-        <Row item={item} height={rowHeight} nested={item.key.startsWith('t:')} />
+        <Row item={item} height={rowHeight} touch={touch} nested={item.key.startsWith('t:')} />
       ) : item.kind === 'header' ? (
         <SectionHeader section={item.section} />
       ) : (
         <EmptyTree />
       ),
-    [rowHeight],
+    [rowHeight, touch],
   );
 
   return (
@@ -64,15 +111,25 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
       </View>
 
       <View style={styles.commands}>
-        <Command label="Поиск" shortcut={`${modKey} K`} onPress={() => ui.open({ type: 'search' })}>
+        <Command label="Поиск" shortcut={touch ? undefined : `${modKey} K`} onPress={() => ui.open({ type: 'search' })}>
           <Search size={16} color={color.textMuted} strokeWidth={1.9} />
         </Command>
-        <Command label="Новая заметка" shortcut={`${modKey} N`} onPress={() => ui.createNote(null)}>
+        <Command label="Новая заметка" shortcut={newNoteShortcut} onPress={() => ui.createNote(null)}>
           <SquarePen size={16} color={color.textMuted} strokeWidth={1.9} />
         </Command>
       </View>
 
       <FlatList
+        ref={list}
+        onLayout={(e) => {
+          viewport.current = e.nativeEvent.layout.height;
+          if (!mounted.current) revealSelected();
+        }}
+        onScroll={(e) => {
+          scrollTop.current = Math.max(0, e.nativeEvent.contentOffset.y);
+          scrollPositions.set(ui.store, scrollTop.current);
+        }}
+        scrollEventThrottle={16}
         style={styles.flex}
         contentContainerStyle={styles.list}
         data={items}
@@ -88,6 +145,9 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
       />
 
       <View style={[styles.footer, { paddingBottom: 6 + insetBottom }]}>
+        <Command label="Архив заметок" onPress={() => ui.open({ type: 'archive' })}>
+          <Archive size={16} color={color.textMuted} strokeWidth={1.9} />
+        </Command>
         <Command label="Корзина" count={trashCount} onPress={() => ui.open({ type: 'trash' })}>
           <Trash size={16} color={color.textMuted} strokeWidth={1.9} />
         </Command>
@@ -146,28 +206,56 @@ function EmptyTree() {
   );
 }
 
-const Row = memo(function Row({ item, height, nested }: { item: RowItem; height: number; nested: boolean }) {
+const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; height: number; nested: boolean; touch: boolean }) {
   const ui = useUi();
   const more = useRef<View>(null);
   const longPressed = useRef(false);
   const { id } = item;
-  const drag = useTreeDrag(id, nested && isWeb && !ui.compact, ui.store);
+  const place = nested ? 'row' : 'favorite';
+  const [node, setNode] = useState<HTMLElement | null>(null);
+  const [focused, setFocused] = useState(false);
+  const position = useTreeDrag(id, nested && isWeb && !ui.compact, ui, node);
+  const indent = 6 + Math.min(item.depth, 4) * (touch ? 8 : 12) +
+    Math.min(Math.max(0, item.depth - 4), 8) * (touch ? 1 : 2);
+  const actionSize = touch ? 40 : 24;
+
+  useEffect(() => {
+    if (!node) return;
+    node.title = item.title || untitled;
+    const focus = () => setFocused(true);
+    const blur = (e: FocusEvent) => {
+      if (!(e.relatedTarget instanceof Node && node.contains(e.relatedTarget))) setFocused(false);
+    };
+    const contextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      if (longPressed.current) return;
+      ui.noteMenu(id, { x: e.clientX, y: e.clientY, width: 0, height: 0 }, place);
+    };
+    node.addEventListener('focusin', focus);
+    node.addEventListener('focusout', blur);
+    node.addEventListener('contextmenu', contextMenu);
+    return () => {
+      node.removeEventListener('focusin', focus);
+      node.removeEventListener('focusout', blur);
+      node.removeEventListener('contextmenu', contextMenu);
+    };
+  }, [node, item.title, id, place, ui]);
 
   const openMenu = () => {
     const target = more.current;
-    if (!target || ui.compact) return ui.noteMenu(id, null, 'row');
-    target.measureInWindow((x, y, w, h) => ui.noteMenu(id, { x, y, width: w, height: h }, 'row'));
+    if (!target || ui.compact) return ui.noteMenu(id, null, place);
+    target.measureInWindow((x, y, w, h) => ui.noteMenu(id, { x, y, width: w, height: h }, place));
   };
 
   return (
     <Tap
       accessibilityRole="button"
-      ref={drag.ref}
+      ref={isWeb ? setNode as unknown as React.Ref<View> : undefined}
       accessibilityLabel={item.title || untitled}
       aria-current={item.selected ? "page" : undefined}
       aria-expanded={item.hasChildren ? item.expanded : undefined}
       onPress={() => ui.selectNote(id)}
-      onLongPress={ui.compact || !isWeb ? () => {
+      onLongPress={touch ? () => {
         longPressed.current = true;
         openMenu();
       } : undefined}
@@ -180,22 +268,22 @@ const Row = memo(function Row({ item, height, nested }: { item: RowItem; height:
       delayLongPress={350}
       style={({ hovered, pressed }) => [
         styles.row,
-        { height, paddingLeft: 6 + Math.min(item.depth, 7) * 16 },
-        drag.position === 'inside' ? styles.dropInside : nested && item.selected ? styles.rowSelected : (hovered || pressed) && { backgroundColor: pressed ? color.pressed : color.hover },
+        { height, paddingLeft: indent },
+        position === 'inside' ? styles.dropInside : nested && item.selected ? styles.rowSelected : (hovered || pressed) && { backgroundColor: pressed ? color.pressed : color.hover },
       ]}
     >
       {({ hovered }) => {
-        const actions = hovered || (ui.compact && item.selected);
+        const actions = hovered || focused || (touch && item.selected);
         return (
           <>
-            {(drag.position === 'before' || drag.position === 'after') && (
-              <View pointerEvents="none" style={[styles.dropLine, drag.position === 'before' ? { top: 0 } : { bottom: 0 }]} />
+            {(position === 'before' || position === 'after') && (
+              <View pointerEvents="none" style={[styles.dropLine, { left: indent }, position === 'before' ? { top: 0 } : { bottom: -item.span * height }]} />
             )}
             {nested &&
               (item.hasChildren ? (
                 <IconButton
                   label={item.expanded ? 'Свернуть' : 'Развернуть'}
-                  size={20}
+                  size={touch ? 28 : 20}
                   hoverColor={color.pressed}
                   onPress={() => ui.store.toggle(id)}
                 >
@@ -206,23 +294,28 @@ const Row = memo(function Row({ item, height, nested }: { item: RowItem; height:
                   )}
                 </IconButton>
               ) : (
-                <View style={styles.chevronSpace} />
+                <View style={{ width: touch ? 28 : 20 }} />
               ))}
             <View style={styles.rowIcon}>
-              <PageIcon icon={item.icon} size={17} />
+              {item.depth >= 5
+                ? <Text accessibilityLabel={`Уровень ${item.depth + 1}`} style={styles.level}>{item.depth + 1}</Text>
+                : <PageIcon icon={item.icon} size={17} />}
             </View>
-            <Text
-              numberOfLines={1}
-              style={[styles.rowTitle, nested && item.selected && styles.rowTitleSelected, !item.title && styles.untitled]}
-            >
-              {item.title || untitled}
-            </Text>
+            <View style={styles.labelColumn}>
+              <Text
+                numberOfLines={1}
+                style={[text.label, nested && item.selected && styles.rowTitleSelected, !item.title && styles.untitled]}
+              >
+                {item.title || untitled}
+              </Text>
+              {item.conflict && <Text numberOfLines={1} style={styles.conflict}>Копия</Text>}
+            </View>
             {actions && (
-              <View style={styles.rowActions}>
-                <IconButton ref={more} label="Действия" size={22} hoverColor={color.pressed} onPress={openMenu}>
+              <View style={[styles.rowActions, { gap: touch ? 6 : 2 }]}>
+                <IconButton ref={more} label="Действия" size={actionSize} hitSlop={0} hoverColor={color.pressed} onPress={openMenu}>
                   <Ellipsis size={15} color={color.textMuted} strokeWidth={2} />
                 </IconButton>
-                <IconButton label="Добавить вложенную заметку" size={22} hoverColor={color.pressed} onPress={() => ui.createNote(id)}>
+                <IconButton label="Добавить вложенную заметку" size={actionSize} hitSlop={0} hoverColor={color.pressed} onPress={() => ui.createNote(id)}>
                   <Plus size={15} color={color.textMuted} strokeWidth={2} />
                 </IconButton>
               </View>
@@ -258,12 +351,13 @@ const styles = StyleSheet.create({
   dropInside: { backgroundColor: '#c9dcfa' },
   dropLine: { position: 'absolute', left: 6, right: 6, height: 2, backgroundColor: color.brand },
   rowSelected: { backgroundColor: color.selected },
-  chevronSpace: { width: 20 },
+  level: { ...text.small, fontSize: 11, borderLeftWidth: 1, borderLeftColor: color.textFaint, paddingLeft: 4 },
+  conflict: { ...text.small, color: color.brand, fontSize: 11 },
   rowIcon: { width: 22, alignItems: 'center' },
-  rowTitle: { ...text.label, flex: 1, marginLeft: 3 },
+  labelColumn: { flex: 1, minWidth: 0, marginLeft: 3 },
   rowTitleSelected: { fontFamily: font.semibold, color: color.text },
   untitled: { color: color.textMuted },
-  rowActions: { flexDirection: 'row', gap: 1 },
+  rowActions: { flexDirection: 'row' },
   footer: {
     paddingHorizontal: 6,
     paddingVertical: 6,

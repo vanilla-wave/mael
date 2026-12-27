@@ -7,6 +7,8 @@ export type Loaded = {
   revision?: string;
   /** True once a seed was written; a store never seeds an initialized database again. */
   initialized: boolean;
+  recoveryFailed?: boolean;
+  unreadableJournals?: Array<[string, string]>;
   /** Raw note records as stored, keyed by note id. Values are normally JSON strings. */
   notes: Array<[string, unknown]>;
   /** Raw UI record (selection and expanded notes), or null. */
@@ -26,6 +28,10 @@ export type WriteBatch = {
   ui?: string;
   /** Marks the database initialized. */
   initialize?: boolean;
+  /** Original records only included in the synchronous close journal. */
+  previous?: Array<[string, string | null]>;
+  /** During initial seeding only these records are real user edits. */
+  edited?: string[];
 };
 
 /**
@@ -36,7 +42,7 @@ export type Backend = {
   load(): Promise<Loaded>;
   write(batch: WriteBatch): Promise<void>;
   /** Best-effort synchronous backup when the host may exit before flush resolves. */
-  checkpoint?(batches: WriteBatch[]): void;
+  checkpoint?(batches: WriteBatch[]): boolean | void;
 };
 
 /** A backend kept in memory, for tests and for platforms without storage. */

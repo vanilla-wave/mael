@@ -1,4 +1,5 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
+import { recoverEdits } from './recovery';
 import { StaleWrite, type Backend, type Loaded, type WriteBatch } from './backend';
 
 const DB_NAME = 'listy';
@@ -85,58 +86,70 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
   }
 
   let backedUp = false;
-  function checkpoint(batches: WriteBatch[]) {
+  function checkpoint(batches: WriteBatch[]): boolean {
+    if (!journal) return false;
     try {
-      if (batches.length) journal?.setItem(key, JSON.stringify(batches));
-      else if (backedUp) journal?.removeItem(key);
+      if (batches.length) journal.setItem(key, JSON.stringify(batches));
+      else if (backedUp) journal.removeItem(key);
       backedUp = batches.length > 0;
+      return true;
     } catch {
-      // Quota and privacy restrictions must not block the primary save.
+      // The close handler must know whether an unsaved edit is protected.
+      return false;
     }
   }
 
-  async function recover(): Promise<boolean> {
-    if (!journal) return false;
+  async function recover(data: Loaded): Promise<Loaded> {
+    if (!journal) return data;
     let keys: string[];
     try {
       keys = Object.keys(journal).filter((id) => id.startsWith(prefix) && id !== key);
     } catch {
-      return false;
+      return data;
     }
-    let applied = false;
+    let failed = false;
+    const unreadableJournals: Array<[string, string]> = [];
     for (const id of keys) {
-      let raw: string | null;
-      let batches: WriteBatch[];
       try {
-        raw = journal.getItem(id);
+        const raw = journal.getItem(id);
         if (!raw) continue;
-        batches = JSON.parse(raw);
-      } catch {
-        continue;
-      }
-      if (!Array.isArray(batches)) continue;
-      for (const batch of batches) {
-        if (
-          typeof batch?.revision !== 'string' || typeof batch.nextRevision !== 'string' ||
-          !Array.isArray(batch.put) || !Array.isArray(batch.remove)
-        ) continue;
+        let batches: WriteBatch[];
         try {
-          await write(batch);
-          applied = true;
-        } catch (error) {
-          if (!(error instanceof StaleWrite)) throw error;
+          batches = JSON.parse(raw);
+          if (!Array.isArray(batches) || !batches.length || batches.some(b =>
+            typeof b?.revision !== 'string' || typeof b.nextRevision !== 'string' ||
+            !Array.isArray(b.put) || !Array.isArray(b.remove))) throw new Error('Invalid journal');
+        } catch {
+          unreadableJournals.push([id, raw]);
+          continue;
         }
-      }
-      try {
+        const db = await open();
+        const receipt = await request(db.transaction(META).objectStore(META).get(id));
+        const applied = batches.findLastIndex(b => b.nextRevision === receipt || b.nextRevision === data.revision);
+        if (applied < batches.length - 1) {
+          let recovered: WriteBatch;
+          try {
+            recovered = recoverEdits(batches.slice(applied + 1), data);
+          } catch {
+            // Preserve invalid input for manual recovery, without blocking
+            // writes to the database when the remaining records are sound.
+            unreadableJournals.push([id, raw]);
+            continue;
+          }
+          await write(recovered, id);
+        }
+        data = await read();
         if (journal.getItem(id) === raw) journal.removeItem(id);
       } catch {
-        // The revision still prevents a duplicate replay.
+        // Leave this journal intact, including when another tab won the race.
+        // Still show the notebook successfully read before the failed replay.
+        failed = true;
       }
     }
-    return applied;
+    return { ...data, recoveryFailed: failed, unreadableJournals };
   }
 
-  async function write(batch: WriteBatch): Promise<void> {
+  async function write(batch: WriteBatch, replayKey?: string): Promise<void> {
     const d = await open();
     const tx = d.transaction([NOTES, META], 'readwrite');
     const notes = tx.objectStore(NOTES);
@@ -153,7 +166,12 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       for (const id of batch.remove) notes.delete(id);
       if (batch.ui !== undefined) meta.put(batch.ui, UI_KEY);
       if (batch.initialize) meta.put(true, INIT_KEY);
-      if (batch.nextRevision) meta.put(batch.nextRevision, REVISION_KEY);
+      if (batch.nextRevision) {
+        meta.put(batch.nextRevision, REVISION_KEY);
+        // Keep one receipt per journal, atomically with its contents. This
+        // prevents a second replay after a crash between commit and cleanup.
+        if (replayKey || backedUp) meta.put(batch.nextRevision, replayKey ?? key);
+      }
     };
     await done(tx);
     if (stale) throw new StaleWrite();
@@ -183,7 +201,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     async load() {
       // A failed read must leave storage untouched, even when a journal exists.
       const data = await read();
-      return (await recover()) ? read() : data;
+      return recover(data);
     },
   };
 }

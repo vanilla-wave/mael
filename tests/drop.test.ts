@@ -97,3 +97,23 @@ describe('with the store', () => {
     await store.flush();
   });
 });
+
+test('undo move preserves intervening content, no-op moves never announce success', async () => {
+  const { moveWithUndo } = await import('../src/ui/drop');
+  const store = await openStoreWith(s, memoryBackend());
+  const undo: (() => void)[] = [];
+  const ui = {
+    store, attempt: (run) => run(),
+    toast: (_, action) => { if (action) undo.push(action.run); },
+  } satisfies Pick<import('../src/ui/context').Ui, 'store' | 'attempt' | 'toast'>;
+  moveWithUndo(ui, 'a', { parentId: null, beforeId: 'b' });
+  assert.equal(undo.length, 0);
+  moveWithUndo(ui, 'a', { parentId: 'b' });
+  store.update('a', { title: 'Edited after move' });
+  assert.equal(undo.length, 1);
+  undo[0]();
+  const result = store.getSnapshot();
+  assert.equal(result.notes.a.title, 'Edited after move');
+  assert.deepEqual(children(result, null).map(n => n.id), ['a', 'b', 'c']);
+  await store.flush();
+});

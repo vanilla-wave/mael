@@ -1,137 +1,188 @@
-import { useMemo, useState } from 'react';
-import { FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useId, useMemo, useRef, useState } from 'react';
+import { FlatList, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData } from 'react-native';
 import { ArrowLeft, Check, CornerDownRight, House } from '../../icons';
-import { children, isWithin } from '../../core';
+import { children } from '../../core';
+import { fold } from '../../core/search';
 import PageIcon from '../../PageIcon';
-import { useUi } from '../context';
+import { useNavigationSnapshot, useUi } from '../context';
+import { moveWithUndo } from '../drop';
 import { IconButton, Tap } from '../primitives';
-import { color, font, untitled } from '../theme';
-import { isLive, moveTargets, parentIdOf, revealNote, type NoteHead } from '../tree';
+import { color, isWeb, text, untitled } from '../theme';
+import { head, moveTargets, parentIdOf } from '../tree';
 import { Dialog, dialogStyles } from './Dialog';
 
 type Target = { id: string | null; title: string; icon: string; depth: number };
 const ROOT: Target = { id: null, title: 'Верхний уровень', icon: '', depth: 0 };
+const END: Target = { id: null, title: 'В конец', icon: '', depth: 0 };
 
-/** Two steps: choose a new parent (never the note itself or its subtree), then a place among its pages. */
+/** Choose a parent, then (if it has other pages) a position among its children. */
 export default function Move({ id }: { id: string }) {
   const ui = useUi();
-  const snapshot = ui.store.getSnapshot();
+  const snapshot = useNavigationSnapshot();
   const note = snapshot.notes[id];
-  const currentParent = note ? parentIdOf(snapshot, id) : null;
+  const currentParent = parentIdOf(snapshot, id);
   const [query, setQuery] = useState('');
+  const [positionQuery, setPositionQuery] = useState('');
   const [parent, setParent] = useState<Target | null>(null);
+  const [active, setActive] = useState(0);
+  const input = useRef<TextInput>(null);
+  const list = useRef<FlatList<Target>>(null);
+  const listId = useId();
+  const filter = parent ? positionQuery : query;
+  const q = fold(filter.trim());
 
-  const allTargets = useMemo(() => moveTargets(snapshot, id), [snapshot, id]);
-  const targets = useMemo<Target[]>(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return [ROOT, ...allTargets];
-    return allTargets.filter((t) => (t.title || untitled).toLowerCase().includes(q)).map((t) => ({ ...t, depth: 0 }));
-  }, [allTargets, query]);
+  const destinations = useMemo(() => [ROOT, ...moveTargets(snapshot, id)], [snapshot, id]);
+  const siblings = parent ? children(snapshot, parent.id) : [];
+  const targets = useMemo(() => {
+    const candidates = parent
+      ? [...siblings.filter((n) => n.id !== id).map((n) => ({ ...head(n), depth: 0 })), END]
+      : destinations;
+    return q ? candidates.filter((t) => fold(t.title || untitled).includes(q)) : candidates;
+  }, [destinations, q, id, parent, siblings]);
+  const selected = Math.min(active, targets.length - 1);
+  const at = siblings.findIndex((n) => n.id === id);
+  const currentBefore = at < 0 ? undefined : siblings[at + 1]?.id ?? null;
+  const rowHeight = !parent && q ? 56 : ui.compact ? 48 : 40;
 
-  if (!note) return null;
-  const name = note.title || untitled;
+  const reset = () => {
+    setActive(0);
+    list.current?.scrollToOffset({ offset: 0, animated: false });
+  };
 
-  const move = (parentId: string | null, beforeId?: string) => {
+  const changeParent = (next: Target | null) => {
+    setParent(next);
+    setPositionQuery('');
+    reset();
+    if (!ui.compact) input.current?.focus();
+  };
+
+  const pick = (item: Target | undefined) => {
+    if (!item) return;
+    if (parent) {
+      if (item.id === currentBefore) return;
+      ui.close();
+      moveWithUndo(ui, id, { parentId: parent.id, beforeId: item.id ?? undefined });
+      return;
+    }
+    if (children(snapshot, item.id).some((n) => n.id !== id)) return changeParent(item);
+    if (item.id === currentParent) return;
     ui.close();
-    const latest = ui.store.getSnapshot();
-    if (!isLive(latest, id) || (parentId !== null && !isLive(latest, parentId))) {
-      ui.toast('Не удалось переместить заметку');
-      return;
-    }
-    if (parentId !== null && isWithin(latest, parentId, id)) {
-      ui.toast('Нельзя переместить заметку внутрь самой себя');
-      return;
-    }
-    ui.attempt(() => {
-      ui.store.move(id, parentId, beforeId);
-      revealNote(ui.store, id);
-      ui.toast('Заметка перемещена');
-    }, 'Не удалось переместить заметку');
+    moveWithUndo(ui, id, { parentId: item.id });
   };
 
-  const pick = (target: Target) => {
-    const siblings = children(snapshot, target.id).filter((n) => n.id !== id);
-    if (!siblings.length) return move(target.id);
-    setParent(target);
+  const onKeyPress = (event: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+    const key = event.nativeEvent.key;
+    if (!targets.length || (key !== 'ArrowDown' && key !== 'ArrowUp')) return;
+    event.preventDefault();
+    const next = Math.max(0, Math.min(targets.length - 1, selected + (key === 'ArrowDown' ? 1 : -1)));
+    setActive(next);
+    list.current?.scrollToIndex({ index: next, viewPosition: 0.5, animated: false });
   };
 
-  if (parent) {
-    const siblings = children(snapshot, parent.id).filter((n) => n.id !== id);
-    const all = children(snapshot, parent.id);
-    const at = all.findIndex((n) => n.id === id);
-    const currentBefore = at >= 0 ? all[at + 1]?.id : null;
-    const places: { key: string; before?: string; label: string; head?: NoteHead }[] = [
-      ...siblings.map((n) => ({ key: 'before:' + n.id, before: n.id, label: 'Перед', head: { id: n.id, title: n.title, icon: n.icon } })),
-      { key: 'end', label: 'В конец' },
-    ];
-    return (
-      <Dialog title={`Место в «${parent.title || untitled}»`} width={460}>
-        <View style={styles.stepBar}>
-          <IconButton label="Назад к выбору страницы" onPress={() => setParent(null)}>
+  const title = note && head(note).title || untitled;
+  return (
+    <Dialog title={parent ? `Место в «${parent.title || untitled}»` : `Переместить «${title}»`} width={480}>
+      <View style={styles.inputRow}>
+        {parent && (
+          <IconButton label="Назад к выбору страницы" onPress={() => changeParent(null)}>
             <ArrowLeft size={16} color={color.textMuted} strokeWidth={2} />
           </IconButton>
-          <Text style={styles.stepText} numberOfLines={1}>Куда поставить «{name}»</Text>
-        </View>
-        <FlatList
-          data={places}
-          keyExtractor={(p) => p.key}
-          style={styles.list}
-          renderItem={({ item }) => (
-            <Tap
-              accessibilityRole="button"
-              onPress={() => move(parent.id, item.before)}
-              style={({ hovered, pressed }) => [dialogStyles.row, (hovered || pressed) && { backgroundColor: color.hoverMain }]}
-            >
-              <CornerDownRight size={15} color={color.textFaint} strokeWidth={1.8} />
-              <Text style={styles.placeLabel}>{item.label}</Text>
-              {item.head && <PageIcon icon={item.head.icon} size={17} />}
-              {item.head && (
-                <Text numberOfLines={1} style={dialogStyles.rowTitle}>{item.head.title || untitled}</Text>
-              )}
-              <View style={{ flex: 1 }} />
-              {item.before === currentBefore && <Text style={dialogStyles.rowMeta}>сейчас здесь</Text>}
-            </Tap>
-          )}
+        )}
+        <TextInput
+          ref={input}
+          autoFocus={!ui.compact}
+          value={filter}
+          onChangeText={(value) => {
+            if (parent) setPositionQuery(value);
+            else setQuery(value);
+            reset();
+          }}
+          onKeyPress={onKeyPress}
+          onSubmitEditing={() => {
+            // A wheel event can arrive immediately before Enter, even before
+            // the virtualized list has reported its new visible rows.
+            if (isWeb && selected >= 0) {
+              const box = document.getElementById(listId)?.getBoundingClientRect();
+              const row = document.getElementById(listId + '-' + selected)?.getBoundingClientRect();
+              if (!box || !row || row.top < box.top - 1 || row.bottom > box.bottom + 1) {
+                list.current?.scrollToIndex({ index: selected, viewPosition: 0.5, animated: false });
+                return;
+              }
+            }
+            pick(targets[selected]);
+          }}
+          blurOnSubmit={false}
+          submitBehavior="submit"
+          placeholder={parent ? 'Перед какой заметкой поставить…' : 'Найти страницу…'}
+          accessibilityLabel={parent ? 'Выбрать позицию' : 'Найти страницу'}
+          placeholderTextColor={color.textMuted}
+          style={[dialogStyles.input, styles.input]}
+          autoCorrect={false}
+          {...(isWeb && {
+            'aria-controls': listId,
+            'aria-activedescendant': selected >= 0 ? listId + '-' + selected : undefined,
+          })}
         />
-      </Dialog>
-    );
-  }
-
-  return (
-    <Dialog title={`Переместить «${name}»`} width={460}>
-      <TextInput
-        autoFocus={!ui.compact}
-        value={query}
-        onChangeText={setQuery}
-        placeholder="Найти страницу…"
-        placeholderTextColor={color.textFaint}
-        style={dialogStyles.input}
-        autoCorrect={false}
-      />
+      </View>
       <FlatList
+        nativeID={listId}
+        ref={list}
         data={targets}
-        keyExtractor={(t) => t.id === null ? 'root' : 'note:' + t.id}
+        keyExtractor={(t) => (parent ? 'place:' : 'target:') + (t.id === null ? 'root' : 'note:' + t.id)}
         style={styles.list}
         keyboardShouldPersistTaps="handled"
-        initialNumToRender={30}
+        initialNumToRender={24}
+        scrollEventThrottle={16}
+        onScroll={isWeb ? ({ nativeEvent: { contentOffset, layoutMeasurement } }) => {
+          const top = contentOffset.y - 4;
+          const first = Math.max(0, Math.ceil(top / rowHeight));
+          const last = Math.min(targets.length - 1, Math.floor((top + layoutMeasurement.height) / rowHeight) - 1);
+          if (last >= first) setActive(old => Math.max(first, Math.min(last, old)));
+        } : undefined}
+        getItemLayout={(_, index) => ({ index, length: rowHeight, offset: rowHeight * index })}
         ListEmptyComponent={<Text style={dialogStyles.emptyText}>Подходящих страниц нет</Text>}
-        renderItem={({ item }) => (
-          <Tap
-            accessibilityRole="button"
-            onPress={() => pick(item)}
-            style={({ hovered, pressed }) => [
-              dialogStyles.row,
-              { paddingLeft: 12 + Math.min(8, item.depth) * 16, minHeight: 34 },
-              (hovered || pressed) && { backgroundColor: color.hoverMain },
-            ]}
-          >
-            {item.id === null ? <House size={17} color={color.textMuted} strokeWidth={1.8} /> : <PageIcon icon={item.icon} size={17} />}
-            <Text numberOfLines={1} style={[dialogStyles.rowTitle, { flex: 1 }, item.id !== null && !item.title && { color: color.textMuted }]}>
-              {item.title || untitled}
-            </Text>
-            {item.id === currentParent && <Check size={15} color={color.brand} strokeWidth={2.2} />}
-          </Tap>
-        )}
+        renderItem={({ item, index }) => {
+          const current = !parent && item.id === currentParent;
+          const disabled = parent ? item.id === currentBefore : current && children(snapshot, item.id).length === 1;
+          const path: string[] = [];
+          if (!parent && q && item.id !== null) {
+            let next = parentIdOf(snapshot, item.id);
+            while (next && path.length < 4) {
+              path.push(head(snapshot.notes[next]).title || untitled);
+              next = parentIdOf(snapshot, next);
+            }
+            if (next) path.push('…');
+            if (!path.length) path.push(ROOT.title);
+          }
+          return (
+            <Tap
+              nativeID={listId + '-' + index}
+              accessibilityRole="button"
+              disabled={disabled}
+              onFocus={() => setActive(index)}
+              onPress={() => pick(item)}
+              style={({ hovered, pressed }) => [
+                dialogStyles.row,
+                { height: rowHeight, paddingLeft: 12 + (q ? 0 : Math.min(8, item.depth) * 12) },
+                (hovered || pressed) && { backgroundColor: color.hoverMain },
+                isWeb && selected === index && { backgroundColor: color.selected },
+                disabled && { opacity: 0.65 },
+              ]}
+            >
+              {parent && <CornerDownRight size={15} color={color.textMuted} strokeWidth={1.8} />}
+              {parent && item.id !== null && <Text style={text.body}>Перед</Text>}
+              {item.id !== null
+                ? <PageIcon icon={item.icon} size={17} />
+                : !parent && <House size={17} color={color.textMuted} strokeWidth={1.8} />}
+              <View style={styles.label}>
+                <Text numberOfLines={1} style={dialogStyles.rowTitle}>{item.title || untitled}</Text>
+                {!!path.length && <Text numberOfLines={1} style={dialogStyles.rowMeta}>{path.join('  ‹  ')}</Text>}
+              </View>
+              {disabled && <Text style={dialogStyles.rowMeta}>сейчас здесь</Text>}
+              {current && <Check size={15} color={color.brand} strokeWidth={2.2} />}
+            </Tap>
+          );
+        }}
       />
     </Dialog>
   );
@@ -139,10 +190,10 @@ export default function Move({ id }: { id: string }) {
 
 const styles = StyleSheet.create({
   list: { flexGrow: 0, flexShrink: 1, paddingVertical: 4 },
-  stepBar: {
-    flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingBottom: 6,
+  inputRow: {
+    flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10,
     borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.hairline,
   },
-  stepText: { flex: 1, fontFamily: font.regular, fontSize: 13, color: color.textMuted },
-  placeLabel: { fontFamily: font.regular, fontSize: 14, color: color.textMuted },
+  input: { flex: 1, minWidth: 0, paddingHorizontal: 6, borderBottomWidth: 0 },
+  label: { flex: 1, minWidth: 0 },
 });

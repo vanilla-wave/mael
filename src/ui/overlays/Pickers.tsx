@@ -38,6 +38,8 @@ export function IconPicker({ id }: { id: string }) {
   );
 }
 
+const coverNames: Record<string, string> = { japan: 'Япония', forest: 'Лес', dunes: 'Дюны' };
+
 export function CoverPicker({ id }: { id: string }) {
   const ui = useUi();
   const current = useSnapshot((s) => s.notes[id]?.cover ?? '');
@@ -52,7 +54,7 @@ export function CoverPicker({ id }: { id: string }) {
           <Tap
             key={key}
             accessibilityRole="button"
-            accessibilityLabel={`Обложка ${key}`}
+            accessibilityLabel={`Обложка «${coverNames[key]}»`}
             accessibilityState={{ selected: key === current }}
             onPress={() => choose(key)}
             style={({ hovered }) => [styles.cover, key === current && styles.coverSelected, hovered && { opacity: 0.88 }]}

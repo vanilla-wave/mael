@@ -140,9 +140,9 @@ const styles = StyleSheet.create({
   iconButton: { alignItems: 'center', justifyContent: 'center', borderRadius: 6 },
   button: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-    height: 32, paddingHorizontal: 12, borderRadius: 7, borderWidth: 1,
+    minHeight: 34, paddingVertical: 6, paddingHorizontal: 12, borderRadius: 7, borderWidth: 1,
   },
-  buttonText: { fontFamily: font.medium, fontSize: 14 },
+  buttonText: { textAlign: 'center', flexShrink: 1, fontFamily: font.medium, fontSize: 14 },
   kbd: {
     paddingHorizontal: 5, height: 19, borderRadius: 5, justifyContent: 'center',
     borderWidth: StyleSheet.hairlineWidth, borderColor: '#dcdcd8', backgroundColor: color.chip,

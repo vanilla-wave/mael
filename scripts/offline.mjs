@@ -71,14 +71,33 @@ export function patchHtml(html, app) {
 
 const REGISTER = `// Регистрация офлайн-кэша «Листов» (только web-экспорт, не Electron и не dev).
 (function () {
-  if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+  function status(value) {
+    window.listyOffline = value;
+    if (window.dispatchEvent) window.dispatchEvent(new Event('listy-offline'));
+  }
+  if (!('serviceWorker' in navigator) || !window.isSecureContext) return status('unavailable');
   if (/\\bElectron\\//.test(navigator.userAgent) || (window.process && window.process.versions && window.process.versions.electron)) return;
   if (location.protocol !== 'https:' && location.protocol !== 'http:') return;
-  window.addEventListener('load', function () {
-    navigator.serviceWorker.register('/${GENERATED.worker}', { scope: '/', updateViaCache: 'none' }).catch(function (e) {
+  status('pending');
+  function register() {
+    status('pending');
+    navigator.serviceWorker.register('/${GENERATED.worker}', { scope: '/', updateViaCache: 'none' }).then(function (registration) {
+      if (!registration) return;
+      if (registration.active) status('ready');
+      if (registration.installing) {
+        const worker = registration.installing;
+        worker.addEventListener('statechange', function () {
+          if (worker.state === 'redundant' && !registration.active) status('unavailable');
+        });
+      }
+      navigator.serviceWorker.ready.then(function () { status('ready'); });
+    }).catch(function (e) {
+      status(navigator.serviceWorker.controller ? 'ready' : 'unavailable');
       console.warn('Листы: офлайн-режим недоступен', e);
     });
-  });
+  }
+  window.addEventListener('load', register);
+  window.addEventListener('listy-prepare-offline', register);
 })();
 `;
 

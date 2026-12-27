@@ -1,5 +1,6 @@
 import React, { memo, useCallback, useRef } from 'react';
 import {
+  Linking,
   PanResponder,
   Platform,
   Pressable,
@@ -16,9 +17,12 @@ import {
 } from 'react-native';
 import { Check, Ellipsis, GripVertical, Plus } from '../icons';
 import type { Block } from '../core';
-import { bareInput, colors, type Metrics } from './theme';
+import { bareInput, colors, fonts, type Metrics } from './theme';
+import { useUi } from '../ui/context';
+import { webLinks } from './model';
 
 const isWeb = Platform.OS === 'web';
+const autoHeight = isWeb && typeof CSS !== 'undefined' && CSS.supports('field-sizing', 'content');
 
 export type Selection = { start: number; end: number };
 
@@ -36,7 +40,7 @@ export type RowApi = {
   openMenu: (id: string) => void;
   addBelow: (id: string) => void;
   registerRow: (id: string, row: View | null) => void;
-  dragBegin: (id: string) => void;
+  dragBegin: (id: string, pageY: number) => void;
   dragMove: (id: string, dy: number) => void;
   dragEnd: (id: string, moved: boolean) => void;
 };
@@ -47,6 +51,8 @@ type Props = {
   metrics: Metrics;
   api: RowApi;
   focused: boolean;
+  measure: boolean;
+  selected: boolean;
   hovered: boolean;
   placeholder: string;
   /** Wide web layout: hover handles in the left gutter. */
@@ -72,9 +78,10 @@ function BlockRowImpl(props: Props) {
     : null;
 
   const rowStyle = [
-    { marginTop: space },
-    gutter && { marginLeft: -metrics.gutter, paddingLeft: metrics.gutter },
+    { marginTop: space, paddingLeft: (block.indent ?? 0) * (metrics.compact ? 15 : 22) },
+    gutter && { marginLeft: -metrics.gutter, paddingLeft: metrics.gutter + (block.indent ?? 0) * 22 },
     overlay ? styles.raised : null,
+    props.selected && styles.selected,
     dragging && styles.dragging,
   ];
 
@@ -102,6 +109,7 @@ function BlockRowImpl(props: Props) {
   }
 
   const checked = type === 'todo' && !!block.checked;
+  const links = /https?:\/\//i.test(block.text) ? webLinks(block.text) : [];
   const textStyle: TextStyle[] = [
     typo,
     { color: type === 'h1' || type === 'h2' ? colors.title : colors.text },
@@ -119,6 +127,7 @@ function BlockRowImpl(props: Props) {
             id={id}
             api={api}
             value={block.text}
+            measure={props.measure}
             placeholder={placeholder}
             style={textStyle}
             lineHeight={typo.lineHeight}
@@ -141,12 +150,26 @@ function BlockRowImpl(props: Props) {
           </Pressable>
         ) : null}
       </View>
+      {links.map(url => <BlockLink key={url} url={url} />)}
       {overlay}
     </View>
   );
 }
 
 export const BlockRow = memo(BlockRowImpl);
+
+function BlockLink({ url }: { url: string }) {
+  const { toast } = useUi();
+  const open = () => {
+    if (isWeb) window.open(url, '_blank', 'noopener,noreferrer');
+    else Linking.openURL(url).catch(() => toast('Не удалось открыть ссылку'));
+  };
+  return (
+    <Pressable style={styles.link} accessibilityRole="link" accessibilityLabel={'Открыть ' + url} onPress={open}>
+      <Text numberOfLines={1} style={styles.linkText}>↗ {url}</Text>
+    </Pressable>
+  );
+}
 
 function Marker({ block, number, metrics, api }: { block: Block; number: number; metrics: Metrics; api: RowApi }) {
   const typo = metrics.typo[block.type];
@@ -212,21 +235,23 @@ type InputProps = {
   value: string;
   placeholder: string;
   style: TextStyle[];
+  measure: boolean;
   lineHeight: number;
 };
 
 type GrowingProps = TextInputProps & {
   inputRef?: React.Ref<TextInput>;
+  measure?: boolean;
   style: StyleProp<TextStyle>;
   value: string;
 };
 
 /**
- * A borderless multiline TextInput that grows with its content. Native inputs
- * grow on their own; on the web a hidden mirror Text defines the height so the
- * textarea never scrolls or jumps while typing.
+ * A borderless multiline TextInput that grows with its content. Where CSS
+ * can size a textarea to its contents, keep a hidden mirror only around the
+ * caret to measure visual lines. Other browsers use it for sizing too.
  */
-export function GrowingInput({ inputRef, style, value, placeholder, ...rest }: GrowingProps) {
+export function GrowingInput({ inputRef, style, value, placeholder, measure = true, ...rest }: GrowingProps) {
   const common: TextInputProps = {
     value,
     placeholder,
@@ -242,32 +267,24 @@ export function GrowingInput({ inputRef, style, value, placeholder, ...rest }: G
   if (isWeb) {
     return (
       <View>
-        <Text aria-hidden selectable={false} style={[style, styles.mirror]}>
-          {(value || placeholder || '') + '\u200b'}
-        </Text>
-        <TextInput ref={inputRef} {...common} style={[bareInput, style, styles.fill]} />
+        {(!autoHeight || measure) && (
+          <Text aria-hidden selectable={false} style={[style, styles.mirror, autoHeight && styles.fill]}>
+            {(value || placeholder || '') + '\u200b'}
+          </Text>
+        )}
+        <TextInput ref={inputRef} {...common} numberOfLines={1} style={[bareInput, style, autoHeight ? styles.autoHeight : styles.fill]} />
       </View>
     );
   }
   return <TextInput ref={inputRef} {...common} style={[bareInput, style]} />;
 }
 
-/** Measure the active character in GrowingInput's web mirror, including wrapped lines. */
-export function webLineBottom(input: TextInput, offset: number) {
-  const textarea = input as unknown as HTMLTextAreaElement;
-  const text = textarea.previousElementSibling?.firstChild;
-  if (text?.nodeType !== Node.TEXT_NODE || offset >= (text.textContent?.length ?? 0)) return textarea.getBoundingClientRect().bottom;
-  const range = document.createRange();
-  range.setStart(text, offset);
-  range.setEnd(text, offset + 1);
-  return range.getBoundingClientRect().bottom;
-}
-
-const BlockInput = memo(function BlockInput({ id, api, value, placeholder, style }: InputProps) {
+const BlockInput = memo(function BlockInput({ id, api, value, placeholder, style, measure }: InputProps) {
   return (
     <GrowingInput
       inputRef={(r: TextInput | null) => api.register(id, r)}
       value={value}
+      measure={measure}
       placeholder={placeholder}
       style={style}
       onChangeText={(t) => api.changeText(id, t)}
@@ -287,9 +304,9 @@ function Gutter({ id, api, top, width }: { id: string; api: RowApi; top: number;
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
-      onPanResponderGrant: () => {
+      onPanResponderGrant: (event) => {
         moved.current = false;
-        api.dragBegin(id);
+        api.dragBegin(id, event.nativeEvent.pageY);
       },
       onPanResponderMove: (_e, g) => {
         if (!moved.current && Math.abs(g.dy) < 4) return;
@@ -331,6 +348,9 @@ function Gutter({ id, api, top, width }: { id: string; api: RowApi; top: number;
 
 const styles = StyleSheet.create({
   raised: { zIndex: 20 },
+  autoHeight: { fieldSizing: 'content', width: '100%', minWidth: 0 } as TextStyle,
+  link: { alignSelf: 'flex-start', maxWidth: '100%', paddingVertical: 6 },
+  linkText: { fontFamily: fonts.medium, fontSize: 13, color: colors.blue },
   fill: { position: 'absolute', top: 0, left: 0, width: '100%', height: '100%' },
   dragging: { opacity: 0.35 },
   inner: { flexDirection: 'row', alignItems: 'flex-start', borderRadius: 4 },

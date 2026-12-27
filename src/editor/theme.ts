@@ -4,9 +4,9 @@ import type { BlockType } from './model';
 export const colors = {
   title: '#242528',
   text: '#37352F',
-  muted: '#9B9A97',
-  placeholder: '#B7B6B2',
-  icon: '#A5A4A0',
+  muted: '#706F6B',
+  placeholder: '#75766F',
+  icon: '#75746F',
   iconActive: '#6F6E69',
   hover: 'rgba(55, 53, 47, 0.07)',
   pressed: 'rgba(55, 53, 47, 0.12)',
