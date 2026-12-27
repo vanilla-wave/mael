@@ -9,6 +9,8 @@ import vm from 'node:vm';
 
 const script = path.resolve(__dirname, '../scripts/offline.mjs');
 const ORIGIN = 'https://listy.test';
+const artName = 'Лист #1 50%.png';
+const artUrl = '/assets/src/art/' + encodeURIComponent(artName);
 
 let tmp: string;
 let dist: string;
@@ -35,8 +37,8 @@ async function put(rel: string, content: string | Buffer) {
   await writeFile(file, content);
 }
 
-function run(...args: string[]) {
-  return spawnSync(process.execPath, [script, '--dist', dist, '--config', config, ...args], {
+function run(builder = script) {
+  return spawnSync(process.execPath, [builder, '--dist', dist, '--config', config], {
     encoding: 'utf8',
   });
 }
@@ -47,10 +49,9 @@ async function workerFiles(): Promise<string[]> {
 }
 
 // Минимальная среда service worker'а: Cache Storage в памяти и fetch из dist.
-async function loadWorker() {
+async function loadWorker(store = new Map<string, Map<string, Response>>()) {
   const src = await readFile(path.join(dist, 'sw.js'), 'utf8');
   const listeners: Record<string, (e: any) => void> = {};
-  const store = new Map<string, Map<string, Response>>();
   const net = { online: true, requests: [] as string[], override: new Map<string, string>() };
   const caches = {
     open: async (name: string) => {
@@ -123,6 +124,7 @@ before(async () => {
   await put('_expo/static/js/web/index-abc123.js.map', '{}');
   await put('assets/node_modules/@expo-google-fonts/inter/400Regular/Inter_400Regular.f00d.ttf', 'font');
   await put('assets/src/art/leaf.1234.png', 'png');
+  await put('assets/src/art/' + artName, 'art');
   await symlink(path.join(tmp, 'outside.txt'), path.join(dist, 'linked.txt'));
   const res = run();
   assert.equal(res.status, 0, res.stderr);
@@ -160,6 +162,7 @@ describe('offline build', () => {
       '/',
       '/_expo/static/js/web/index-abc123.js',
       '/assets/node_modules/@expo-google-fonts/inter/400Regular/Inter_400Regular.f00d.ttf',
+      artUrl,
       '/assets/src/art/leaf.1234.png',
       '/favicon.ico',
       '/icon-180.png',
@@ -218,6 +221,7 @@ describe('service worker', () => {
     const font = '/assets/node_modules/@expo-google-fonts/inter/400Regular/Inter_400Regular.f00d.ttf';
     assert.equal(await (await sw.request(font))!.text(), 'font');
     assert.equal(await (await sw.request(font + '?v=1'))!.text(), 'font');
+    assert.equal(await (await sw.request(artUrl))!.text(), 'art');
   });
 
   it('leaves non-precached, non-GET and cross-origin requests to the network', async () => {
@@ -246,6 +250,32 @@ describe('service worker', () => {
     assert.equal(keys.length, 2);
     assert.ok(keys.includes('other-app'));
     assert.ok(!keys.includes('listy-static-old'));
+  });
+
+  it('keeps the active shell through a failed worker-only update and a retry', async (t) => {
+    const active = await loadWorker();
+    await active.lifecycle('install');
+    await active.lifecycle('activate');
+    active.net.online = false;
+
+    const updated = path.join(tmp, 'updated.mjs');
+    const source = await readFile(script, 'utf8');
+    await writeFile(updated, source.replace('const VERSION =', '// worker update\nconst VERSION ='));
+    t.after(() => assert.equal(run().status, 0));
+    assert.equal(run(updated).status, 0);
+
+    const next = await loadWorker(active.store);
+    next.net.override.set('/favicon.ico', 'stale');
+    await assert.rejects(next.lifecycle('install'), /content mismatch/);
+    assert.match(await (await active.request('/'))!.text(), /listy-offline/);
+
+    next.net.override.clear();
+    await next.lifecycle('install');
+    assert.equal(next.store.size, 2);
+    await next.lifecycle('activate');
+    assert.equal(next.store.size, 1);
+    next.net.online = false;
+    assert.match(await (await next.request('/'))!.text(), /listy-offline/);
   });
 });
 

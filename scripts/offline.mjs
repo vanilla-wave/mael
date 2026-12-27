@@ -154,7 +154,14 @@ async function listFiles(dir, prefix = '') {
   return out;
 }
 
-const urlFor = (rel) => (rel === 'index.html' ? '/' : new URL('/' + rel, 'http://x').pathname);
+function urlFor(rel) {
+  if (rel === 'index.html') return '/';
+  // Имена файлов могут содержать буквальные %, # и ?. Сохраняем @ в путях Expo.
+  const url = new URL('http://localhost');
+  url.pathname = rel.replaceAll('%', '%25').replaceAll('\\', '%5C');
+  return url.pathname;
+}
+
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
 export async function buildOffline({ distDir, app }) {
@@ -170,7 +177,8 @@ export async function buildOffline({ distDir, app }) {
   for (const rel of (await listFiles(distDir)).filter((r) => !SKIP(r)).sort()) {
     entries.push([urlFor(rel), sha256(await readFile(path.join(distDir, rel)))]);
   }
-  const version = sha256(entries.map((e) => e.join(' ')).join('\n')).slice(0, 16);
+  // Даже при изменении только кода worker'а не трогаем кэш активной версии.
+  const version = sha256(workerSource('', entries)).slice(0, 16);
   await writeFile(path.join(distDir, GENERATED.worker), workerSource(version, entries));
   return { version, files: entries.map(([url]) => url) };
 }
