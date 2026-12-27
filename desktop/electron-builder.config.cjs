@@ -1,6 +1,8 @@
 // Конфигурация electron-builder для «Листов». Запускается из scripts/desktop-pack.mjs
 // с --projectDir build/desktop-app (main.cjs + icon.png + package.json), поэтому
 // зависимости проекта (react-native и пр.) не попадают в пакет; пути ниже — от build/desktop-app.
+const { existsSync } = require('node:fs');
+const { rm } = require('node:fs/promises');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
@@ -12,7 +14,15 @@ module.exports = {
   productName: 'Листы',
   copyright: 'Листы',
   electronVersion,
-  ...(process.env.LISTY_ELECTRON_DIST ? { electronDist: process.env.LISTY_ELECTRON_DIST } : {}),
+  // При первой упаковке бинарника ещё может не быть. Тогда его скачает electron-builder.
+  electronDist: process.env.LISTY_ELECTRON_DIST || (({ platformName, arch }) => {
+    if (platformName !== process.platform || arch !== process.arch) return null;
+    const dist = path.join(root, 'node_modules', 'electron', 'dist');
+    return existsSync(path.join(dist, 'version')) ? dist : null;
+  }),
+  // Удаляем демо-приложение до создания установщиков, только из текущей сборки.
+  afterPack: ({ packager, appOutDir }) =>
+    rm(path.join(packager.getResourcesDir(appOutDir), 'default_app.asar'), { force: true }),
   directories: {
     app: '.',
     output: path.join(root, 'release'),

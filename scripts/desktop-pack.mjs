@@ -7,7 +7,8 @@
 //   npm run desktop:pack -- --mac dmg zip      (только на macOS)
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { bin, buildWeb, root, run } from './lib.mjs';
+import { fileURLToPath } from 'node:url';
+import { buildWeb, root, run } from './lib.mjs';
 
 const args = process.argv.slice(2);
 const targets = args.length > 0 ? args : ['--linux', 'dir'];
@@ -43,19 +44,9 @@ await writeFile(
   ) + '\n',
 );
 
-// Если собираем только под текущую ОС — берём Electron из node_modules (без скачивания).
-const hostFlag = { linux: '--linux', win32: '--win', darwin: '--mac' }[process.platform];
-const platformFlags = targets.filter((a) => ['--linux', '--win', '--mac', '-l', '-w', '-m'].includes(a));
-const onlyHost = platformFlags.length > 0 && platformFlags.every((f) => f === hostFlag || f === `-${hostFlag[2]}`);
-const env = onlyHost ? { LISTY_ELECTRON_DIST: path.join(root, 'node_modules', 'electron', 'dist') } : {};
-
-await run(
-  bin('electron-builder'),
-  ['--projectDir', stage, '--config', path.join(root, 'desktop', 'electron-builder.config.cjs'), '--publish', 'never', ...targets],
-  { env },
-);
-// Демо-приложение Electron из node_modules не нужно рядом с нашим app.asar.
-for (const dir of ['linux-unpacked', 'linux-arm64-unpacked', 'win-unpacked']) {
-  await rm(path.join(root, 'release', dir, 'resources', 'default_app.asar'), { force: true });
-}
+const builder = fileURLToPath(import.meta.resolve('electron-builder/cli.js'));
+await run(process.execPath, [
+  builder, '--projectDir', stage, '--config', path.join(root, 'desktop', 'electron-builder.config.cjs'),
+  '--publish', 'never', ...targets,
+]);
 console.log('✓ Готово: см. каталог release/');

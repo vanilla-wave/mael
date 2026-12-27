@@ -4,17 +4,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const bin = (name) =>
-  path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? `${name}.cmd` : name);
 
-export function run(cmd, args, opts = {}) {
+export function run(cmd, args, env = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd: root,
       stdio: 'inherit',
-      shell: process.platform === 'win32',
-      ...opts,
-      env: { EXPO_NO_TELEMETRY: '1', ...process.env, ...opts.env },
+      env: { EXPO_NO_TELEMETRY: '1', ...process.env, ...env },
     });
     child.on('error', reject);
     child.on('exit', (code, signal) =>
@@ -25,5 +21,5 @@ export function run(cmd, args, opts = {}) {
 
 // Refresh the offline web build too. Registration is disabled under Electron.
 export function buildWeb() {
-  return run(process.execPath, [process.env.npm_execpath, 'run', 'build:web'], { env: { CI: '1' }, shell: false });
+  return run(process.execPath, ['--run', 'build:web'], { CI: '1' });
 }
