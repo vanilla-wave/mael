@@ -22,7 +22,8 @@
     "test": "tsx --test tests/*.test.ts",
     "serve": "node scripts/serve.mjs",
     "build:mobile": "expo export --platform ios --platform android --output-dir build/mobile --max-workers 3",
-    "test:ui": "node --test tests/*.test.mjs"
+    "test:ui": "node --test tests/*.test.mjs",
+    "benchmark": "node scripts/benchmark.mjs"
   },
   "dependencies": {
     "@expo-google-fonts/inter": "^0.4.3",
