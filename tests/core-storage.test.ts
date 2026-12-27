@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { openStore, type Note, type Snapshot } from '../src/core/index';
+import { openStore, openStoreWith, type Note, type Snapshot } from '../src/core/index';
 import { indexedDbBackend } from '../src/core/storage';
 
 type FakeIdb = { indexedDB: IDBFactory; IDBKeyRange: unknown };
@@ -83,4 +83,78 @@ test('without IndexedDB the store still opens, in memory, with an error status',
   } finally {
     if (saved) (globalThis as { indexedDB?: IDBFactory }).indexedDB = saved;
   }
+});
+
+test('simultaneous first launches cannot overwrite edited seed pages or resurrect purged ones', async (t) => {
+  const fake = await fakeLoad;
+  if (!fake) return t.skip(SKIP);
+  const open = () => openStoreWith(seed(), indexedDbBackend('first-tabs', fake.indexedDB), { saveDelay: 60000 });
+  const first = await open();
+  const second = await open();
+  const third = await open();
+  first.update('welcome', { title: 'Important' });
+  await first.flush();
+  await second.flush();
+  assert.equal(second.getSnapshot().notes.welcome.title, 'Important');
+  second.trash('welcome');
+  second.purge('welcome');
+  await second.flush();
+  const id = third.create(null);
+  await third.flush();
+  const reopened = await open();
+  assert.deepEqual(Object.keys(reopened.getSnapshot().notes), [id]);
+});
+
+test('stale tab edits keep both drafts and unrelated changes through a restart', async (t) => {
+  const fake = await fakeLoad;
+  if (!fake) return t.skip(SKIP);
+  const open = () => openStoreWith(seed(), indexedDbBackend('two-tabs', fake.indexedDB), { saveDelay: 60000 });
+  const first = await open();
+  await first.flush();
+  const second = await open();
+  first.update('welcome', { title: 'First edit' });
+  const id = first.create(null);
+  await first.flush();
+  second.update('welcome', { title: 'Second edit' });
+  await second.flush();
+  assert.equal(second.status(), 'saved');
+  const snap = (await open()).getSnapshot();
+  assert.ok(snap.notes[id]);
+  assert.equal(snap.notes.welcome.title, 'First edit');
+  assert.equal(snap.notes[snap.selectedId!].title, 'Second edit');
+});
+
+test('close mid-save recovers both the pending transaction and the last keystroke exactly once', async (t) => {
+  const fake = await fakeLoad;
+  if (!fake) return t.skip(SKIP);
+  const localStorage = {
+    setItem(key: string, value: string) { Object.assign(this, { [key]: value }); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const backend = () => indexedDbBackend('quit', fake.indexedDB);
+  const store = await openStoreWith(seed(), {
+    ...backend(),
+    // Simulate the renderer exiting before IndexedDB handles its first write.
+    write: () => new Promise<void>(() => {}),
+  }, { saveDelay: 60000 });
+  const id = store.create('welcome');
+  void store.flush();
+  store.update(id, { title: 'Last keystroke' });
+  void store.flush();
+  const journal = Object.keys(localStorage).find(k => k.startsWith('quit:pending:'))!;
+  assert.ok(journal);
+  const backup = localStorage.getItem(journal);
+  const restored = await openStoreWith(seed(), backend());
+  assert.equal(restored.getSnapshot().notes[id].title, 'Last keystroke');
+  assert.equal(restored.getSnapshot().selectedId, id);
+  assert.equal(localStorage.getItem(journal), null);
+  restored.trash(id);
+  restored.purge(id);
+  await restored.flush();
+  localStorage.setItem(journal, backup);
+  const again = await openStoreWith(seed(), backend());
+  assert.equal(again.getSnapshot().notes[id], undefined, 'an obsolete backup cannot undo a purge');
 });

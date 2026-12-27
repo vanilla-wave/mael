@@ -1,5 +1,5 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
-import type { Backend, Loaded, WriteBatch } from './backend';
+import { StaleWrite, type Backend, type Loaded, type WriteBatch } from './backend';
 
 const DB_NAME = 'listy';
 const DB_VERSION = 1;
@@ -7,6 +7,7 @@ const NOTES = 'notes';
 const META = 'meta';
 const UI_KEY = 'ui';
 const INIT_KEY = 'initialized';
+const REVISION_KEY = 'revision';
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -72,35 +73,117 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     return opening;
   }
 
-  return {
-    async load(): Promise<Loaded> {
-      const d = await open();
-      const tx = d.transaction([NOTES, META], 'readonly');
-      const notesStore = tx.objectStore(NOTES);
-      const meta = tx.objectStore(META);
-      const [keys, values, ui, init] = await Promise.all([
-        request(notesStore.getAllKeys()),
-        request(notesStore.getAll()),
-        request(meta.get(UI_KEY)),
-        request(meta.get(INIT_KEY)),
-      ]);
-      await done(tx);
-      const notes: Array<[string, unknown]> = [];
-      for (let i = 0; i < keys.length; i++) notes.push([String(keys[i]), values[i]]);
-      return { initialized: init === true, notes, ui: ui ?? null };
-    },
+  // One temporary journal per tab. A completed transaction changes the revision,
+  // making a journal left behind by a closed page safe to replay exactly once.
+  const prefix = name + ':pending:';
+  const key = prefix + Math.random().toString(36).slice(2);
+  let journal: Storage | undefined;
+  try {
+    journal = globalThis.window?.localStorage;
+  } catch {
+    // Storage can be disabled independently of IndexedDB.
+  }
 
-    async write(batch: WriteBatch): Promise<void> {
-      const d = await open();
-      const tx = d.transaction([NOTES, META], 'readwrite');
-      const finished = done(tx);
-      const notesStore = tx.objectStore(NOTES);
-      const meta = tx.objectStore(META);
-      for (const [id, json] of batch.put) notesStore.put(json, id);
-      for (const id of batch.remove) notesStore.delete(id);
+  let backedUp = false;
+  function checkpoint(batches: WriteBatch[]) {
+    try {
+      if (batches.length) journal?.setItem(key, JSON.stringify(batches));
+      else if (backedUp) journal?.removeItem(key);
+      backedUp = batches.length > 0;
+    } catch {
+      // Quota and privacy restrictions must not block the primary save.
+    }
+  }
+
+  async function recover(): Promise<boolean> {
+    if (!journal) return false;
+    let keys: string[];
+    try {
+      keys = Object.keys(journal).filter((id) => id.startsWith(prefix) && id !== key);
+    } catch {
+      return false;
+    }
+    let applied = false;
+    for (const id of keys) {
+      let raw: string | null;
+      let batches: WriteBatch[];
+      try {
+        raw = journal.getItem(id);
+        if (!raw) continue;
+        batches = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(batches)) continue;
+      for (const batch of batches) {
+        if (
+          typeof batch?.revision !== 'string' || typeof batch.nextRevision !== 'string' ||
+          !Array.isArray(batch.put) || !Array.isArray(batch.remove)
+        ) continue;
+        try {
+          await write(batch);
+          applied = true;
+        } catch (error) {
+          if (!(error instanceof StaleWrite)) throw error;
+        }
+      }
+      try {
+        if (journal.getItem(id) === raw) journal.removeItem(id);
+      } catch {
+        // The revision still prevents a duplicate replay.
+      }
+    }
+    return applied;
+  }
+
+  async function write(batch: WriteBatch): Promise<void> {
+    const d = await open();
+    const tx = d.transaction([NOTES, META], 'readwrite');
+    const notes = tx.objectStore(NOTES);
+    const meta = tx.objectStore(META);
+    let stale = false;
+    const check = meta.get(REVISION_KEY);
+    check.onsuccess = () => {
+      // Stay inside the transaction callback, including on WebKit.
+      if (batch.revision !== undefined && batch.revision !== (check.result ?? '')) {
+        stale = true;
+        return;
+      }
+      for (const [id, json] of batch.put) notes.put(json, id);
+      for (const id of batch.remove) notes.delete(id);
       if (batch.ui !== undefined) meta.put(batch.ui, UI_KEY);
       if (batch.initialize) meta.put(true, INIT_KEY);
-      await finished;
+      if (batch.nextRevision) meta.put(batch.nextRevision, REVISION_KEY);
+    };
+    await done(tx);
+    if (stale) throw new StaleWrite();
+  }
+
+  async function read(): Promise<Loaded> {
+    const d = await open();
+    const tx = d.transaction([NOTES, META], 'readonly');
+    const notesStore = tx.objectStore(NOTES);
+    const meta = tx.objectStore(META);
+    const [keys, values, ui, init, revision] = await Promise.all([
+      request(notesStore.getAllKeys()),
+      request(notesStore.getAll()),
+      request(meta.get(UI_KEY)),
+      request(meta.get(INIT_KEY)),
+      request(meta.get(REVISION_KEY)),
+      done(tx),
+    ]);
+    const notes: Array<[string, unknown]> = [];
+    for (let i = 0; i < keys.length; i++) notes.push([String(keys[i]), values[i]]);
+    return { revision: revision ?? '', initialized: init === true, notes, ui: ui ?? null };
+  }
+
+  return {
+    checkpoint,
+    write,
+    async load() {
+      // A failed read must leave storage untouched, even when a journal exists.
+      const data = await read();
+      return (await recover()) ? read() : data;
     },
   };
 }

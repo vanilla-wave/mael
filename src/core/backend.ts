@@ -1,5 +1,10 @@
+/** A concurrent writer committed first. Reload before applying local changes. */
+export class StaleWrite extends Error {}
+
 /** What a storage backend holds: one record per note, plus one UI record and an "initialized" flag. */
 export type Loaded = {
+  /** Revision of the notes read in this snapshot. */
+  revision?: string;
   /** True once a seed was written; a store never seeds an initialized database again. */
   initialized: boolean;
   /** Raw note records as stored, keyed by note id. Values are normally JSON strings. */
@@ -9,6 +14,10 @@ export type Loaded = {
 };
 
 export type WriteBatch = {
+  /** Reject with StaleWrite if another writer has changed the notes since load. */
+  revision?: string;
+  /** Unique revision assigned when this batch changes notes. */
+  nextRevision?: string;
   /** Note records to insert or replace: [id, JSON]. */
   put: Array<[string, string]>;
   /** Note ids to delete. */
@@ -26,6 +35,8 @@ export type WriteBatch = {
 export type Backend = {
   load(): Promise<Loaded>;
   write(batch: WriteBatch): Promise<void>;
+  /** Best-effort synchronous backup when the host may exit before flush resolves. */
+  checkpoint?(batches: WriteBatch[]): void;
 };
 
 /** A backend kept in memory, for tests and for platforms without storage. */
@@ -34,6 +45,7 @@ export function memoryBackend(initial?: Partial<Loaded>): Backend & {
   writes: WriteBatch[];
 } {
   const data = {
+    revision: initial?.revision ?? '',
     initialized: initial?.initialized ?? false,
     notes: new Map<string, unknown>(initial?.notes ?? []),
     ui: initial?.ui ?? null,
@@ -43,9 +55,11 @@ export function memoryBackend(initial?: Partial<Loaded>): Backend & {
     data,
     writes,
     async load() {
-      return { initialized: data.initialized, notes: [...data.notes], ui: data.ui };
+      return { revision: data.revision, initialized: data.initialized, notes: [...data.notes], ui: data.ui };
     },
     async write(batch) {
+      if (batch.revision !== undefined && batch.revision !== data.revision) throw new StaleWrite();
+      if (batch.nextRevision) data.revision = batch.nextRevision;
       writes.push(batch);
       for (const [id, json] of batch.put) data.notes.set(id, json);
       for (const id of batch.remove) data.notes.delete(id);

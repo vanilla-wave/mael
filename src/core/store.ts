@@ -1,5 +1,5 @@
-import type { Backend, WriteBatch } from './backend';
-import { carryIndex, children, compareNotes, descendantIds, isWithin, parentOf } from './tree';
+import { StaleWrite, type Backend, type WriteBatch } from './backend';
+import { children, compareNotes, descendantIds, isWithin, parentOf, reconcileParents, replaceContent } from './tree';
 import type { Block, Note, NotePatch, SaveStatus, Snapshot, Store } from './types';
 
 export type StoreOptions = {
@@ -131,7 +131,11 @@ class LocalStore implements Store {
   private lastStatus: SaveStatus = 'saved';
 
   private readonly backend: Backend;
-  private everLoadedUi = false;
+  /** Last committed notes. Null while the user is working on the provisional seed. */
+  private base: Snapshot['notes'] | null = null;
+  private revision?: string;
+  private inFlight?: WriteBatch;
+  private lastTrashTime = 0;
 
   constructor(seed: Snapshot, backend: Backend, options: StoreOptions) {
     this.backend = backend;
@@ -145,6 +149,7 @@ class LocalStore implements Store {
       const note = readNote(key, seed.notes[key], t);
       if (note) notes[key] = note;
     }
+    for (const n of Object.values(notes)) this.lastTrashTime = Math.max(this.lastTrashTime, n.deletedAt ?? 0);
     this.snap = this.withUi(notes, seed?.selectedId ?? null, seed?.expanded ?? []);
   }
 
@@ -180,51 +185,61 @@ class LocalStore implements Store {
     const unreadable = new Set<string>();
     for (const [key, raw] of data.notes) {
       const note = readNote(key, raw, t);
-      if (note) stored[key] = note;
-      else unreadable.add(key);
+      if (note) {
+        stored[key] = note;
+        this.lastTrashTime = Math.max(this.lastTrashTime, note.deletedAt ?? 0);
+      } else unreadable.add(key);
     }
     this.unreadable = unreadable;
     const current = this.snap;
-    const firstRun = !data.initialized && data.notes.length === 0;
-
-    if (firstRun) {
-      // Empty database: persist what is in memory (the seed plus any edits made meanwhile).
-      this.dirty = new Set(Object.keys(current.notes));
+    this.revision = data.revision;
+    this.needInit = !this.base && !data.initialized && data.notes.length === 0;
+    if (this.needInit) {
+      // Keep provisional seed records separate from actual edits until initialization commits.
       this.removed.clear();
-      this.needInit = true;
-      this.uiDirty = true;
-      this.loaded = true;
-      this.retryCleanup();
-      this.schedule();
-      return;
-    }
+    } else {
+      const notes = { ...stored };
+      const remap = new Map<string, string>();
+      const base = this.base;
+      const unchanged = (id: string) =>
+        base && hasOwn(base, id) && hasOwn(stored, id) && JSON.stringify(base[id]) === JSON.stringify(stored[id]);
 
-    // Existing data wins. Notes edited in memory before the load (only possible after a failed
-    // first load) are applied on top; deletions made then are dropped, since they acted on a
-    // seed that may not match what is stored.
-    const notes = stored;
-    const keep = new Set<string>();
-    for (const id of this.dirty) {
-      if (unreadable.has(id) || !hasOwn(current.notes, id)) continue;
-      notes[id] = current.notes[id];
-      keep.add(id);
-    }
-    this.dirty = keep;
-    this.removed.clear();
-    let selectedId = current.selectedId;
-    let expanded = current.expanded;
-    if (!this.everLoadedUi) {
-      const ui = readUi(data.ui);
-      if (ui) {
-        selectedId = ui.selectedId;
-        expanded = ui.expanded;
+      // Stale deletes can only apply to the exact record we saw before deleting.
+      for (const id of this.removed) {
+        if (unchanged(id)) delete notes[id];
+        else this.removed.delete(id);
       }
+      // Never replace a different saved or unreadable note with a provisional edit.
+      // Assign all new ids up front so local children follow their recovered parent.
+      for (const id of this.dirty) {
+        if (hasOwn(stored, id) && JSON.stringify(current.notes[id]) === JSON.stringify(stored[id])) {
+          this.dirty.delete(id);
+          continue;
+        }
+        const exists = hasOwn(stored, id) || (base && hasOwn(base, id));
+        if (unreadable.has(id) || (exists && !unchanged(id))) {
+          remap.set(id, newId());
+        }
+      }
+      const mapId = (id: string) => remap.get(id) ?? id;
+      for (const id of this.dirty) {
+        const note = current.notes[id];
+        const parentId = note.parentId === null ? null : mapId(note.parentId);
+        notes[mapId(id)] = { ...note, id: mapId(id), parentId };
+      }
+      const ui = this.uiDirty || this.base || remap.size ? current : readUi(data.ui) ?? current;
+      this.base = stored;
+      this.dirty = new Set([...this.dirty].map(mapId));
+      reconcileParents(notes, stored, this.dirty);
+      const selectedId = ui.selectedId === null ? null : mapId(ui.selectedId);
+      this.snap = this.withUi(notes, selectedId, ui.expanded.map(mapId));
+      if (remap.size) this.uiDirty = true;
     }
-    this.everLoadedUi = true;
-    this.snap = this.withUi(notes, selectedId, expanded);
     this.loaded = true;
     this.retryCleanup();
+    this.writeFailed = false;
     this.schedule();
+    this.changed(true);
   }
 
   private retryCleanup() {
@@ -310,6 +325,20 @@ class LocalStore implements Store {
     );
   }
 
+  private pendingBatch(revision = this.revision): WriteBatch {
+    const { notes, selectedId, expanded } = this.snap;
+    const ids = this.needInit ? Object.keys(notes) : [...this.dirty];
+    const batch: WriteBatch = {
+      revision,
+      put: ids.map((id) => [id, JSON.stringify(notes[id])]),
+      remove: [...this.removed],
+    };
+    if (this.needInit) batch.initialize = true;
+    if (this.uiDirty || this.needInit) batch.ui = JSON.stringify({ selectedId, expanded });
+    if (this.needInit || ids.length || this.removed.size) batch.nextRevision = newId();
+    return batch;
+  }
+
   /** Writes pending changes until none are left or a write fails. */
   private write(): Promise<void> {
     if (this.flushing) return this.flushing;
@@ -317,33 +346,36 @@ class LocalStore implements Store {
     const run = (async () => {
       while (this.loaded && this.hasPending()) {
         const notes = this.snap.notes;
-        const putIds = [...this.dirty].filter((id) => hasOwn(notes, id) && !this.unreadable.has(id));
-        const batch: WriteBatch = {
-          put: putIds.map((id) => [id, JSON.stringify(notes[id])]),
-          remove: [...this.removed].filter((id) => !this.unreadable.has(id)),
-        };
+        const changedIds = [...this.dirty];
         const uiWritten = this.uiDirty;
-        if (uiWritten) {
-          batch.ui = JSON.stringify({ selectedId: this.snap.selectedId, expanded: this.snap.expanded });
-        }
         const init = this.needInit;
-        if (init) batch.initialize = true;
-        const removedIds = [...this.removed];
+        const batch = this.pendingBatch();
+        this.inFlight = batch;
+        const removedIds = batch.remove;
         this.dirty.clear();
         this.removed.clear();
         this.uiDirty = false;
         this.needInit = false;
         try {
           await this.backend.write(batch);
-        } catch {
+          this.base = notes;
+          this.revision = batch.nextRevision ?? this.revision;
+        } catch (error) {
           // Put everything back, unless it changed meanwhile in a way that supersedes it.
-          for (const id of putIds) if (!this.removed.has(id) && hasOwn(this.snap.notes, id)) this.dirty.add(id);
+          for (const id of changedIds) if (!this.removed.has(id) && hasOwn(this.snap.notes, id)) this.dirty.add(id);
           for (const id of removedIds) if (!hasOwn(this.snap.notes, id)) this.removed.add(id);
           if (uiWritten) this.uiDirty = true;
           if (init) this.needInit = true;
+          if (error instanceof StaleWrite) {
+            this.loaded = false;
+            await this.load();
+            continue;
+          }
           this.writeFailed = true;
           this.scheduleRetry();
           return;
+        } finally {
+          this.inFlight = undefined;
         }
         this.writeFailed = false;
         this.retryCleanup();
@@ -353,6 +385,7 @@ class LocalStore implements Store {
     this.changed(false);
     return run.finally(() => {
       this.flushing = null;
+      if (this.status() === 'saved') this.backend.checkpoint?.([]);
       this.changed(false);
       this.schedule();
     });
@@ -366,7 +399,18 @@ class LocalStore implements Store {
   }
 
   flush = async (): Promise<void> => {
-    if (this.loading) await this.loading;
+    if (!this.loaded && this.hasPending()) await this.load();
+    else if (this.loading) await this.loading;
+    // A pagehide handler cannot await IndexedDB. Back up both the write already in
+    // progress and any newer edits, in order, until the transaction commits.
+    if (this.loaded && this.backend.checkpoint) {
+      const batches = this.inFlight?.nextRevision ? [this.inFlight] : [];
+      if (this.hasPending()) {
+        const pending = this.pendingBatch(this.inFlight?.nextRevision);
+        if (pending.nextRevision) batches.push(pending);
+      }
+      if (batches.length) this.backend.checkpoint(batches);
+    }
     // Wait for a write in progress, then write whatever is still pending (once, even after a failure).
     for (let i = 0; i < 2; i++) {
       if (this.flushing) await this.flushing;
@@ -445,9 +489,7 @@ class LocalStore implements Store {
     }
     if (!next) return;
     next.updatedAt = Math.max(this.now(), prev.updatedAt);
-    const record = { ...notes, [id]: next };
-    carryIndex(notes, record);
-    this.commit(record, [id]);
+    this.commit(replaceContent(notes, next), [id]);
   };
 
   select = (id: string): void => {
@@ -466,7 +508,7 @@ class LocalStore implements Store {
   move = (id: string, parentId: string | null, beforeId?: string): void => {
     parentId = typeof parentId === 'string' ? parentId : null;
     const note = this.live(id);
-    if (!note) return;
+    if (!note || beforeId === id) return;
     if (parentId !== null) {
       if (!this.live(parentId) || isWithin(this.snap, parentId, id)) return;
     }
@@ -517,7 +559,9 @@ class LocalStore implements Store {
   trash = (id: string): void => {
     const note = this.live(id);
     if (!note) return;
-    const t = this.now();
+    // deletedAt doubles as the restore group, even when two taps share a clock tick.
+    const t = Math.max(this.now(), this.lastTrashTime + 1);
+    this.lastTrashTime = t;
     const notes = { ...this.snap.notes };
     const ids = [id, ...descendantIds(this.snap, id).filter((x) => notes[x].deletedAt === null)];
     for (const x of ids) notes[x] = { ...notes[x], deletedAt: t };
@@ -526,8 +570,7 @@ class LocalStore implements Store {
       const p = parentOf(this.snap, id);
       selectedId = p !== null && notes[p].deletedAt === null ? p : null;
       if (selectedId === null) {
-        const roots = children(this.snap, null).filter((n) => !ids.includes(n.id));
-        selectedId = roots.length ? roots[0].id : null;
+        selectedId = children(this.snap, null).find((n) => n.id !== id)?.id ?? null;
       }
     }
     this.commit(notes, ids, { selectedId });

@@ -390,3 +390,126 @@ describe('performance', () => {
     await s.flush();
   });
 });
+
+describe('recovery and tree boundaries', () => {
+  test('retry preserves both versions of an edited seed and remaps its children and UI', async () => {
+    const db = memoryBackend({
+      initialized: true,
+      notes: [['a', JSON.stringify(note('a', null, 0, { title: 'Saved work' }))], ['b', '{broken']],
+      ui: JSON.stringify({ selectedId: 'a', expanded: [] }),
+    });
+    let locked = true;
+    const store = await openStoreWith(seed(), {
+      load: async () => {
+        if (locked) throw new Error('locked');
+        return db.load();
+      },
+      write: db.write,
+    }, { retryDelay: 60000 });
+    store.update('a', { title: 'Offline work' });
+    store.update('b', { title: 'Other draft' });
+    const child = store.create('a');
+    store.select('a');
+    locked = false;
+    store.retry();
+    await store.flush();
+    assert.equal(store.status(), 'saved');
+    const snap = (await open(db)).getSnapshot();
+    assert.equal(snap.notes.a.title, 'Saved work');
+    assert.equal(db.data.notes.get('b'), '{broken');
+    const draft = Object.values(snap.notes).find(n => n.title === 'Offline work')!;
+    assert.ok(draft);
+    assert.equal(snap.notes[child].parentId, draft.id);
+    assert.equal(snap.selectedId, draft.id);
+    assert.deepEqual(snap.expanded, [draft.id]);
+    assert.ok(Object.values(snap.notes).some(n => n.title === 'Other draft'));
+  });
+
+  test('dropping before itself does not reorder a note', async () => {
+    const s = await open();
+    const before = s.getSnapshot();
+    s.move('a1', 'a', 'a1');
+    assert.equal(s.getSnapshot(), before);
+  });
+
+  test('separate trash actions remain separate across a restart with a fixed clock', async () => {
+    const db = memoryBackend();
+    const first = await openStoreWith(seed(), db, { now: () => 42 });
+    first.trash('a1');
+    await first.flush();
+    const next = await openStoreWith(seed(), db, { now: () => 42 });
+    next.trash('a');
+    next.restore('a');
+    assert.deepEqual(ids(trashed(next.getSnapshot())), ['a1']);
+    assert.deepEqual(ids(children(next.getSnapshot(), 'a')), ['a2']);
+  });
+
+  test('live notes under a stale trashed parent remain visible and survive purge', async () => {
+    const data = seed();
+    data.notes.a.deletedAt = 42;
+    const s = await open(memoryBackend(), data);
+    assert.ok(ids(children(s.getSnapshot(), null)).includes('a1'));
+    s.purge('a');
+    assert.ok(s.getSnapshot().notes.a1);
+    assert.ok(s.getSnapshot().notes.a1x);
+  });
+});
+
+test('a failed initialization retry cannot overwrite a second launch or its purges', async () => {
+  const db = memoryBackend();
+  let fail = true;
+  const stale = await openStoreWith(seed(), {
+    load: db.load,
+    write: async (batch) => {
+      if (fail) throw new Error('disk busy');
+      await db.write(batch);
+    },
+  }, { retryDelay: 60000 });
+  stale.update('a', { title: 'Draft' });
+  await stale.flush();
+  assert.equal(stale.status(), 'error');
+  const winner = await open(db);
+  winner.update('a', { title: 'Published locally' });
+  winner.trash('b');
+  winner.purge('b');
+  await winner.flush();
+  fail = false;
+  stale.retry();
+  await stale.flush();
+  const notes = (await open(db)).getSnapshot().notes;
+  assert.equal(notes.a.title, 'Published locally');
+  assert.ok(Object.values(notes).some(n => n.title === 'Draft'));
+  assert.equal(notes.b, undefined);
+  assert.equal(Object.keys(notes).length, 5);
+});
+
+test('a last flush retries a failed read before writing a pending edit', async () => {
+  const db = memoryBackend();
+  let fail = true;
+  const s = await openStoreWith(seed(), {
+    load: async () => {
+      if (fail) throw new Error('busy');
+      return db.load();
+    },
+    write: db.write,
+  }, { retryDelay: 60000 });
+  s.update('a', { title: 'Last edit' });
+  fail = false;
+  await s.flush();
+  assert.equal(s.status(), 'saved');
+  assert.equal((await open(db)).getSnapshot().notes.a.title, 'Last edit');
+});
+
+test('opposite moves in stale tabs cannot persist a parent cycle', async () => {
+  const db = memoryBackend();
+  const first = await open(db);
+  await first.flush();
+  const second = await open(db);
+  first.move('a', 'b');
+  second.move('b', 'a');
+  await first.flush();
+  await second.flush();
+  const { notes } = (await open(db)).getSnapshot();
+  assert.equal(notes.a.parentId, 'b');
+  assert.equal(notes.b.parentId, null);
+});

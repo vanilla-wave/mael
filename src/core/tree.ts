@@ -4,6 +4,7 @@ type Notes = Record<string, Note>;
 
 /** Structure of a notes record: depends only on ids, parentId, order, createdAt and deletedAt. */
 type Index = {
+  ids: string[];
   /** Effective parent of every note: null when the stored parent is missing or part of a cycle. */
   parent: Map<string, string | null>;
   /** Live (not trashed) children per parent, in display order. */
@@ -18,7 +19,7 @@ export function compareNotes(a: Note, b: Note): number {
   return a.order - b.order || a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-function build(notes: Notes): Index {
+function build(notes: Notes, moved?: Set<string>): Index {
   const parent = new Map<string, string | null>();
   const ids = Object.keys(notes);
   // 0 = unvisited, 1 = on the current path, 2 = resolved.
@@ -45,21 +46,40 @@ function build(notes: Notes): Index {
       state.set(id, 2);
     }
     if (cycleAt !== null) {
-      // Break the cycle at the note where it closed: it becomes a root.
-      parent.set(cycleAt, null);
+      // A previously valid move can close a cycle after another tab reparents a
+      // different branch. Drop the local move in preference to a saved edge.
+      const local = moved && path.slice(path.indexOf(cycleAt)).find((id) => moved.has(id));
+      parent.set(local ?? cycleAt, null);
     }
   }
   const kids = new Map<string | null, string[]>();
   for (const id of ids) {
     const note = notes[id];
     if (note.deletedAt !== null) continue;
-    const p = parent.get(id) ?? null;
+    let p = parent.get(id) ?? null;
+    // A live child of a stale trashed parent must remain reachable and safe from purge.
+    if (p !== null && notes[p].deletedAt !== null) {
+      p = null;
+      parent.set(id, null);
+    }
     let list = kids.get(p);
     if (!list) kids.set(p, (list = []));
     list.push(id);
   }
   for (const list of kids.values()) list.sort((a, b) => compareNotes(notes[a], notes[b]));
-  return { parent, kids };
+  return { ids, parent, kids };
+}
+
+/** Normalize local edges on a fresh merge before saving or exposing the new snapshot. */
+export function reconcileParents(notes: Notes, stored: Notes, dirty: Set<string>): void {
+  if (!dirty.size) return;
+  const moved = new Set([...dirty].filter((id) => notes[id].parentId !== stored[id]?.parentId));
+  const index = build(notes, moved);
+  for (const id of dirty) {
+    const parentId = index.parent.get(id) ?? null;
+    if (notes[id].parentId !== parentId) notes[id] = { ...notes[id], parentId };
+  }
+  indexes.set(notes, index);
 }
 
 export function indexOf(notes: Notes): Index {
@@ -71,13 +91,14 @@ export function indexOf(notes: Notes): Index {
   return index;
 }
 
-/**
- * Lets a new notes record reuse the structure of the previous one. Only valid when no note was
- * added or removed and no parentId, order, createdAt or deletedAt changed.
- */
-export function carryIndex(from: Notes, to: Notes): void {
-  const index = indexes.get(from);
-  if (index) indexes.set(to, index);
+/** A content edit keeps the same tree. Reuse its keys instead of enumerating every note per keystroke. */
+export function replaceContent(notes: Notes, note: Note): Notes {
+  const index = indexOf(notes);
+  const next: Notes = {};
+  for (const id of index.ids) next[id] = notes[id];
+  next[note.id] = note;
+  indexes.set(next, index);
+  return next;
 }
 
 /** The effective parent of a note (null for roots, orphans and broken cycles). */
