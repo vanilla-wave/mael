@@ -102,8 +102,7 @@ const REGISTER = `// Регистрация офлайн-кэша «Листов
 `;
 
 // Тело worker'а. Новая версия ставится в отдельный кэш, проверяя хэш каждого файла,
-// и включается только когда закрыты все вкладки старой версии (без skipWaiting) —
-// страница никогда не получает смесь файлов разных сборок.
+// и ждёт закрытия старых вкладок или явного запроса из последней вкладки.
 function workerSource(version, entries) {
   return `// Сгенерировано scripts/offline.mjs — не редактировать.
 const VERSION = ${JSON.stringify(version)};
@@ -136,6 +135,18 @@ self.addEventListener('install', (event) => {
       throw e;
     });
   })());
+});
+
+// Только последняя открытая вкладка может применить готовую версию досрочно.
+// В том числе учитываем клиентов, которыми ещё управляет старый worker.
+self.addEventListener('message', (event) => {
+  if (event.data !== 'listy-apply-update' || !event.source?.id || !event.ports[0]) return;
+  const reply = event.ports[0];
+  event.waitUntil((async () => {
+    const tabs = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (tabs.length !== 1 || tabs[0].id !== event.source.id) return reply.postMessage('tabs');
+    await self.skipWaiting();
+  })().catch(() => reply.postMessage('failed')));
 });
 
 self.addEventListener('activate', (event) => {

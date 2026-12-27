@@ -6,7 +6,7 @@ import { usePreferences } from './Preferences';
 import Archive from 'lucide-react-native/icons/archive';
 import type { Store } from '../core';
 import { FlatList, Platform, StyleSheet, Text, View, type ListRenderItem } from 'react-native';
-import { ChevronDown, ChevronRight, ChevronsLeft, Ellipsis, House, Plus, Search, SquarePen, Trash } from '../icons';
+import { ChevronDown, ChevronRight, ChevronsLeft, Ellipsis, House, Plus, Search, SquarePen, Star, Trash } from '../icons';
 import PageIcon from '../PageIcon';
 import useTreeDrag, { useRootDrop } from './useTreeDrag';
 import { shallowEqual, useNavigationSnapshot, useUi } from './context';
@@ -357,7 +357,7 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
       ]}
     >
       {({ hovered }) => {
-        const actions = hovered || focused || (touch && item.selected);
+        const actions = hovered || focused || (touch && (!nested || item.selected));
         return (
           <>
             {position && position !== 'inside' && (
@@ -396,13 +396,17 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
               {item.conflict && <Text numberOfLines={1} style={styles.conflict}>Копия</Text>}
             </View>
             {actions && (
-              <View style={[styles.rowActions, { gap: touch ? 6 : 2 }]}>
+              <View style={[styles.rowActions, { gap: touch ? 6 : 2 }, touch && !nested && { marginLeft: -4 }]}>
                 <IconButton ref={more} label="Действия" size={actionSize} hitSlop={0} hoverColor={color.pressed} onPress={openMenu}>
                   <Ellipsis size={15} color={color.textMuted} strokeWidth={2} />
                 </IconButton>
-                <IconButton label="Добавить вложенную заметку" size={actionSize} hitSlop={0} hoverColor={color.pressed} onPress={() => ui.createNote(id)}>
-                  <Plus size={15} color={color.textMuted} strokeWidth={2} />
-                </IconButton>
+                {/* On touch, favorite rows keep creation in the menu to leave room for the title. */}
+                {(nested || !touch) && (
+                  <IconButton label="Добавить вложенную заметку" size={actionSize} hitSlop={0} hoverColor={color.pressed} onPress={() => ui.createNote(id)}>
+                    <Plus size={15} color={color.textMuted} strokeWidth={2} />
+                  </IconButton>
+                )}
+                {!nested && <UnpinButton item={item} size={actionSize} />}
               </View>
             )}
           </>
@@ -411,6 +415,32 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
     </Tap>
   );
 }, (a, b) => a.height === b.height && a.nested === b.nested && shallowEqual(a.item, b.item));
+
+function UnpinButton({ item, size }: { item: RowItem; size: number }) {
+  const ui = useUi();
+  const { color } = useTheme();
+  const label = 'Убрать из избранного «' + (item.title || untitled) + '»';
+  const unpin = () => ui.attempt(() => {
+    ui.store.update(item.id, { favorite: false });
+    ui.toast('Убрано из избранного', {
+      label: 'Отменить',
+      run: () => ui.attempt(() => ui.store.update(item.id, { favorite: true }), 'Не удалось вернуть в избранное'),
+    });
+  }, 'Не удалось убрать из избранного');
+  return (
+    <IconButton
+      label={label}
+      size={size}
+      hitSlop={0}
+      hoverColor={color.pressed}
+      onPress={unpin}
+      ref={isWeb ? node => { if (node) (node as unknown as HTMLElement).title = label; } : undefined}
+      {...(isWeb && { onMouseDown: (event: MouseEvent) => event.preventDefault() })}
+    >
+      <Star size={16} color={color.star} fill={color.star} strokeWidth={1.7} />
+    </IconButton>
+  );
+}
 
 const useStyles = themed(({ color, text }) => StyleSheet.create({
   flex: { flex: 1 },

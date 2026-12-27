@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import config from '../../../app.json';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import Moon from 'lucide-react-native/icons/moon';
 import Monitor from 'lucide-react-native/icons/monitor';
@@ -61,7 +62,10 @@ export default function WorkspaceSettings() {
               </Tap>
             ))}
           </View>
-          {isWeb && !ui.compact && <Text style={text.small}>{modKey} + Shift + L переключает светлую и тёмную темы.</Text>}
+          <View style={styles.about}>
+            <Text style={text.small}>Листы {config.expo.version}</Text>
+            {isWeb && !ui.compact && <Text style={text.small}>Сменить тему · {modKey} + Shift + L</Text>}
+          </View>
         </View>
         {!!error && <Text accessibilityRole="alert" style={[text.body, { color: color.dangerText }]}>{error}</Text>}
         <Button label="Готово" kind="primary" onPress={submit} style={{ minHeight: 42 }} />
@@ -73,6 +77,7 @@ export default function WorkspaceSettings() {
 const useStyles = themed(({color, text}) => StyleSheet.create({
   body: { paddingHorizontal: 16, paddingBottom: 16, gap: 20 },
   field: { gap: 9 },
+  about: { flexDirection: 'row', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
   input: {
     ...text.body, fontSize: 16, backgroundColor: color.canvas, borderWidth: 1, borderColor: color.outline,
     minHeight: 42, borderRadius: 7, paddingHorizontal: 12, paddingVertical: 8, ...web({ outlineStyle: 'none' }),

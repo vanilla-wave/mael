@@ -400,7 +400,19 @@ export function webLinks(text: string): string[] {
   const matches = text.match(/\bhttps?:\/\/[^\s<>"«»]+/gi) ?? [];
   const links = new Set<string>();
   for (const match of matches) {
-    const url = match.replace(/[.,;:!?]+$/, '').replace(/\)$/, (s) => match.includes('(') ? s : '');
+    let url = match.replace(/[.,;:!?]+$/, '');
+    if (url.endsWith(')')) {
+      // Preserve balanced parentheses in the address, discard the Markdown closing delimiter.
+      let balance = 0;
+      for (const c of url) {
+        if (c === '(') balance++;
+        else if (c === ')') balance--;
+      }
+      while (balance < 0 && url.endsWith(')')) {
+        url = url.slice(0, -1);
+        balance++;
+      }
+    }
     try {
       const parsed = new URL(url);
       if (parsed.hostname && !parsed.username && !parsed.password) links.add(url);

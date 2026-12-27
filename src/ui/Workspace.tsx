@@ -30,6 +30,7 @@ import { Button } from './primitives';
 import Sidebar from './Sidebar';
 import { themed, useTheme, font, isWeb, metrics, modKey, untitled } from './theme';
 import TopBar from './TopBar';
+import UpdateBanner from './UpdateBanner';
 import { isLive, liveDescendants, parentIdOf, plural, revealNote } from './tree';
 
 type Toast = { key: number; message: string; action?: { label: string; run: () => void } };
@@ -318,6 +319,7 @@ export default function Workspace({ store }: { store: Store }) {
               insetTop={insets.top}
             />
             <SaveErrorBanner />
+            <UpdateBanner />
             <PageNotice />
             <Page target={target} freshId={freshId} insetBottom={insets.bottom} />
           </View>

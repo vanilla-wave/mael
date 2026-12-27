@@ -296,4 +296,5 @@ test('only explicit http(s) links are offered, without trailing punctuation', ()
   assert.deepEqual(webLinks('См. https://example.org/выставка. Также (http://example.org/abc)'),
     ['https://example.org/выставка', 'http://example.org/abc']);
   assert.deepEqual(webLinks('file:///tmp/a text text http:// https://user:pw@example.org'), []);
+  assert.deepEqual(webLinks('[Карта](https://example.org/wiki/Москва_(река))'), ['https://example.org/wiki/Москва_(река)']);
 });

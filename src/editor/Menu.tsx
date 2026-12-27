@@ -1,5 +1,5 @@
-import React, { useEffect, useRef } from 'react';
-import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from 'react-native';
 import {
   ArrowDown,
   ArrowUp,
@@ -12,6 +12,7 @@ import {
   ListTodo,
   Minus,
   Redo2,
+  Search,
   TextQuote,
   Trash2,
   Type,
@@ -41,7 +42,9 @@ export const ICONS: Record<CommandId, IconType> = {
 };
 
 /** Keeps the text caret where it is when the menu is clicked on the web. */
-const keepFocus = isWeb ? ({ onMouseDown: (e: { preventDefault: () => void }) => e.preventDefault() } as object) : null;
+export const keepFocus = isWeb ? ({
+  onMouseDown: (e: MouseEvent) => { if (!(e.target instanceof HTMLInputElement)) e.preventDefault(); },
+} as object) : null;
 
 type MenuProps = {
   commands: Command[];
@@ -51,114 +54,114 @@ type MenuProps = {
   currentType?: BlockType;
   heading?: string;
   style?: StyleProp<ViewStyle>;
-  /** When true, the menu keeps the input focused (slash menu). */
-  retainFocus?: boolean;
+  touch: boolean;
+  query?: string;
+  onQuery?: (text: string) => void;
   menuRef?: React.Ref<View>;
   undo?: () => void;
   redo?: () => void;
 };
 
-export function CommandMenu({ commands, selected, onSelect, onPick, currentType, heading, style, retainFocus, menuRef, undo, redo }: MenuProps) {
+export function CommandMenu({ commands, selected, onSelect, onPick, currentType, heading, style,
+  menuRef, undo, redo, touch, query, onQuery }: MenuProps) {
   const { colors, styles, shadow } = useStyles();
   const itemRefs = useRef<(View | null)[]>([]);
+  const scroll = useRef<ScrollView>(null);
+  const search = useRef<TextInput>(null);
+  useLayoutEffect(() => {
+    // The picker owns text, paste, IME and deletion while it is open.
+    if (isWeb && search.current) (search.current as unknown as HTMLElement).focus({ preventScroll: true });
+  }, []);
+  const actions = commands.filter(c => c.kind === 'action');
+  const types = commands.filter(c => c.kind === 'type');
+  const tiles = touch && types.length === TYPE_COMMANDS.length;
 
   useEffect(() => {
     if (!isWeb) return;
-    const node = itemRefs.current[selected] as unknown as { scrollIntoView?: (o: object) => void } | null;
-    node?.scrollIntoView?.({ block: 'nearest' });
-  }, [selected]);
+    // Scroll only the open menu. scrollIntoView also moves the notebook.
+    const list = scroll.current?.getScrollableNode() as HTMLElement | undefined;
+    const row = itemRefs.current[selected] as unknown as HTMLElement | null;
+    if (!list || !row || !list.contains(row)) return;
+    const r = row.getBoundingClientRect();
+    const bounds = list.getBoundingClientRect();
+    if (r.top < bounds.top) list.scrollTop += r.top - bounds.top;
+    else if (r.bottom > bounds.bottom) list.scrollTop += r.bottom - bounds.bottom;
+  }, [selected, commands]);
 
   const shortcuts: Partial<Record<CommandId, string>> = {
     moveUp: isMac ? '⇧⌘↑' : 'Ctrl Shift ↑',
     moveDown: isMac ? '⇧⌘↓' : 'Ctrl Shift ↓',
     duplicate: isMac ? '⌘D' : 'Ctrl D',
   };
-  const firstAction = commands.findIndex((c) => c.kind === 'action');
-
-  return (
-    <View ref={menuRef} style={[styles.menu, shadow, style]} {...(retainFocus ? keepFocus : null)}>
-      <ScrollView
-        style={styles.menuScroll}
-        contentContainerStyle={styles.menuContent}
-        keyboardShouldPersistTaps="always"
-        nestedScrollEnabled
-        showsVerticalScrollIndicator={false}
+  const item = (c: Command, i: number) => {
+    const Icon = ICONS[c.id];
+    const isType = c.kind === 'type';
+    const active = i === selected;
+    const current = currentType === c.id;
+    const label = c.label + (shortcuts[c.id] ? '  ' + shortcuts[c.id] : '');
+    return (
+      <Pressable key={c.id} ref={node => {
+          itemRefs.current[i] = node;
+          if (isWeb && node && !isType) (node as unknown as HTMLElement).title = label;
+        }}
+        onPress={() => onPick(c)}
+        onPointerMove={isWeb ? () => { if (!active) onSelect(i); } : undefined}
+        focusable={false}
+        accessibilityRole="menuitem"
+        accessibilityLabel={c.label}
+        accessibilityState={{ selected: current }}
+        style={({ pressed }) => [
+          styles.item, isType ? styles.typeItem : styles.actionItem,
+          tiles && isType ? styles.compactTile : { height: touch ? 42 : 31 },
+          tiles && current && { backgroundColor: colors.tileSelected },
+          (active || pressed) && { backgroundColor: pressed ? colors.pressed : colors.hover },
+        ]}
       >
-        {(undo || redo) && (
-          <View style={styles.sheetUndoRow}>
-            {undo && (
-              <Pressable onPress={undo} accessibilityRole="button" accessibilityLabel="Отменить" style={styles.sheetHalf}>
-                <Undo2 size={17} color={colors.iconActive} />
-                <Text style={styles.label}>Отменить</Text>
-              </Pressable>
-            )}
-            {redo && (
-              <Pressable onPress={redo} accessibilityRole="button" accessibilityLabel="Повторить" style={styles.sheetHalf}>
-                <Redo2 size={17} color={colors.iconActive} />
-                <Text style={styles.label}>Повторить</Text>
-              </Pressable>
-            )}
-          </View>
-        )}
-        {commands.length === 0 ? (
-          <Text style={styles.empty}>Ничего не найдено</Text>
-        ) : (
+        <Icon size={17} strokeWidth={1.8}
+          color={c.id === 'delete' ? colors.danger : current ? colors.blue : colors.iconActive} />
+        {tiles && isType ? (
+          <Text numberOfLines={1} style={[styles.tileName, current && { color: colors.blue }]}>
+            {SHORT_LABELS[c.id] ?? c.label}
+          </Text>
+        ) : isType ? (
           <>
-            {firstAction !== 0 ? <Text style={styles.section}>{heading ?? 'Блоки'}</Text> : null}
-            {commands.map((c, i) => {
-              const Icon = ICONS[c.id];
-              const active = i === selected;
-              const isType = c.kind === 'type';
-              const hint = c.hint ?? shortcuts[c.id];
-              return (
-                <React.Fragment key={c.id}>
-                  {i === firstAction ? (
-                    <Text style={[styles.section, i > 0 && styles.sectionGap]}>Действия</Text>
-                  ) : null}
-                  <Pressable
-                    ref={(r) => {
-                      itemRefs.current[i] = r;
-                    }}
-                    onPress={() => onPick(c)}
-                    onPointerMove={isWeb ? () => { if (!active) onSelect(i); } : undefined}
-                    focusable={false}
-                    accessibilityRole="menuitem"
-                    accessibilityLabel={c.label}
-                    style={({ pressed }) => [
-                      styles.item,
-                      isType ? styles.typeItem : styles.actionItem,
-                      (active || pressed) && { backgroundColor: pressed ? colors.pressed : colors.hover },
-                    ]}
-                  >
-                    {isType ? (
-                      <View style={styles.tile}>
-                        <Icon size={18} color={colors.text} strokeWidth={1.75} />
-                      </View>
-                    ) : (
-                      <View style={styles.actionIcon}>
-                        <Icon size={16} color={c.id === 'delete' ? colors.danger : colors.iconActive} strokeWidth={1.9} />
-                      </View>
-                    )}
-                    <View style={styles.itemText}>
-                      <Text numberOfLines={1} style={[styles.label, c.id === 'delete' && { color: colors.danger }]}>
-                        {c.label}
-                      </Text>
-                      {isType && c.description ? (
-                        <Text numberOfLines={1} style={styles.description}>
-                          {c.description}
-                        </Text>
-                      ) : null}
-                    </View>
-                    {currentType === c.id ? (
-                      <Check size={15} color={colors.iconActive} strokeWidth={2.2} />
-                    ) : hint && isWeb ? (
-                      <Text style={styles.hint}>{hint}</Text>
-                    ) : null}
-                  </Pressable>
-                </React.Fragment>
-              );
-            })}
+            <Text numberOfLines={1} style={[styles.label, styles.itemText, current && {color: colors.blue}]}>
+              {c.label}
+            </Text>
+            {current ? <Check size={15} color={colors.blue} strokeWidth={2.2} />
+              : c.hint && !touch ? <Text style={styles.hint}>{c.hint}</Text> : null}
           </>
+        ) : c.id === 'duplicate' && !touch ? <Text style={styles.actionLabel}>Дублировать</Text> : null}
+      </Pressable>
+    );
+  };
+  return (
+    <View ref={menuRef} style={[styles.menu, shadow, touch && {width: 278}, style]} {...keepFocus}
+      accessibilityRole="menu" accessibilityLabel={heading ?? 'Блоки'}>
+      {onQuery && (
+        <View style={styles.filter}>
+          <Search size={15} color={colors.icon} strokeWidth={1.8} />
+          <TextInput ref={search} accessibilityLabel="Найти тип блока" value={query ?? ''}
+            onChangeText={onQuery} placeholder={heading + '…'} placeholderTextColor={colors.muted}
+            style={[styles.search, { fontSize: touch ? 16 : 14 }]} autoComplete="off" autoCorrect={false}
+            maxLength={60} returnKeyType="done" />
+        </View>
+      )}
+      <ScrollView ref={scroll} style={styles.menuScroll} contentContainerStyle={styles.menuContent}
+        keyboardShouldPersistTaps="always" nestedScrollEnabled showsVerticalScrollIndicator={false}>
+        {!onQuery && <Text style={styles.caption}>Блоки</Text>}
+        {commands.length === 0 ? <Text style={styles.empty}>Ничего не найдено</Text>
+          : tiles ? <View style={styles.grid}>{types.map(item)}</View> : types.map(item)}
+        {(actions.length > 0 || undo || redo) && (
+          <View style={styles.actions}>
+            {undo && <Pressable onPress={undo} accessibilityRole="button" accessibilityLabel="Отменить" style={styles.extra}>
+              <Undo2 size={17} color={colors.iconActive} />
+            </Pressable>}
+            {redo && <Pressable onPress={redo} accessibilityRole="button" accessibilityLabel="Повторить" style={styles.extra}>
+              <Redo2 size={17} color={colors.iconActive} />
+            </Pressable>}
+            {actions.map((c, i) => item(c, i + types.length))}
+          </View>
         )}
       </ScrollView>
     </View>
@@ -180,9 +183,10 @@ const TYPE_COMMANDS = COMMANDS.filter((c) => c.kind === 'type');
 const ACTION_COMMANDS = COMMANDS.filter((c) => c.kind === 'action');
 const SHORT_LABELS: Partial<Record<CommandId, string>> = {
   bullet: 'Список',
-  number: 'Нумерация',
-  h1: 'Заголовок 1',
-  h2: 'Заголовок 2',
+  number: 'Номера',
+  h1: 'Заг. 1',
+  h2: 'Заг. 2',
+  divider: 'Линия',
 };
 
 /** Bottom sheet with block actions, used on phones and tablets. */
@@ -263,57 +267,41 @@ export function BlockSheet({ visible, blockType, canUndo, canRedo, onPick, onUnd
 
 const useStyles = editorStyles(colors => StyleSheet.create({
   menu: {
-    width: 300,
-    maxWidth: '100%',
-    backgroundColor: colors.menu,
-    borderRadius: 10,
-    overflow: 'hidden',
+    width: 264, maxWidth: '100%', backgroundColor: colors.menu, borderRadius: 9,
+    overflow: 'hidden', flexShrink: 1,
     ...(isWeb ? null : { borderWidth: StyleSheet.hairlineWidth, borderColor: colors.menuBorder }),
   },
-  menuScroll: { maxHeight: 336 },
-  menuContent: { paddingVertical: 6 },
-  section: {
-    fontFamily: fonts.medium,
-    fontSize: 11.5,
-    letterSpacing: 0.2,
-    color: colors.muted,
-    paddingHorizontal: 14,
-    paddingTop: 4,
-    paddingBottom: 6,
+  menuScroll: { maxHeight: isWeb ? 440 : 300, flexShrink: 1 },
+  menuContent: { padding: 5 },
+  filter: {
+    height: 38, paddingHorizontal: 13, flexDirection: 'row', alignItems: 'center', gap: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.divider,
   },
-  sectionGap: {
-    marginTop: 6,
-    paddingTop: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.divider,
+  search: {
+    minWidth: 0, flex: 1, padding: 0, color: colors.text, fontFamily: fonts.regular,
+    ...(isWeb ? { outlineStyle: 'none', caretColor: colors.blue } as object : null),
   },
-  empty: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, paddingHorizontal: 14, paddingVertical: 8 },
+  caption: { paddingHorizontal: 8, lineHeight: 25, fontFamily: fonts.medium, fontSize: 12, color: colors.muted },
+  empty: { fontFamily: fonts.regular, fontSize: 14, color: colors.muted, paddingHorizontal: 8, paddingVertical: 8 },
   item: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginHorizontal: 5,
-    borderRadius: 6,
-    paddingHorizontal: 8,
+    flexDirection: 'row', alignItems: 'center', borderRadius: 5, gap: 9,
     ...(isWeb ? ({ cursor: 'pointer', userSelect: 'none' } as object) : null),
   },
-  typeItem: { paddingVertical: 4, minHeight: 48 },
-  actionItem: { paddingVertical: 5, minHeight: 32 },
-  tile: {
-    width: 40,
-    height: 40,
-    borderRadius: 7,
-    backgroundColor: colors.tile,
-    borderWidth: 1,
-    borderColor: colors.tileBorder,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: 11,
+  typeItem: { paddingHorizontal: 8 },
+  actions: {
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    marginTop: 4, paddingTop: 4, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.divider,
   },
-  actionIcon: { width: 24, alignItems: 'center', marginRight: 8 },
+  actionItem: { justifyContent: 'center', paddingHorizontal: 6, minWidth: 36, gap: 6, flexGrow: 1 },
+  compactTile: {
+    width: '25%', height: 53, flexDirection: 'column', justifyContent: 'center', gap: 4, paddingHorizontal: 1,
+  },
+  tileName: { fontFamily: fonts.medium, fontSize: 11, color: colors.text },
+  extra: { minWidth: 36, flexGrow: 1, height: 42, alignItems: 'center', justifyContent: 'center' },
   itemText: { flex: 1, minWidth: 0 },
-  label: { fontFamily: fonts.medium, fontSize: 14, lineHeight: 19, color: colors.text, letterSpacing: -0.1 },
-  description: { fontFamily: fonts.regular, fontSize: 12, lineHeight: 16, color: colors.muted, marginTop: 1 },
-  hint: { fontFamily: fonts.regular, fontSize: 12, color: colors.placeholder, marginLeft: 8 },
+  label: { fontFamily: fonts.regular, fontSize: 14, lineHeight: 19, color: colors.text, letterSpacing: -0.1 },
+  actionLabel: { fontFamily: fonts.medium, fontSize: 12.5, color: colors.text },
+  hint: { fontFamily: fonts.regular, fontSize: 12, color: colors.placeholder },
 
   backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: colors.backdrop },
   sheet: { flex: 1, justifyContent: 'flex-end' },

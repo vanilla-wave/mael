@@ -15,6 +15,8 @@ import { modKey } from '../ui/theme';
 import { installBlockCopy } from './selection';
 import { BlockRow, GrowingInput, type RowApi, type Selection } from './BlockRow';
 import { BlockSheet, CommandMenu } from './Menu';
+import { FormatBar } from './FormatBar';
+import { toggleMark, type Mark } from './markdown';
 import {
   COMMANDS,
   History,
@@ -54,7 +56,7 @@ import {
   type TextDiff,
 } from './model';
 import { editorStyles, getMetrics } from './theme';
-import { adjacentOffset, edgeColumn, ensureVisible, positionMenu } from './web';
+import { adjacentOffset, edgeColumn, ensureVisible, positionMenu, positionSelection } from './web';
 
 export type EditorProps = {
   note: Note;
@@ -68,7 +70,11 @@ const isWeb = Platform.OS === 'web';
 const END = Number.MAX_SAFE_INTEGER;
 const types = COMMANDS.filter((c) => c.kind === 'type');
 const slashOptions = (query: string) => filterCommands(query, { actions: false });
-type BlockMenu = { id: string; index: number; insert?: boolean };
+type BlockMenu = { id: string; index: number; insert?: boolean; range?: Selection; cursor?: Selection; query?: string };
+const menuOptions = (menu: BlockMenu) => menu.query
+  ? slashOptions(menu.query)
+  : menu.insert || menu.range ? types : COMMANDS;
+type TextRange = Selection & { id: string };
 
 // A navigation away from a page must not discard its undo stack. Reuse a
 // stack only for the exact immutable document we left. A replacement from
@@ -148,6 +154,11 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   const focusedRef = useRef<string | null>(null);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selection, setSelection] = useState<Set<string> | null>(null);
+  const [range, setRange] = useState<TextRange | null>(null);
+  const showRange = useCallback((id: string, { start, end }: Selection) => {
+    if (start >= end || id === TITLE) return setRange(null);
+    setRange(prev => prev?.id === id && prev.start === start && prev.end === end ? prev : { id, start, end });
+  }, []);
   const [hoverId, setHoverId] = useState<string | null>(null);
 
   const [slash, setSlashState] = useState<Slash | null>(null);
@@ -159,7 +170,6 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   const [menu, setMenuState] = useState<BlockMenu | null>(null);
   const menuRef = useRef<BlockMenu | null>(null);
   const menuNode = useRef<View | null>(null);
-  const menuClosed = useRef<{ id: string; at: number } | null>(null);
   const [sheetFor, setSheetFor] = useState<string | null>(null);
 
   const [drag, setDragState] = useState<{ id: string; gap: number; y: number } | null>(null);
@@ -195,7 +205,6 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   }, []);
 
   const setMenu = useCallback((m: BlockMenu | null) => {
-    if (!m && menuRef.current) menuClosed.current = { id: menuRef.current.id, at: Date.now() };
     menuRef.current = m;
     setMenuState(m);
   }, []);
@@ -225,6 +234,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     const start = Math.max(0, Math.min(f.caret, len));
     const end = Math.max(0, Math.min(f.end ?? start, len));
     selections.current.set(f.id, { start, end });
+    showRange(f.id, {start, end});
     if (focusedRef.current !== f.id) {
       focusedRef.current = f.id;
       setFocusedId(f.id);
@@ -329,6 +339,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     setMenu(null);
     setSheetFor(null);
     setSelection(null);
+    setRange(null);
     const next = initialDoc(note);
     const id = focusedRef.current;
     if (id && inputFor(id)?.isFocused()) {
@@ -418,6 +429,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   };
 
   const pick = (id: string, cmd: Command | CommandId, fromSlash: boolean) => {
+    const selected = menuRef.current?.range ?? menuRef.current?.cursor;
     const commandId = typeof cmd === 'string' ? cmd : cmd.id;
     let blocks = docRef.current.blocks;
     let caret: number | undefined;
@@ -464,7 +476,9 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
         result = removeBlock(blocks, id);
         break;
       default:
+        if (selected && commandId === block.type) return requestFocus({ id, caret: selected.start, end: selected.end });
         result = setBlockType(blocks, id, commandId, caret) ?? keep(null);
+        if (selected && result.focus?.id === id) result.focus = { id, caret: selected.start, end: selected.end };
     }
     if (!fromSlash && !isWeb && result?.focus) {
       // Coming from the bottom sheet: wait for the modal to go away first.
@@ -493,7 +507,20 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     return (change.inserted ? 'type:' : 'erase:') + id;
   };
 
+  const format = (id: string, selection: Selection, mark: Mark) => {
+    const block = find(id);
+    if (!block || block.type === 'divider') return;
+    const edit = toggleMark(block.text, selection, mark);
+    if (edit.text === block.text) return;
+    selections.current.set(id, selection);
+    showRange(id, edit);
+    setSlash(null);
+    commit({ blocks: setText(docRef.current.blocks, id, edit.text),
+      focus: { id, caret: edit.start, end: edit.end } });
+  };
+
   const changeText = (id: string, raw: string) => {
+    setRange(null);
     const block = find(id);
     if (!block) return;
     const text = normalizeNewlines(raw);
@@ -578,17 +605,16 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     setMenu({ id, index: 0, insert: true });
   };
 
-  const openMenu = (id: string) => {
+  const openMenu = (id: string, cursor?: Selection) => {
     if (!isWeb) {
       Keyboard.dismiss();
       setSlash(null);
       setSheetFor(id);
       return;
     }
-    const closed = menuClosed.current;
-    if (closed && closed.id === id && Date.now() - closed.at < 250) return;
     setSlash(null);
-    setMenu(menuRef.current?.id === id ? null : { id, index: 0 });
+    const index = types.findIndex(c => c.id === find(id)?.type);
+    setMenu(menuRef.current?.id === id ? null : { id, index: Math.max(0, index), cursor });
   };
 
   // ----- web keyboard -----------------------------------------------------------
@@ -634,10 +660,21 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     if (!isWeb) return;
     const root = rootRef.current as unknown as HTMLElement;
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.target instanceof HTMLTextAreaElement) && !e.isComposing) commonShortcuts(e as WebKeyEvent);
+      if (!(e.target instanceof HTMLTextAreaElement) && !(e.target instanceof HTMLInputElement) && !e.isComposing) commonShortcuts(e as WebKeyEvent);
     };
     const removeCopy = installBlockCopy(root, () => docRef.current, inputFor, setSelection,
       () => toast(modKey + '+C — скопировать блоки · Esc — продолжить ввод'));
+    // Mobile selection handles and selectText() can change a textarea's
+    // range without React's synthetic onSelect (which waits for mouseup).
+    const onSelect = (event: Event) => {
+      const input = event.target;
+      const id = focusedRef.current;
+      if (!(input instanceof HTMLTextAreaElement) || input !== document.activeElement ||
+          input.readOnly || !id || id === TITLE || (inputFor(id) as unknown) !== input) return;
+      const sel = { start: input.selectionStart, end: input.selectionEnd };
+      selections.current.set(id, sel);
+      showRange(id, sel);
+    };
     const onPointer = (e: PointerEvent) => {
       history.seal();
       nextColumn.current = null;
@@ -651,12 +688,13 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
       if (!['ArrowUp', 'ArrowDown'].includes(e.key)) nextColumn.current = null;
     };
     const onTransfer = (e: Event) => {
-      if (!(e instanceof InputEvent)) return;
+      if (!(e instanceof InputEvent) || e.target instanceof HTMLInputElement) return;
       if (e.inputType === 'insertFromDrop' || e.inputType === 'deleteByDrag') transfer.current = 'drop';
       else if (e.inputType === 'insertFromPaste' || e.inputType === 'deleteByCut') transfer.current = 'paste';
       else transfer.current = null;
     };
     const onPaste = (e: ClipboardEvent) => {
+      if (e.target instanceof HTMLInputElement) return;
       const text = normalizeNewlines(e.clipboardData?.getData('text/plain') ?? '');
       if (e.clipboardData?.files.length) {
         toast('Файлы пока нельзя вставить. Можно вставить текст или ссылку.');
@@ -680,6 +718,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
       }
     };
     const onInput = (e: InputEvent) => {
+      if (e.target instanceof HTMLInputElement) return;
       // Mobile web keyboards can omit Backspace keydown (or send key 229).
       // A hardware Backspace is already cancelled in keyPress, so the browser
       // will not emit beforeinput for that key.
@@ -698,6 +737,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
       if (e.inputType === 'historyUndo') undo();
       else redo();
     };
+    root.addEventListener('select', onSelect, true);
     root.addEventListener('keydown', onMove, true);
     root.addEventListener('keydown', onKey);
     root.addEventListener('pointerdown', onPointer, true);
@@ -706,6 +746,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     root.addEventListener('beforeinput', onInput);
     return () => {
       removeCopy();
+      root.removeEventListener('select', onSelect, true);
       root.removeEventListener('keydown', onMove, true);
       root.removeEventListener('keydown', onKey);
       root.removeEventListener('pointerdown', onPointer, true);
@@ -763,6 +804,25 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
       return;
     }
     if (commonShortcuts(ne as WebKeyEvent)) return;
+    if (mod && !ne.altKey && ne.code === 'Slash') {
+      e.preventDefault();
+      openMenu(id, sel);
+      return;
+    }
+    if (mod && !ne.altKey && sel.start !== sel.end) {
+      const mark = ne.shiftKey ? (ne.code === 'KeyX' ? 'strike' : null)
+        : ne.code === 'KeyB' ? 'bold' : ne.code === 'KeyI' ? 'italic' : ne.code === 'KeyE' ? 'code' : null;
+      if (mark) {
+        e.preventDefault();
+        format(id, sel, mark);
+        return;
+      }
+    }
+    if (key === 'Escape' && range) {
+      e.preventDefault();
+      setRange(null);
+      return;
+    }
 
     if (mod && ne.shiftKey && (key === 'ArrowUp' || key === 'ArrowDown')) {
       e.preventDefault();
@@ -875,11 +935,21 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
 
   useLayoutEffect(() => {
     if (!isWeb) return;
-    const id = slash?.id ?? menu?.id;
+    positionPopup();
+  }, [slash, menu?.id, menu?.range, menu?.cursor, menu?.query, metrics]);
+
+  const positionPopup = () => {
+    const s = slashRef.current;
+    const m = menuRef.current;
+    const id = s?.id ?? m?.id;
     const row = id && rows.current.get(id);
-    const popup = slash ? slashMenu.current : menuNode.current;
-    if (id && row && popup) positionMenu(popup, row, inputs.current.get(id), slash ? slash.start + slash.query.length + 1 : undefined);
-  }, [slash, menu?.id, metrics]);
+    const popup = s ? slashMenu.current : menuNode.current;
+    if (!id || !row || !popup) return;
+    const field = inputs.current.get(id);
+    const anchor = m?.range ?? m?.cursor;
+    if (anchor && field) positionSelection(popup, field, anchor, false, true);
+    else positionMenu(popup, row, field, s ? s.start + s.query.length + 1 : undefined);
+  };
 
   useEffect(() => {
     if (!isWeb) return;
@@ -890,11 +960,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
         const id = focusedRef.current;
         const input = id && inputFor(id);
         if (id && input && input.isFocused()) ensureVisible(input, selectionOf(id).end);
-        const s = slashRef.current;
-        const key = s?.id ?? menuRef.current?.id;
-        const row = key && rows.current.get(key);
-        const popup = s ? slashMenu.current : menuNode.current;
-        if (key && row && popup) positionMenu(popup, row, inputs.current.get(key), s ? s.start + s.query.length + 1 : undefined);
+        positionPopup();
       });
     };
     window.addEventListener('resize', onResize);
@@ -912,29 +978,31 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     if (!isWeb || !menu || typeof document === 'undefined') return;
     const onDown = (ev: MouseEvent) => {
       const node = menuNode.current as unknown as HTMLElement | null;
-      if (node && node.contains?.(ev.target as Node)) return;
+      if (node && node.contains(ev.target as Node)) return;
+      // The row's own menu button toggles on release. Closing on down as
+      // well would immediately reopen it or swallow the next real click.
+      const row = rows.current.get(menu.id) as unknown as HTMLElement | undefined;
+      if (ev.target instanceof Element && row?.contains(ev.target) && ev.target.closest('[role="button"]')) return;
       setMenu(null);
     };
     const onKey = (ev: KeyboardEvent) => {
       const m = menuRef.current;
       if (!m) return;
-      if (!['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(ev.key)) {
-        if (ev.key === 'Tab' || ev.key.length === 1) setMenu(null);
-        return;
-      }
+      if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'Tab') return setMenu(null);
+      if (!['Escape', 'ArrowDown', 'ArrowUp', 'Enter'].includes(ev.key)) return;
       ev.stopPropagation();
-      const list = m.insert ? types : COMMANDS;
+      ev.preventDefault();
+      const list = menuOptions(m);
       if (ev.key === 'Escape') {
-        ev.preventDefault();
         setMenu(null);
-        requestFocus({ id: m.id, caret: END });
-      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
-        ev.preventDefault();
+        const sel = m.range ?? m.cursor ?? selectionOf(m.id);
+        requestFocus({ id: m.id, caret: sel.start, end: sel.end });
+      } else if (ev.key === 'Enter') {
+        if (list[m.index]) pick(m.id, list[m.index], false);
+      } else if (list.length) {
         const index = (m.index + (ev.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length;
         setMenu({ ...m, index });
-      } else if (ev.key === 'Enter') {
-        ev.preventDefault();
-        pick(m.id, list[m.index], false);
       }
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -968,6 +1036,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
       changeText: (id, text) => implRef.current.changeText(id, text),
       selectionChange: (id, sel) => {
         selections.current.set(id, sel);
+        if (focusedRef.current === id) showRange(id, sel);
         const s = slashRef.current;
         if (s && s.id === id && (sel.start !== sel.end || sel.end !== s.start + 1 + s.query.length)) {
           setSlash(null);
@@ -976,6 +1045,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
       focus: (id) => {
         if (focusTimer.current) clearTimeout(focusTimer.current);
         if (blurTimer.current) clearTimeout(blurTimer.current);
+        if (focusedRef.current !== id) setRange(null);
         focusedRef.current = id;
         setFocusedId(id);
         if (slashRef.current && slashRef.current.id !== id) setSlash(null);
@@ -986,6 +1056,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
         blurTimer.current = setTimeout(() => {
           if (focusedRef.current !== id) return;
           focusedRef.current = null;
+          setRange(null);
           setFocusedId(null);
           history.seal();
           if (slashRef.current?.id === id) setSlash(null);
@@ -1098,7 +1169,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
                 selected={slashIndex}
                 onSelect={setSlashIndex}
                 onPick={(c) => pick(block.id, c, true)}
-                retainFocus
+                touch={!gutterMode}
                 style={popoverStyle(block, 'caret')}
               />
             );
@@ -1106,15 +1177,32 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
             overlay = (
               <CommandMenu
                 menuRef={menuNode}
-                commands={menu.insert ? types : COMMANDS}
+                commands={menuOptions(menu)}
+                touch={!gutterMode}
+                query={menu.query}
+                onQuery={query => setMenu({ ...menu, query, index: 0 })}
                 selected={menu.index}
                 onSelect={(index) => setMenu({ ...menu, index })}
                 onPick={(c) => pick(block.id, c, false)}
                 currentType={menu.insert ? undefined : block.type}
                 heading={menu.insert ? 'Добавить блок' : 'Превратить в'}
-                undo={!gutterMode && history.canUndo ? () => { setMenu(null); undo(); } : undefined}
-                redo={!gutterMode && history.canRedo ? () => { setMenu(null); redo(); } : undefined}
-                style={popoverStyle(block, 'handle')}
+                undo={!gutterMode && !menu.range && !menu.query && history.canUndo ? () => { setMenu(null); undo(); } : undefined}
+                redo={!gutterMode && !menu.range && !menu.query && history.canRedo ? () => { setMenu(null); redo(); } : undefined}
+                style={popoverStyle(block, menu.range || menu.cursor ? 'caret' : 'handle')}
+              />
+            );
+          } else if (focused && range?.id === block.id && !menu && !slash && !selection &&
+              !drag && !sheetFor && block.text.slice(range.start, range.end).trim()) {
+            overlay = (
+              <FormatBar
+                type={block.type}
+                text={block.text}
+                range={range}
+                input={inputs.current.get(block.id)}
+                touch={!gutterMode}
+                onMark={mark => format(block.id, range, mark)}
+                onType={() => isWeb ? setMenu({ id: block.id, range, index: types.findIndex(c => c.id === block.type) })
+                  : openMenu(block.id)}
               />
             );
           }
@@ -1126,14 +1214,14 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
               metrics={metrics}
               api={api}
               focused={focused}
-              measure={focused || block.id === previous || block.id === following || block.id === reveal?.id}
+              measure={focused || menu?.id === block.id || block.id === previous || block.id === following || block.id === reveal?.id}
               selected={!!selection?.has(block.id)}
               hovered={hoverId === block.id && !drag}
               placeholder={placeholderFor(block, focused, onlyBlank)}
               gutter={gutterMode}
               trailing={!gutterMode}
               dragging={drag?.id === block.id}
-              menuOpen={menu?.id === block.id || sheetFor === block.id}
+              menuOpen={(menu?.id === block.id && !menu.range) || sheetFor === block.id}
               space={i === 0 ? Math.min(metrics.spaceAbove[block.type], 6) : metrics.spaceAbove[block.type]}
               overlay={overlay}
             />
