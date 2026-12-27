@@ -1,0 +1,63 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import { useFonts } from 'expo-font';
+import { Inter_400Regular } from '@expo-google-fonts/inter/400Regular';
+import { Inter_500Medium } from '@expo-google-fonts/inter/500Medium';
+import { Inter_600SemiBold } from '@expo-google-fonts/inter/600SemiBold';
+import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
+import { openStore, type Store } from './src/core';
+import { seed } from './src/seed';
+import { BrandMark, Button } from './src/ui/primitives';
+import { color, font } from './src/ui/theme';
+import Workspace from './src/ui/Workspace';
+
+type Boot = { status: 'loading' } | { status: 'ready'; store: Store } | { status: 'failed'; error: unknown };
+
+export default function App() {
+  const [fontsLoaded, fontError] = useFonts({ Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold });
+  const [boot, setBoot] = useState<Boot>({ status: 'loading' });
+
+  const load = useCallback(() => {
+    setBoot({ status: 'loading' });
+    openStore(seed).then(
+      (store) => setBoot({ status: 'ready', store }),
+      (error) => setBoot({ status: 'failed', error }),
+    );
+  }, []);
+  useEffect(load, [load]);
+
+  const fontsReady = fontsLoaded || !!fontError;
+
+  return (
+    <SafeAreaProvider style={styles.root}>
+      <StatusBar style="dark" />
+      {boot.status === 'ready' && fontsReady ? (
+        <Workspace store={boot.store} />
+      ) : boot.status === 'failed' ? (
+        <View style={styles.center}>
+          <BrandMark size={40} />
+          <Text style={styles.title}>Не удалось открыть заметки</Text>
+          <Text style={styles.message}>
+            {boot.error instanceof Error ? boot.error.message : 'Хранилище на устройстве недоступно.'}
+          </Text>
+          <Button kind="primary" label="Попробовать снова" onPress={load} />
+        </View>
+      ) : (
+        <View style={styles.center}>
+          <BrandMark size={40} />
+          <ActivityIndicator color={color.textFaint} style={styles.spinner} />
+        </View>
+      )}
+    </SafeAreaProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: color.canvas },
+  center: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10, padding: 32, backgroundColor: color.canvas },
+  title: { fontFamily: font.semibold, fontSize: 17, color: color.text, marginTop: 8 },
+  message: { fontFamily: font.regular, fontSize: 14, color: color.textMuted, textAlign: 'center', marginBottom: 10, maxWidth: 360 },
+  spinner: { marginTop: 18 },
+});

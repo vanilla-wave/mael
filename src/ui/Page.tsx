@@ -1,0 +1,234 @@
+import { memo, useCallback, useState } from 'react';
+import { Image, Platform, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { ImagePlus, Sticker, Trash } from '../icons';
+import { children, type Note } from '../core';
+import Editor from '../editor';
+import PageIcon from '../PageIcon';
+import { covers } from '../art';
+import ErrorBoundary from './ErrorBoundary';
+import { listEqual, useSnapshot, useUi } from './context';
+import { Button, Kbd, Tap } from './primitives';
+import { color, font, isWeb, metrics, modKey, text, untitled } from './theme';
+import { head } from './tree';
+
+type Props = { freshId: string | null; insetBottom: number };
+
+/** The white canvas: the selected note, a trashed note notice, or the empty state. */
+export default memo(function Page({ freshId, insetBottom }: Props) {
+  const state = useSnapshot((s) => {
+    const id = s.selectedId;
+    if (!id || !Object.prototype.hasOwnProperty.call(s.notes, id)) return 'none';
+    return s.notes[id].deletedAt === null ? `live:${id}` : `trash:${id}`;
+  });
+  if (state === 'none') return <Nothing />;
+  const id = state.slice(state.indexOf(':') + 1);
+  if (state.startsWith('trash:')) return <Trashed id={id} />;
+  return <Document key={id} id={id} autoFocus={freshId === id} insetBottom={insetBottom} />;
+});
+
+function Document({ id, autoFocus, insetBottom }: { id: string; autoFocus: boolean; insetBottom: number }) {
+  const ui = useUi();
+  const note = useSnapshot((s) => s.notes[id]);
+  const { width, height } = useWindowDimensions();
+  const [hovered, setHovered] = useState(false);
+  const onChange = useCallback(
+    (patch: Partial<Pick<Note, 'title' | 'blocks'>>) =>
+      ui.attempt(() => ui.store.update(id, patch), 'Не удалось применить изменение'),
+    [ui, id],
+  );
+
+  if (!note) return null;
+  const compact = ui.compact;
+  const hasCover = !!note.cover && Object.prototype.hasOwnProperty.call(covers, note.cover);
+  const coverHeight = compact ? Math.round(Math.min(150, Math.max(100, width * 0.27))) : Math.round(Math.min(235, Math.max(160, height * 0.28)));
+  const iconSize = compact ? 56 : metrics.icon;
+  const gutter = compact ? 20 : width < 1000 ? 48 : 96;
+  const top = hasCover
+    ? note.icon ? -Math.round(iconSize * 0.56) : compact ? 22 : 44
+    : note.icon ? (compact ? 16 : 72) : compact ? 20 : 88;
+
+  return (
+    <ScrollView
+      style={styles.flex}
+      contentContainerStyle={{ paddingBottom: 140 + insetBottom }}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'none'}
+    >
+      {hasCover && <Cover id={id} cover={note.cover} height={coverHeight} hoverable={!compact} />}
+      <View style={{ paddingHorizontal: gutter }}>
+        <View
+          style={styles.column}
+          onPointerEnter={isWeb && !compact ? () => setHovered(true) : undefined}
+          onPointerLeave={isWeb && !compact ? () => setHovered(false) : undefined}
+        >
+          <View style={{ marginTop: hasCover && note.icon ? top : 0, paddingTop: hasCover && note.icon ? 0 : top }}>
+            {!!note.icon && (
+              <Tap
+                accessibilityRole="button"
+                accessibilityLabel="Сменить иконку"
+                onPress={() => ui.open({ type: 'icon', id })}
+                style={({ hovered: over }) => [styles.icon, { width: iconSize + 8, height: iconSize + 8 }, over && { backgroundColor: color.hoverMain }]}
+              >
+                <PageIcon icon={note.icon} size={iconSize} />
+              </Tap>
+            )}
+            {hovered && (!note.icon || !hasCover) && (
+              <View style={[styles.controls, note.icon ? { left: iconSize + 20, bottom: 4 } : { bottom: 8 }]}>
+                {!note.icon && (
+                  <SoftButton label="Добавить иконку" onPress={() => ui.open({ type: 'icon', id })}>
+                    <Sticker size={15} color={color.textMuted} strokeWidth={1.8} />
+                  </SoftButton>
+                )}
+                {!hasCover && (
+                  <SoftButton label="Добавить обложку" onPress={() => ui.open({ type: 'cover', id })}>
+                    <ImagePlus size={15} color={color.textMuted} strokeWidth={1.8} />
+                  </SoftButton>
+                )}
+              </View>
+            )}
+          </View>
+          <View style={{ marginTop: note.icon ? (compact ? 14 : 18) : 0 }}>
+            <ErrorBoundary title="Не удалось показать заметку">
+              <Editor key={id} note={note} onChange={onChange} compact={compact} autoFocus={autoFocus} />
+            </ErrorBoundary>
+          </View>
+          <ChildLinks id={id} />
+        </View>
+      </View>
+    </ScrollView>
+  );
+}
+
+const Cover = memo(function Cover({ id, cover, height, hoverable }: { id: string; cover: string; height: number; hoverable: boolean }) {
+  const ui = useUi();
+  const [hovered, setHovered] = useState(false);
+  return (
+    <View
+      style={[styles.cover, { height }]}
+      onPointerEnter={hoverable ? () => setHovered(true) : undefined}
+      onPointerLeave={hoverable ? () => setHovered(false) : undefined}
+    >
+      <Image source={covers[cover]} style={styles.coverImage} resizeMode="cover" accessibilityIgnoresInvertColors />
+      {hovered && (
+        <View style={styles.coverActions}>
+          <CoverButton label="Сменить обложку" onPress={() => ui.open({ type: 'cover', id })} />
+          <CoverButton
+            label="Убрать"
+            onPress={() => ui.attempt(() => ui.store.update(id, { cover: '' }), 'Не удалось убрать обложку')}
+          />
+        </View>
+      )}
+    </View>
+  );
+});
+
+const ChildLinks = memo(function ChildLinks({ id }: { id: string }) {
+  const ui = useUi();
+  const kids = useSnapshot((s) => children(s, id).map(head), listEqual);
+  if (!kids.length) return null;
+  return (
+    <View style={styles.children}>
+      {kids.map((kid) => (
+        <Tap
+          key={kid.id}
+          accessibilityRole="link"
+          onPress={() => ui.selectNote(kid.id)}
+          style={({ hovered, pressed }) => [styles.childLink, (hovered || pressed) && { backgroundColor: color.hoverMain }]}
+        >
+          <PageIcon icon={kid.icon} size={19} />
+          <Text numberOfLines={1} style={[styles.childTitle, !kid.title && { color: color.textMuted }]}>
+            {kid.title || untitled}
+          </Text>
+        </Tap>
+      ))}
+    </View>
+  );
+});
+
+function SoftButton({ label, onPress, children: icon }: { label: string; onPress: () => void; children: React.ReactNode }) {
+  return (
+    <Tap
+      accessibilityRole="button"
+      onPress={onPress}
+      style={({ hovered }) => [styles.soft, hovered && { backgroundColor: color.hoverMain }]}
+    >
+      {icon}
+      <Text style={styles.softText}>{label}</Text>
+    </Tap>
+  );
+}
+
+function CoverButton({ label, onPress }: { label: string; onPress: () => void }) {
+  return (
+    <Tap
+      accessibilityRole="button"
+      onPress={onPress}
+      style={({ hovered }) => [styles.coverButton, hovered && { backgroundColor: '#f3f3f1' }]}
+    >
+      <Text style={styles.coverButtonText}>{label}</Text>
+    </Tap>
+  );
+}
+
+function Trashed({ id }: { id: string }) {
+  const ui = useUi();
+  const title = useSnapshot((s) => s.notes[id]?.title ?? '');
+  const purge = () =>
+    ui.open({
+      type: 'confirm',
+      title: 'Удалить навсегда?',
+      message: `«${title || untitled}» и все вложенные заметки будут удалены без возможности восстановления.`,
+      confirmLabel: 'Удалить навсегда',
+      destructive: true,
+      onConfirm: () => ui.attempt(() => ui.store.purge(id), 'Не удалось удалить заметку'),
+    });
+  return (
+    <View style={styles.notice}>
+      <Trash size={28} color={color.textFaint} strokeWidth={1.6} />
+      <Text style={styles.noticeTitle}>«{title || untitled}» в корзине</Text>
+      <Text style={[text.small, styles.center]}>Восстановите заметку, чтобы снова её редактировать.</Text>
+      <View style={styles.noticeActions}>
+        <Button kind="primary" label="Восстановить" onPress={() => ui.attempt(() => ui.store.restore(id), 'Не удалось восстановить заметку')} />
+        <Button kind="ghost" label="Удалить навсегда" onPress={purge} />
+      </View>
+    </View>
+  );
+}
+
+function Nothing() {
+  const ui = useUi();
+  return (
+    <View style={styles.notice}>
+      <Text style={styles.noticeTitle}>Нет открытой заметки</Text>
+      <Text style={[text.small, styles.center]}>Выберите заметку в списке или начните новую.</Text>
+      <View style={styles.noticeActions}>
+        <Button kind="primary" label="Новая заметка" onPress={() => ui.createNote(null)} />
+        {isWeb && <Kbd>{`${modKey} N`}</Kbd>}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  column: { width: '100%', maxWidth: metrics.column, alignSelf: 'center' },
+  icon: { marginLeft: -4, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
+  controls: { position: 'absolute', left: -6, flexDirection: 'row', gap: 2 },
+  soft: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 28, paddingHorizontal: 8, borderRadius: 6 },
+  softText: { fontFamily: font.regular, fontSize: 14, color: color.textMuted },
+  cover: { width: '100%', overflow: 'hidden', backgroundColor: color.hoverMain },
+  coverImage: { width: '100%', height: '100%' },
+  coverActions: { position: 'absolute', right: 16, bottom: 12, flexDirection: 'row', gap: 1, borderRadius: 6, overflow: 'hidden' },
+  coverButton: { height: 28, paddingHorizontal: 10, justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.92)' },
+  coverButtonText: { fontFamily: font.medium, fontSize: 12.5, color: color.textSoft },
+  children: { marginTop: 28, gap: 1 },
+  childLink: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 34, paddingHorizontal: 4, marginHorizontal: -4, borderRadius: 6 },
+  childTitle: {
+    fontFamily: font.medium, fontSize: 15.5, color: color.text, flexShrink: 1,
+    textDecorationLine: 'underline', textDecorationColor: '#d5d5d1',
+  },
+  notice: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 8 },
+  noticeTitle: { fontFamily: font.semibold, fontSize: 17, color: color.text, textAlign: 'center', marginTop: 6 },
+  center: { textAlign: 'center' },
+  noticeActions: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 14 },
+});
