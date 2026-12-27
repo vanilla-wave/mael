@@ -53,7 +53,7 @@ export function Dialog({ title, width = 480, placement = 'center', children, foo
               ? [
                   styles.sheet,
                   fullTop
-                    ? { paddingTop: insets.top + 6, height: '100%', borderRadius: 0 }
+                    ? { paddingTop: insets.top + 6, paddingBottom: insets.bottom, height: '100%', borderRadius: 0 }
                     : { paddingBottom: insets.bottom + 8, maxHeight: height * 0.86 },
                 ]
               : { width: '100%', maxWidth: width, maxHeight: height * (placement === 'top' ? 0.72 : 0.82) },
@@ -100,18 +100,19 @@ export function Menu({ anchor, items }: { anchor: Rect | null; items: (MenuItem 
   }
 
   const estimated = items.reduce((h, item) => h + (item === 'divider' ? 9 : 32), 12);
-  const left = Math.max(8, Math.min(anchor.x, width - MENU_WIDTH - 8));
+  const left = Math.max(8, Math.min(anchor.x - insets.left, width - insets.left - insets.right - MENU_WIDTH - 8));
   const below = anchor.y + anchor.height + 4;
-  const top = below + estimated > height - insets.bottom - 8 ? Math.max(8, anchor.y - estimated - 4) : below;
+  const top = below + estimated > height - insets.bottom - 8 ? Math.max(insets.top + 8, anchor.y - estimated - 4) : below;
+  const maxHeight = height - insets.bottom - top - 8;
 
   return (
     <Animated.View style={[StyleSheet.absoluteFill, styles.layer, { opacity }]}>
       <Pressable accessibilityLabel="Закрыть меню" style={StyleSheet.absoluteFill} onPress={ui.close} />
-      <View style={[styles.card, styles.menu, { left, top }]}>
+      <ScrollView style={[styles.card, styles.menu, { left, top, maxHeight }]} contentContainerStyle={{ paddingVertical: 6 }}>
         {items.map((item, i) =>
           item === 'divider' ? <View key={`d${i}`} style={styles.divider} /> : <MenuRow key={item.label} item={item} onPress={() => run(item)} />,
         )}
-      </View>
+      </ScrollView>
     </Animated.View>
   );
 }
@@ -146,8 +147,8 @@ export function Confirm({
   const ui = useUi();
   return (
     <Dialog width={420}>
-      <View style={styles.confirm}>
-        <Text style={styles.confirmTitle}>{title}</Text>
+      <ScrollView style={styles.sheetMenu} contentContainerStyle={styles.confirm}>
+        <Text style={styles.confirmTitle} numberOfLines={3}>{title}</Text>
         <Text style={[text.body, { color: color.textSoft, lineHeight: 20 }]}>{message}</Text>
         <View style={styles.confirmActions}>
           <Button label="Отмена" onPress={ui.close} style={ui.compact && styles.flex} />
@@ -161,7 +162,7 @@ export function Confirm({
             }}
           />
         </View>
-      </View>
+      </ScrollView>
     </Dialog>
   );
 }
@@ -191,12 +192,12 @@ const styles = StyleSheet.create({
   flex: { flex: 1 },
   layer: { zIndex: 50 },
   scrim: { backgroundColor: color.scrim },
-  card: { backgroundColor: color.canvas, borderRadius: 12, overflow: 'hidden', ...shadow },
+  card: { flexShrink: 1, backgroundColor: color.canvas, borderRadius: 12, overflow: 'hidden', ...shadow },
   sheet: { width: '100%', borderBottomLeftRadius: 0, borderBottomRightRadius: 0, borderTopLeftRadius: 16, borderTopRightRadius: 16 },
   sheetMenu: { flexGrow: 0 },
   titleRow: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, height: 48 },
   title: { flex: 1, fontFamily: font.semibold, fontSize: 15, color: color.text },
-  menu: { position: 'absolute', width: MENU_WIDTH, paddingVertical: 6, borderRadius: 10 },
+  menu: { position: 'absolute', width: MENU_WIDTH, borderRadius: 10 },
   menuRow: { flexDirection: 'row', alignItems: 'center', gap: 10, height: 32, marginHorizontal: 4, paddingHorizontal: 10, borderRadius: 6 },
   menuLabel: { flex: 1, fontFamily: font.regular, fontSize: 14 },
   menuHint: { fontFamily: font.regular, fontSize: 12, color: color.textFaint },

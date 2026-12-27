@@ -1,10 +1,10 @@
 import { useMemo, useRef, useState } from 'react';
 import { FlatList, StyleSheet, Text, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData } from 'react-native';
-import { Search as SearchIcon } from '../../icons';
+import { Search as SearchIcon, X } from '../../icons';
 import type { Note } from '../../core';
 import PageIcon from '../../PageIcon';
 import { useUi } from '../context';
-import { Tap } from '../primitives';
+import { IconButton, Tap } from '../primitives';
 import { color, isWeb, text, untitled, web } from '../theme';
 import { pathLabel, recentNotes, snippet } from '../tree';
 import { Dialog, dialogStyles } from './Dialog';
@@ -64,6 +64,11 @@ export default function Search() {
           style={[dialogStyles.input, styles.input]}
           accessibilityLabel="Поиск"
         />
+        {ui.compact && (
+          <IconButton label="Закрыть поиск" size={44} onPress={ui.close}>
+            <X size={18} color={color.textMuted} strokeWidth={2} />
+          </IconButton>
+        )}
       </View>
       {!!results.length && <Text style={styles.caption}>{q ? 'Результаты' : 'Недавние'}</Text>}
       <FlatList

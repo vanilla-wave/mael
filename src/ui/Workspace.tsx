@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Animated, AppState, BackHandler, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions,
+  Animated, AppState, BackHandler, Keyboard, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -37,7 +37,11 @@ export default function Workspace({ store }: { store: Store }) {
   state.current = { compact, sidebarOpen, drawerOpen, overlays };
 
   const ui = useMemo<Ui>(() => {
-    const open = (overlay: Overlay) => setOverlays((s) => [...s, overlay]);
+    const open = (overlay: Overlay) => {
+      if (!isWeb) Keyboard.dismiss();
+      setToast(null);
+      setOverlays((s) => [...s, overlay]);
+    };
     const close = () => setOverlays((s) => s.slice(0, -1));
     const showToast: Ui['toast'] = (message, action) => setToast({ key: Date.now(), message, action });
     const attempt: Ui['attempt'] = (run, failure) => {
@@ -85,7 +89,7 @@ export default function Workspace({ store }: { store: Store }) {
           label: 'Отменить',
           run: () => attempt(() => {
             store.restore(id);
-            store.select(id);
+            selectNote(id);
           }, 'Не удалось восстановить заметку'),
         });
       }, 'Не удалось удалить заметку');
@@ -273,36 +277,46 @@ export default function Workspace({ store }: { store: Store }) {
   }, [compact]);
 
   const drawerWidth = Math.min(312, Math.round(width * 0.86));
-  const showSidebar = useCallback(() => (compact ? setDrawerOpen(true) : setSidebarOpen(true)), [compact]);
+  const showSidebar = useCallback(() => {
+    if (compact) {
+      if (!isWeb) Keyboard.dismiss();
+      setDrawerOpen(true);
+    } else setSidebarOpen(true);
+  }, [compact]);
   const hideSidebar = useCallback(() => (compact ? setDrawerOpen(false) : setSidebarOpen(false)), [compact]);
 
   return (
     <UiContext.Provider value={ui}>
-      <View style={styles.root}>
-        {!compact && sidebarOpen && <Sidebar width={metrics.sidebar} onCollapse={hideSidebar} />}
-        <KeyboardAvoidingView style={styles.main} behavior={isWeb ? undefined : 'padding'}>
-          <TopBar
-            sidebarHidden={compact || !sidebarOpen}
-            onShowSidebar={showSidebar}
-            canBack={canBack}
-            canForward={canForward}
-            onBack={() => travel(-1)}
-            onForward={() => travel(1)}
-            insetTop={compact ? insets.top : 0}
-          />
-          <SaveErrorBanner />
-          <Page freshId={freshId} insetBottom={insets.bottom} />
-        </KeyboardAvoidingView>
-        {compact && (
-          <Drawer open={drawerOpen} width={drawerWidth} onClose={hideSidebar}>
-            <Sidebar width={drawerWidth} onCollapse={hideSidebar} insetTop={insets.top} insetBottom={insets.bottom} />
-          </Drawer>
-        )}
-        {overlays.map((overlay, i) => (
-          <OverlayView key={i} overlay={overlay} />
-        ))}
-        {toast && <ToastView toast={toast} bottom={insets.bottom + 18} onDone={() => setToast(null)} />}
-      </View>
+      <KeyboardAvoidingView
+        style={[styles.main, { paddingLeft: insets.left, paddingRight: insets.right }]}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        <View style={styles.root}>
+          {!compact && sidebarOpen && <Sidebar width={metrics.sidebar} onCollapse={hideSidebar} insetTop={insets.top} insetBottom={insets.bottom} />}
+          <View style={styles.main}>
+            <TopBar
+              sidebarHidden={compact || !sidebarOpen}
+              onShowSidebar={showSidebar}
+              canBack={canBack}
+              canForward={canForward}
+              onBack={() => travel(-1)}
+              onForward={() => travel(1)}
+              insetTop={insets.top}
+            />
+            <SaveErrorBanner />
+            <Page freshId={freshId} insetBottom={insets.bottom} />
+          </View>
+          {compact && (
+            <Drawer open={drawerOpen} width={drawerWidth} onClose={hideSidebar}>
+              <Sidebar width={drawerWidth} onCollapse={hideSidebar} insetTop={insets.top} insetBottom={insets.bottom} />
+            </Drawer>
+          )}
+          {overlays.map((overlay, i) => (
+            <OverlayView key={i} overlay={overlay} />
+          ))}
+          {toast && <ToastView toast={toast} bottom={insets.bottom + 18} onDone={() => setToast(null)} />}
+        </View>
+      </KeyboardAvoidingView>
     </UiContext.Provider>
   );
 }

@@ -183,29 +183,29 @@ function Trashed({ id }: { id: string }) {
       onConfirm: () => ui.attempt(() => ui.store.purge(id), 'Не удалось удалить заметку'),
     });
   return (
-    <View style={styles.notice}>
+    <ScrollView contentContainerStyle={styles.notice}>
       <Trash size={28} color={color.textFaint} strokeWidth={1.6} />
-      <Text style={styles.noticeTitle}>«{title || untitled}» в корзине</Text>
+      <Text style={styles.noticeTitle} numberOfLines={3}>«{title || untitled}» в корзине</Text>
       <Text style={[text.small, styles.center]}>Восстановите заметку, чтобы снова её редактировать.</Text>
       <View style={styles.noticeActions}>
         <Button kind="primary" label="Восстановить" onPress={() => ui.attempt(() => ui.store.restore(id), 'Не удалось восстановить заметку')} />
         <Button kind="ghost" label="Удалить навсегда" onPress={purge} />
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
 function Nothing() {
   const ui = useUi();
   return (
-    <View style={styles.notice}>
+    <ScrollView contentContainerStyle={styles.notice}>
       <Text style={styles.noticeTitle}>Нет открытой заметки</Text>
       <Text style={[text.small, styles.center]}>Выберите заметку в списке или начните новую.</Text>
       <View style={styles.noticeActions}>
         <Button kind="primary" label="Новая заметка" onPress={() => ui.createNote(null)} />
         {isWeb && <Kbd>{`${modKey} N`}</Kbd>}
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
@@ -227,8 +227,8 @@ const styles = StyleSheet.create({
     fontFamily: font.medium, fontSize: 15.5, color: color.text, flexShrink: 1,
     textDecorationLine: 'underline', textDecorationColor: '#d5d5d1',
   },
-  notice: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 8 },
+  notice: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 8 },
   noticeTitle: { fontFamily: font.semibold, fontSize: 17, color: color.text, textAlign: 'center', marginTop: 6 },
   center: { textAlign: 'center' },
-  noticeActions: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 14 },
+  noticeActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: 10, marginTop: 14 },
 });

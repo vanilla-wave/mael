@@ -40,12 +40,15 @@ export default function Trash() {
   const restore = (item: Item) =>
     ui.attempt(() => {
       ui.store.restore(item.id);
-      ui.toast(`«${item.title || untitled}» восстановлена`, { label: 'Открыть', run: () => ui.selectNote(item.id) });
+      ui.toast(`«${item.title || untitled}» восстановлена`, { label: 'Открыть', run: () => {
+        ui.close();
+        ui.selectNote(item.id);
+      } });
     }, 'Не удалось восстановить заметку');
 
   return (
     <Dialog title="Корзина" width={520}>
-      {items.length > 6 && (
+      {(items.length > 6 || !!query) && (
         <TextInput
           value={query}
           onChangeText={setQuery}
