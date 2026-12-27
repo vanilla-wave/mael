@@ -134,6 +134,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   const [drag, setDragState] = useState<{ id: string; gap: number; y: number } | null>(null);
   const dragRef = useRef<{ id: string; gap: number; y: number } | null>(null);
 
+  const rootRef = useRef<View | null>(null);
   const titleRef = useRef<TextInput | null>(null);
   const inputs = useRef(new Map<string, TextInput>());
   const rows = useRef(new Map<string, View>());
@@ -393,26 +394,21 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   const changeText = (id: string, raw: string) => {
     const block = find(id);
     if (!block) return;
-    let text = raw;
-    if (/[\r\n\u2028\u2029]/.test(raw)) {
-      text = normalizeNewlines(raw);
-      const d = diffText(block.text, text);
-      if (d.inserted.includes('\n')) {
-        if (softBreak.current && d.inserted === '\n') {
-          softBreak.current = false;
-        } else if (d.inserted === '\n' && slashRef.current?.id === id) {
-          enter(id);
-          return;
-        } else {
-          setSlash(null);
-          commit(applyMultilineChange(docRef.current.blocks, id, text));
-          return;
-        }
-      }
-    }
+    const text = normalizeNewlines(raw);
+    const change = diffText(block.text, text, selections.current.get(id));
+    const soft = softBreak.current && change.inserted === '\n';
     softBreak.current = false;
+    if (!soft && change.inserted.includes('\n')) {
+      if (change.inserted === '\n' && slashRef.current?.id === id) {
+        enter(id);
+      } else {
+        setSlash(null);
+        commit(applyMultilineChange(docRef.current.blocks, id, text, change));
+      }
+      return;
+    }
 
-    const md = markdownShortcut(block.text, text, block.type);
+    const md = markdownShortcut(block.text, text, block.type, change);
     if (md) {
       setSlash(null);
       if (md.type === 'divider') {
@@ -426,10 +422,10 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       return;
     }
 
-    const nextSlash = updateSlash(slashRef.current, id, block.text, text);
+    const nextSlash = updateSlash(slashRef.current, id, block.text, text, change);
     if (nextSlash !== slashRef.current) setSlash(nextSlash);
     commit({ blocks: setText(docRef.current.blocks, id, text) }, `text:${id}`);
-    const caret = diffText(block.text, text).caret;
+    const { caret } = change;
     selections.current.set(id, { start: caret, end: caret });
   };
 
@@ -534,6 +530,28 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
     return false;
   };
 
+  // Buttons such as checkboxes can hold focus after a click. Route their
+  // shortcuts and the browser's Edit menu through the same document history.
+  useEffect(() => {
+    if (!isWeb) return;
+    const root = rootRef.current as unknown as HTMLElement;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.target instanceof HTMLTextAreaElement) && !e.isComposing) commonShortcuts(e as WebKeyEvent);
+    };
+    const onInput = (e: InputEvent) => {
+      if (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo') return;
+      e.preventDefault();
+      if (e.inputType === 'historyUndo') undo();
+      else redo();
+    };
+    root.addEventListener('keydown', onKey);
+    root.addEventListener('beforeinput', onInput);
+    return () => {
+      root.removeEventListener('keydown', onKey);
+      root.removeEventListener('beforeinput', onInput);
+    };
+  }, []);
+
   const keyPress = (id: string, event: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
     if (!isWeb) {
       if (event.nativeEvent.key === 'Backspace') {
@@ -572,6 +590,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       if (key === 'Escape') {
         e.preventDefault();
         setSlash(null);
+        requestFocus({ id, caret: sel.start, end: sel.end });
         return;
       }
     }
@@ -741,7 +760,9 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
       selectionChange: (id, sel) => {
         selections.current.set(id, sel);
         const s = slashRef.current;
-        if (s && s.id === id && sel.end <= s.start) setSlash(null);
+        if (s && s.id === id && (sel.start !== sel.end || sel.end !== s.start + 1 + s.query.length)) {
+          setSlash(null);
+        }
       },
       focus: (id) => {
         if (blurTimer.current) clearTimeout(blurTimer.current);
@@ -826,7 +847,7 @@ export default function Editor({ note, onChange, compact, autoFocus }: EditorPro
   };
 
   return (
-    <View style={styles.root}>
+    <View ref={rootRef} style={styles.root}>
       <GrowingInput
         inputRef={titleRef}
         value={doc.title}

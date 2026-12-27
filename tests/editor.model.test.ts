@@ -235,3 +235,18 @@ test('createBlock ids are unique', () => {
   const ids = new Set(Array.from({ length: 500 }, () => createBlock().id));
   assert.equal(ids.size, 500);
 });
+
+test('a matching prefix in the untouched suffix does not move the paste or slash caret', () => {
+  const block = b('a', 'text', 'abc');
+  const paste = diffText('abc', 'abc\nxyzabc', { start: 0, end: 0 });
+  const result = applyMultilineChange([block], 'a', 'abc\nxyzabc', paste)!;
+  assert.deepEqual(shape(result.blocks), ['text:abc', 'text:xyzabc']);
+  assert.deepEqual(result.focus, { id: result.blocks[1].id, caret: 3 });
+
+  const slash = { id: 'a', start: 0, query: '' };
+  const typed = diffText('/text', '/ttext', { start: 1, end: 1 });
+  const next = updateSlash(slash, 'a', '/text', '/ttext', typed)!;
+  assert.deepEqual(stripSlash('/ttext', next), { text: 'text', caret: 0 });
+  assert.deepEqual(diffText('abc', 'ab', { start: 3, end: 3 }), diffText('abc', 'ab'));
+  assert.equal(markdownShortcut(' hello', '# hello', 'text'), null);
+});

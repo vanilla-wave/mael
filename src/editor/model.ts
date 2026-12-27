@@ -82,7 +82,20 @@ export type TextDiff = {
   caret: number;
 };
 
-export function diffText(oldText: string, newText: string): TextDiff {
+type Selection = { start: number; end: number };
+
+export function diffText(oldText: string, newText: string, selection?: Selection): TextDiff {
+  // A common prefix can extend into untouched text, e.g. paste "a\nb" before "a".
+  // Use the actual replacement range when it explains the edit. Autocorrect,
+  // deletion and delayed selection events may require the diff fallback.
+  if (selection) {
+    const { start, end } = selection;
+    const caret = newText.length - (oldText.length - end);
+    if (start >= 0 && start <= end && end <= oldText.length && caret >= start &&
+        newText.startsWith(oldText.slice(0, start)) && newText.endsWith(oldText.slice(end))) {
+      return { start, oldEnd: end, inserted: newText.slice(start, caret), caret };
+    }
+  }
   const start = commonPrefix(oldText, newText);
   const suffix = commonSuffix(oldText, newText, start);
   const inserted = newText.slice(start, newText.length - suffix);
@@ -300,15 +313,15 @@ export type Shortcut_Result = { type: BlockType; text: string; checked?: boolean
  * Detects a markdown shortcut typed at the start of a block, e.g. "# " or "- ".
  * Only fires when the user just typed the final character of the prefix.
  */
-export function markdownShortcut(oldText: string, newText: string, type: BlockType): Shortcut_Result | null {
+export function markdownShortcut(oldText: string, newText: string, type: BlockType, diff = diffText(oldText, newText)): Shortcut_Result | null {
   if (type === 'divider' || newText.length !== oldText.length + 1) return null;
-  const { start } = diffText(oldText, newText);
+  const { start } = diff;
   if (type === 'text' && DIVIDER_RE.test(newText) && start === newText.length - 1) {
     return { type: 'divider', text: '' };
   }
   for (const s of SHORTCUTS) {
     const m = newText.match(s.re);
-    if (!m || start >= m[0].length) continue;
+    if (!m || start !== m[0].length - 1) continue;
     // Already this type: keep the literal characters (e.g. "- " inside a bullet).
     if (s.type === type) return null;
     return { type: s.type, text: newText.slice(m[0].length), checked: s.checked };
@@ -351,12 +364,12 @@ export function serializeBlock(b: Block, number = 1): string {
  * Applies a text change containing line breaks (paste, or Enter on platforms
  * where it arrives as "\n" in the text). Returns null when no newline was inserted.
  */
-export function applyMultilineChange(blocks: Block[], id: string, newTextRaw: string): EditResult | null {
+export function applyMultilineChange(blocks: Block[], id: string, newTextRaw: string, change?: TextDiff): EditResult | null {
   const index = indexOf(blocks, id);
   const block = blocks[index];
   if (!isTextual(block)) return null;
   const newText = normalizeNewlines(newTextRaw);
-  const diff = diffText(block.text, newText);
+  const diff = change ?? diffText(block.text, newText);
   if (!diff.inserted.includes('\n')) return null;
   if (diff.inserted === '\n') return splitBlock(blocks, id, diff.start, diff.oldEnd);
 
@@ -466,8 +479,7 @@ export function filterCommands(query: string, opts: { actions?: boolean } = {}):
 export type Slash = { id: string; start: number; query: string };
 
 /** Tracks the "/query" the user is typing. Returns the new slash state. */
-export function updateSlash(prev: Slash | null, id: string, oldText: string, newText: string): Slash | null {
-  const d = diffText(oldText, newText);
+export function updateSlash(prev: Slash | null, id: string, oldText: string, newText: string, d = diffText(oldText, newText)): Slash | null {
   if (prev && prev.id === id) {
     if (newText[prev.start] !== '/' || d.caret <= prev.start) return null;
     const query = newText.slice(prev.start + 1, d.caret);
