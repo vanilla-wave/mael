@@ -2,14 +2,28 @@ import { useEffect, useState } from 'react';
 import { Platform } from 'react-native';
 import { ancestors } from '../core';
 import type { Ui } from './context';
+import { head, type NoteHead } from './tree';
 import { dropAt, LEVEL_STEP, moveWithUndo, type DropMove } from './drop';
 
 const MIME = 'application/x-listy-note';
 type Marker = 'inside' | { edge: 'before' | 'after'; depth: number };
 type Target = { id: string | null; paint: (marker: Marker | null) => void };
 const targets = new WeakMap<Element, Target>();
-const dragListeners = new Set<(active: boolean) => void>();
-let cancel: (() => void) | undefined;
+type Preview = { note: NoteHead; ref(node: HTMLElement | null): void; finish(): void };
+const dragListeners = new Set<(preview: Preview | null) => void>();
+let active: Preview | null = null;
+
+// Some desktop compositors fill transparent pixels of native drag images
+// with a solid colour. Keep the rounded card in our view and give the OS
+// a blank pixel. Chromium ignores detached canvases during dragstart.
+function hideNativeImage(data: DataTransfer) {
+  const pixel = document.createElement('canvas');
+  pixel.width = pixel.height = 1;
+  pixel.style.cssText = 'position:fixed;top:0;left:0;pointer-events:none';
+  document.body.appendChild(pixel);
+  data.setDragImage(pixel, 0, 0);
+  requestAnimationFrame(() => pixel.remove());
+}
 
 // WebKit may deliver just one dragover while the pointer is held at the
 // edge. Defer to the browser if it's already scrolling the list.
@@ -58,7 +72,9 @@ function edgeScroll(list: HTMLElement) {
 // The drag belongs to the tree. Virtualization may unmount its source row
 // and even replace the original target before the button is released.
 function begin(ui: Ui, id: string, startX: number, source: HTMLElement) {
-  cancel?.();
+  active?.finish();
+  const note = ui.store.getSnapshot().notes[id];
+  if (!note) return;
   let list = source.parentElement;
   while (list && !/^(auto|scroll)$/.test(getComputedStyle(list).overflowY)) list = list.parentElement;
   const scroll = list && edgeScroll(list);
@@ -103,11 +119,25 @@ function begin(ui: Ui, id: string, startX: number, source: HTMLElement) {
   };
 
   let pointer: { x: number; y: number } | null = null;
+  let card: HTMLElement | null = null;
+  let width = 0;
+  let height = 0;
+  // Move only the overlay, without measuring or re-rendering the tree on dragover.
+  const positionCard = () => {
+    if (!card) return;
+    card.style.visibility = pointer ? 'visible' : 'hidden';
+    if (!pointer) return;
+    const { x, y } = pointer;
+    const left = x + width + 24 <= window.innerWidth ? x + 16 : x - width - 16;
+    const top = y + height + 26 <= window.innerHeight ? y + 18 : y - height - 18;
+    card.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+  };
   const repaint = () => { if (pointer) resolve(pointer.x, pointer.y); };
   const over = (event: DragEvent) => {
     if (!event.dataTransfer?.types.includes(MIME)) return;
     const { clientX: x, clientY: y } = event;
     pointer = { x, y };
+    positionCard();
     scroll?.track(x, y);
     if (resolve(x, y) !== undefined) {
       event.preventDefault();
@@ -117,6 +147,7 @@ function begin(ui: Ui, id: string, startX: number, source: HTMLElement) {
   const leave = (event: DragEvent) => {
     if (event.relatedTarget || event.clientX || event.clientY) return;
     pointer = null;
+    positionCard();
     scroll?.stop();
     paint();
   };
@@ -131,8 +162,8 @@ function begin(ui: Ui, id: string, startX: number, source: HTMLElement) {
   // only when the native drag has ended (including an Escape cancellation).
   const released = (event: PointerEvent) => { if (event.buttons === 0) finish(); };
   function finish() {
-    if (cancel !== finish) return;
-    cancel = undefined;
+    if (active !== preview) return;
+    active = null;
     clearTimeout(announce);
     scroll?.stop();
     paint();
@@ -144,11 +175,22 @@ function begin(ui: Ui, id: string, startX: number, source: HTMLElement) {
     document.removeEventListener('dragend', finish, true);
     document.removeEventListener('pointermove', released, true);
     window.removeEventListener('blur', finish);
-    dragListeners.forEach(fn => fn(false));
+    dragListeners.forEach(fn => fn(null));
   }
-  cancel = finish;
-  // Chromium cancels a drag if the page changes during dragstart.
-  const announce = setTimeout(() => dragListeners.forEach(fn => fn(true)));
+  const preview: Preview = {
+    note: head(note),
+    finish,
+    ref(node) {
+      card = node;
+      if (!node) return;
+      width = node.offsetWidth;
+      height = node.offsetHeight;
+      positionCard();
+    },
+  };
+  active = preview;
+  // Chromium cancels a drag if the row changes during dragstart.
+  const announce = setTimeout(() => dragListeners.forEach(fn => fn(preview)));
   list?.addEventListener('scroll', repaint, { passive: true });
   document.addEventListener('dragenter', over, true);
   document.addEventListener('dragover', over, true);
@@ -167,6 +209,7 @@ export default function useTreeDrag(id: string, enabled: boolean, ui: Ui, node: 
       if (!event.dataTransfer) return;
       event.dataTransfer.setData(MIME, id);
       event.dataTransfer.effectAllowed = 'move';
+      hideNativeImage(event.dataTransfer);
       begin(ui, id, event.clientX, node);
     };
     node.draggable = true;
@@ -183,20 +226,20 @@ export default function useTreeDrag(id: string, enabled: boolean, ui: Ui, node: 
 }
 
 export function useRootDrop(node: HTMLElement | null, spot: 'header' | 'tail' = 'header') {
-  const [dragging, setActive] = useState(false);
+  const [preview, setPreview] = useState<Preview | null>(null);
   const [over, setOver] = useState(false);
   useEffect(() => {
     if (Platform.OS !== 'web' || !node) return;
     node.dataset.rootDrop = spot;
     targets.set(node, { id: null, paint: marker => setOver(!!marker) });
-    dragListeners.add(setActive);
-    setActive(!!cancel);
+    dragListeners.add(setPreview);
+    setPreview(active);
     return () => {
       delete node.dataset.rootDrop;
       targets.delete(node);
-      dragListeners.delete(setActive);
+      dragListeners.delete(setPreview);
       setOver(false);
     };
   }, [node, spot]);
-  return { dragging, over };
+  return { dragging: !!preview, preview, over };
 }

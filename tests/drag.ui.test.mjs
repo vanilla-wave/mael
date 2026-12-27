@@ -107,6 +107,62 @@ async function open(t, tree, closed = [], options = {}) {
 
 const TREE = { a: { a1: { deep: {} }, a2: {} }, b: {}, c: {}, d: { d1: {} } };
 
+test('the floating note has rounded corners, stays clear of the pointer and vanishes on cancel or drop', async t => {
+  const { page, row, box, grab, carry, shape } = await open(t, TREE);
+  const preview = page.getByTestId('note-drag-preview');
+  // A browser screenshot omits the OS drag image. Inspect the actual handoff
+  // as well: an ordinary row snapshot has opaque corner triangles on X11.
+  await page.evaluate(() => {
+    const original = DataTransfer.prototype.setDragImage;
+    DataTransfer.prototype.setDragImage = function (image, x, y) {
+      window.dragImage = [image.isConnected, image.width, image.height, x, y];
+      original.call(this, image, x, y);
+    };
+  });
+  const x = await grab('a');
+  const y = (await box('b')).at(0.5);
+  await carry(x, y);
+  assert.deepEqual(await page.evaluate(() => window.dragImage), [true, 1, 1, 0, 0]);
+  await preview.waitFor();
+  assert.equal(await preview.innerText(), 'a');
+  assert.equal(await preview.getByRole('button', { includeHidden: true }).count(), 0);
+  assert.ok(await preview.evaluate(node => {
+    const css = getComputedStyle(node);
+    return parseFloat(css.borderRadius) > 0 && css.pointerEvents === 'none' && node.getAttribute('aria-hidden') === 'true';
+  }));
+  const rect = await preview.boundingBox();
+  assert.ok(rect.y > y && rect.x > x);
+  assert.ok(await row('b').evaluate((node, point) => node.contains(document.elementFromPoint(...point)), [x,y]));
+  await carry(1080, 680);
+  const nearEdge = await preview.boundingBox();
+  assert.ok(nearEdge.x > 600 && nearEdge.y > 500 && nearEdge.x + nearEdge.width <= 1100 && nearEdge.y + nearEdge.height <= 700);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await preview.waitFor({ state: 'detached' });
+  const again = await grab('c');
+  await carry(again, y);
+  await preview.waitFor();
+  assert.equal(await preview.innerText(), 'c');
+  await page.mouse.up();
+  await preview.waitFor({ state: 'detached' });
+  assert.ok((await shape()).includes('b/c'));
+});
+
+test('the full insertion line clears the selected row below it from either side', async t => {
+  const { page, row, box, grab, carry, lines } = await open(t, TREE);
+  await row('a1').click();
+  const x = await grab('c');
+  const edge = (await box('a1')).y;
+  for (const y of [edge - 3, edge + 3]) {
+    await carry(x, y);
+    await page.waitForFunction(sel => [...document.querySelectorAll(sel)].some(r =>
+      [...r.children].some(c => c.getBoundingClientRect().height === 2)), ROW);
+    const [line] = await lines();
+    assert.equal(line.y + 1, edge, 'The following row would cover the lower half of the line');
+  }
+  await page.mouse.up();
+});
+
 test('the gap below an expanded parent is one place, marked at the pointer', async (t) => {
   const { page, shape, lines, box, grab, carry, drag } = await open(t, TREE, ['d']);
   const x = await grab('c');

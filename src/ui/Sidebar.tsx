@@ -30,7 +30,7 @@ type SidebarProps = { width: number; onCollapse: () => void; insetTop?: number; 
 
 export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBottom = 0 }: SidebarProps) {
   const styles = useStyles();
-  const { color, dark } = useTheme();
+  const { color, dark, shadow } = useTheme();
   const ui = useUi();
   const snapshot = useNavigationSnapshot(true);
   const { setScheme } = usePreferences();
@@ -112,7 +112,7 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
   );
 
   return (
-    <View style={[styles.sidebar, { width, paddingTop: insetTop }]}>
+    <View style={[styles.sidebar, { width, paddingTop: insetTop }, root.dragging && { zIndex: 1 }]}>
       <View style={styles.brand}>
         <Tap
           ref={isWeb ? setRootNode as unknown as React.Ref<View> : undefined}
@@ -188,6 +188,18 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
           <Trash size={16} color={color.textMuted} strokeWidth={1.9} />
         </Command>
       </View>
+      {root.preview && (
+        <View
+          ref={root.preview.ref as unknown as React.Ref<View>}
+          testID="note-drag-preview"
+          aria-hidden
+          pointerEvents="none"
+          style={[styles.preview, shadow]}
+        >
+          <PageIcon icon={root.preview.note.icon} size={17} />
+          <Text numberOfLines={1} style={styles.previewLabel}>{root.preview.note.title || untitled}</Text>
+        </View>
+      )}
     </View>
   );
 });
@@ -350,7 +362,7 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
           <>
             {position && position !== 'inside' && (
               <View pointerEvents="none" style={[styles.dropLine, { left: indentAt(position.depth) },
-                position.edge === 'before' ? { top: -1 } : { bottom: -1 }]} />
+                position.edge === 'before' ? { top: -2 } : { bottom: 0 }]} />
             )}
             {nested &&
               (item.hasChildren ? (
@@ -426,7 +438,14 @@ const useStyles = themed(({ color, text }) => StyleSheet.create({
   emptyLink: { fontFamily: font.medium, fontSize: 13, color: color.brand },
   row: { flexDirection: 'row', alignItems: 'center', marginHorizontal: 6, paddingRight: 4, borderRadius: 6, gap: 4 },
   dropInside: { backgroundColor: color.dropInside },
-  dropLine: { position: 'absolute', left: 6, right: 6, height: 2, backgroundColor: color.brand },
+  // Keep the entire line above the gap. The next cell can have an opaque selection.
+  dropLine: { position: 'absolute', left: 6, right: 6, height: 2, borderRadius: 1, backgroundColor: color.brand },
+  preview: {
+    ...web({ position: 'fixed', userSelect: 'none' }), top: 0, left: 0, zIndex: 1,
+    flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: metrics.sidebar,
+    height: 34, paddingHorizontal: 11, borderRadius: 8, backgroundColor: color.panel,
+  },
+  previewLabel: { ...text.label, color: color.text, flexShrink: 1 },
   rowSelected: { backgroundColor: color.selected },
   level: { ...text.small, fontSize: 11, borderLeftWidth: 1, borderLeftColor: color.textFaint, paddingLeft: 4 },
   conflict: { ...text.small, color: color.brand, fontSize: 11 },

@@ -3,7 +3,7 @@
     "name": "Листы",
     "slug": "listy",
     "scheme": "listy",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -15,7 +15,7 @@
     ],
     "ios": {
       "bundleIdentifier": "app.listy.notes",
-      "buildNumber": "3",
+      "buildNumber": "4",
       "supportsTablet": true,
       "icon": "./assets/icon.png",
       "config": {
@@ -27,7 +27,7 @@
     },
     "android": {
       "package": "app.listy.notes",
-      "versionCode": 3,
+      "versionCode": 4,
       "softwareKeyboardLayoutMode": "resize",
       "allowBackup": false,
       "permissions": [],
