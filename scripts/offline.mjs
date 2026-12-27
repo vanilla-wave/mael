@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Делает статический web-экспорт «Листов» устанавливаемым PWA, работающим офлайн.
-// Запуск после `expo export --platform web`: node scripts/offline.mjs [--dist dist] [--icon assets/icon.png] [--config app.json]
-// Пишет в dist: manifest.webmanifest, иконки, register-sw.js, sw.js и патчит index.html.
+// Запуск после `expo export --platform web`: node scripts/offline.mjs [--dist dist] [--config app.json]
+// Пишет в dist: manifest.webmanifest, register-sw.js, sw.js и патчит index.html.
 // Service worker предкэширует только файлы экспорта (версия — хэш содержимого) и не трогает данные
 // пользователя (IndexedDB) и любые запросы вне списка. Expo dev и Electron не затрагиваются:
 // файлы существуют только в этом экспорте, а регистрация пропускается под Electron и вне https/localhost.
@@ -9,7 +9,6 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { crc32, deflateSync, inflateSync } from 'node:zlib';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -17,148 +16,13 @@ const GENERATED = {
   manifest: 'manifest.webmanifest',
   register: 'register-sw.js',
   worker: 'sw.js',
-  apple: 'apple-touch-icon.png',
+  apple: 'icon-180.png',
 };
-const ICONS = [
-  [GENERATED.apple, 180],
-  ['icon-192.png', 192],
-  ['icon-512.png', 512],
-];
 const MARK_START = '<!-- listy-offline -->';
 const MARK_END = '<!-- /listy-offline -->';
 // Не предкэшируем сам worker, карты исходников, служебные и скрытые файлы.
 const SKIP = (rel) =>
   rel === GENERATED.worker || rel === 'metadata.json' || rel.endsWith('.map') || rel.split('/').some((s) => s.startsWith('.'));
-
-// ---------- PNG: минимальное чтение/запись 8-битных RGB(A) без зависимостей ----------
-
-const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-
-export function decodePng(buf) {
-  if (!buf.subarray(0, 8).equals(PNG_SIG)) throw new Error('icon: not a PNG file');
-  let pos = 8;
-  let ihdr;
-  const idat = [];
-  while (pos < buf.length) {
-    const len = buf.readUInt32BE(pos);
-    const type = buf.toString('latin1', pos + 4, pos + 8);
-    const data = buf.subarray(pos + 8, pos + 8 + len);
-    if (type === 'IHDR') ihdr = data;
-    else if (type === 'IDAT') idat.push(data);
-    else if (type === 'IEND') break;
-    pos += 12 + len;
-  }
-  if (!ihdr) throw new Error('icon: PNG without IHDR');
-  const width = ihdr.readUInt32BE(0);
-  const height = ihdr.readUInt32BE(4);
-  const [depth, colorType, , , interlace] = ihdr.subarray(8, 13);
-  if (depth !== 8 || (colorType !== 2 && colorType !== 6) || interlace !== 0) {
-    throw new Error('icon: only 8-bit non-interlaced RGB/RGBA PNG is supported');
-  }
-  const bpp = colorType === 6 ? 4 : 3;
-  const stride = width * bpp;
-  const raw = inflateSync(Buffer.concat(idat));
-  const px = Buffer.alloc(stride * height);
-  for (let y = 0; y < height; y++) {
-    const filter = raw[y * (stride + 1)];
-    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-    const out = y * stride;
-    for (let x = 0; x < stride; x++) {
-      const a = x >= bpp ? px[out + x - bpp] : 0;
-      const b = y > 0 ? px[out - stride + x] : 0;
-      const c = x >= bpp && y > 0 ? px[out - stride + x - bpp] : 0;
-      let v = line[x];
-      if (filter === 1) v += a;
-      else if (filter === 2) v += b;
-      else if (filter === 3) v += (a + b) >> 1;
-      else if (filter === 4) {
-        const p = a + b - c;
-        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
-        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-      } else if (filter !== 0) throw new Error('icon: bad PNG filter');
-      px[out + x] = v & 255;
-    }
-  }
-  const rgba = new Uint8Array(width * height * 4);
-  for (let i = 0, j = 0; i < width * height; i++, j += bpp) {
-    rgba.set(px.subarray(j, j + 3), i * 4);
-    rgba[i * 4 + 3] = bpp === 4 ? px[j + 3] : 255;
-  }
-  return { width, height, rgba };
-}
-
-export function encodePng({ width, height, rgba }) {
-  const opaque = rgba.every((v, i) => i % 4 !== 3 || v === 255);
-  const bpp = opaque ? 3 : 4;
-  const stride = width * bpp;
-  const raw = Buffer.alloc((stride + 1) * height);
-  let prev = Buffer.alloc(stride);
-  for (let y = 0; y < height; y++) {
-    const line = Buffer.alloc(stride);
-    for (let x = 0; x < width; x++) {
-      for (let c = 0; c < bpp; c++) line[x * bpp + c] = rgba[(y * width + x) * 4 + c];
-    }
-    const o = y * (stride + 1);
-    raw[o] = 2; // фильтр Up
-    for (let x = 0; x < stride; x++) raw[o + 1 + x] = (line[x] - prev[x]) & 255;
-    prev = line;
-  }
-  const chunk = (type, data) => {
-    const head = Buffer.alloc(8);
-    head.writeUInt32BE(data.length, 0);
-    head.write(type, 4, 'latin1');
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
-    return Buffer.concat([head, data, crc]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr.set([8, opaque ? 2 : 6, 0, 0, 0], 8);
-  return Buffer.concat([
-    PNG_SIG,
-    chunk('IHDR', ihdr),
-    chunk('IDAT', deflateSync(raw, { level: 9 })),
-    chunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-
-// Уменьшение усреднением по площади (с премультипликацией альфы).
-export function resize(img, size) {
-  const weights = (from, to) => {
-    const k = from / to;
-    return Array.from({ length: to }, (_, i) => {
-      const lo = i * k, hi = lo + k, taps = [];
-      for (let s = Math.floor(lo); s < Math.min(from, Math.ceil(hi)); s++) {
-        taps.push([s, (Math.min(hi, s + 1) - Math.max(lo, s)) / k]);
-      }
-      return taps;
-    });
-  };
-  const { width: w, height: h, rgba } = img;
-  const pre = new Float64Array(w * h * 4);
-  for (let i = 0; i < w * h; i++) {
-    const a = rgba[i * 4 + 3] / 255;
-    pre.set([rgba[i * 4] * a, rgba[i * 4 + 1] * a, rgba[i * 4 + 2] * a, rgba[i * 4 + 3]], i * 4);
-  }
-  const wx = weights(w, size), wy = weights(h, size);
-  const mid = new Float64Array(size * h * 4);
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < size; x++)
-      for (const [s, f] of wx[x]) for (let c = 0; c < 4; c++) mid[(y * size + x) * 4 + c] += pre[(y * w + s) * 4 + c] * f;
-  const out = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++)
-    for (let x = 0; x < size; x++) {
-      const v = [0, 0, 0, 0];
-      for (const [s, f] of wy[y]) for (let c = 0; c < 4; c++) v[c] += mid[(s * size + x) * 4 + c] * f;
-      const a = v[3] / 255;
-      for (let c = 0; c < 3; c++) out[(y * size + x) * 4 + c] = a > 0 ? Math.round(Math.min(255, v[c] / a)) : 0;
-      out[(y * size + x) * 4 + 3] = Math.round(v[3]);
-    }
-  return { width: size, height: size, rgba: out };
-}
-
-// ---------- Генерируемые файлы ----------
 
 const escapeAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
@@ -293,15 +157,11 @@ async function listFiles(dir, prefix = '') {
 const urlFor = (rel) => (rel === 'index.html' ? '/' : new URL('/' + rel, 'http://x').pathname);
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 
-export async function buildOffline({ distDir, iconPath, app }) {
+export async function buildOffline({ distDir, app }) {
   const indexPath = path.join(distDir, 'index.html');
   const html = await readFile(indexPath, 'utf8').catch(() => {
     throw new Error(`${indexPath} not found: run "expo export --platform web" first`);
   });
-  const img = decodePng(await readFile(iconPath));
-  if (img.width !== img.height || img.width < 512) throw new Error('icon: expected a square PNG of at least 512x512');
-
-  for (const [name, size] of ICONS) await writeFile(path.join(distDir, name), encodePng(resize(img, size)));
   await writeFile(path.join(distDir, GENERATED.manifest), JSON.stringify(manifestFor(app), null, 2) + '\n');
   await writeFile(path.join(distDir, GENERATED.register), REGISTER);
   await writeFile(indexPath, patchHtml(html, app));
@@ -331,16 +191,15 @@ export async function loadAppConfig(configPath) {
 
 async function main(argv) {
   // По умолчанию — пути проекта; явно переданные — относительно текущего каталога.
-  const opts = { dist: 'dist', icon: 'assets/icon.png', config: 'app.json' };
+  const opts = { dist: 'dist', config: 'app.json' };
   for (const k in opts) opts[k] = path.join(root, opts[k]);
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/, '');
-    if (!(key in opts) || argv[i + 1] === undefined) throw new Error(`usage: node scripts/offline.mjs [--dist DIR] [--icon PNG] [--config app.json]`);
+    if (!(key in opts) || argv[i + 1] === undefined) throw new Error(`usage: node scripts/offline.mjs [--dist DIR] [--config app.json]`);
     opts[key] = path.resolve(argv[i + 1]);
   }
   const { version, files } = await buildOffline({
     distDir: opts.dist,
-    iconPath: opts.icon,
     app: await loadAppConfig(opts.config),
   });
   console.log(`offline: ${files.length} files precached, version ${version}`);

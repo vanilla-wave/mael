@@ -6,14 +6,12 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
-import { crc32, deflateSync } from 'node:zlib';
 
 const script = path.resolve(__dirname, '../scripts/offline.mjs');
 const ORIGIN = 'https://listy.test';
 
 let tmp: string;
 let dist: string;
-let icon: string;
 let config: string;
 let offline: any;
 
@@ -31,35 +29,6 @@ const HTML = `<!DOCTYPE html>
 </html>
 `;
 
-// 512×512 RGBA: левая половина красная, правая — полупрозрачная синяя.
-function fixtureIcon(): Buffer {
-  const size = 512;
-  const raw = Buffer.alloc((size * 4 + 1) * size);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const o = y * (size * 4 + 1) + 1 + x * 4;
-      raw.set(x < size / 2 ? [255, 0, 0, 255] : [0, 0, 255, 128], o);
-    }
-  }
-  const chunk = (type: string, data: Buffer) => {
-    const len = Buffer.alloc(4);
-    len.writeUInt32BE(data.length);
-    const crc = Buffer.alloc(4);
-    crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type), data])));
-    return Buffer.concat([len, Buffer.from(type), data, crc]);
-  };
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(size, 0);
-  ihdr.writeUInt32BE(size, 4);
-  ihdr.set([8, 6, 0, 0, 0], 8);
-  return Buffer.concat([
-    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-    chunk('IHDR', ihdr),
-    chunk('IDAT', deflateSync(raw)),
-    chunk('IEND', Buffer.alloc(0)),
-  ]);
-}
-
 async function put(rel: string, content: string | Buffer) {
   const file = path.join(dist, rel);
   await mkdir(path.dirname(file), { recursive: true });
@@ -67,7 +36,7 @@ async function put(rel: string, content: string | Buffer) {
 }
 
 function run(...args: string[]) {
-  return spawnSync(process.execPath, [script, '--dist', dist, '--icon', icon, '--config', config, ...args], {
+  return spawnSync(process.execPath, [script, '--dist', dist, '--config', config, ...args], {
     encoding: 'utf8',
   });
 }
@@ -131,9 +100,11 @@ before(async () => {
   offline = await import(pathToFileURL(script).href);
   tmp = await mkdtemp(path.join(tmpdir(), 'listy-offline-'));
   dist = path.join(tmp, 'dist');
-  icon = path.join(tmp, 'icon.png');
   config = path.join(tmp, 'app.json');
-  await writeFile(icon, fixtureIcon());
+  for (const size of [180, 192, 512]) {
+    const name = 'icon-' + size + '.png';
+    await put(name, await readFile(path.resolve(__dirname, '../public', name)));
+  }
   await writeFile(
     config,
     JSON.stringify({
@@ -162,7 +133,7 @@ after(async () => {
 });
 
 describe('offline build', () => {
-  it('writes manifest, icons and registration and patches index.html', async () => {
+  it('writes manifest and registration with bundled icons and patches index.html', async () => {
     const manifest = JSON.parse(await readFile(path.join(dist, 'manifest.webmanifest'), 'utf8'));
     assert.equal(manifest.name, 'Листы');
     assert.equal(manifest.start_url, '/');
@@ -171,16 +142,14 @@ describe('offline build', () => {
       manifest.icons.map((i: { sizes: string; purpose: string }) => `${i.sizes}:${i.purpose}`),
       ['192x192:any', '512x512:any', '512x512:maskable'],
     );
-    for (const [name, size] of [['apple-touch-icon.png', 180], ['icon-192.png', 192], ['icon-512.png', 512]] as const) {
-      const img = offline.decodePng(await readFile(path.join(dist, name)));
-      assert.equal(img.width, size);
-      assert.deepEqual([...img.rgba.slice(0, 4)], [255, 0, 0, 255], `${name} left`);
-      const right = (img.width * (img.height >> 1) + img.width - 1) * 4;
-      assert.deepEqual([...img.rgba.slice(right, right + 4)], [0, 0, 255, 128], `${name} right`);
+    for (const [name, size] of [['icon-180.png', 180], ['icon-192.png', 192], ['icon-512.png', 512]] as const) {
+      const bytes = await readFile(path.join(dist, name));
+      assert.equal(bytes.readUInt32BE(16), size);
+      assert.equal(bytes.readUInt32BE(20), size);
     }
     const html = await readFile(path.join(dist, 'index.html'), 'utf8');
     assert.match(html, /<link rel="manifest" href="\/manifest.webmanifest" \/>/);
-    assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\/apple-touch-icon.png" \/>/);
+    assert.match(html, /<link rel="apple-touch-icon" sizes="180x180" href="\/icon-180.png" \/>/);
     assert.match(html, /<meta name="theme-color" content="#376AC6" \/>/);
     assert.match(html, /<script src="\/register-sw.js" defer><\/script>\s*<!-- \/listy-offline -->\s*<\/head>/);
     assert.match(html, /index-abc123\.js/);
@@ -190,10 +159,10 @@ describe('offline build', () => {
     assert.deepEqual((await workerFiles()).sort(), [
       '/',
       '/_expo/static/js/web/index-abc123.js',
-      '/apple-touch-icon.png',
       '/assets/node_modules/@expo-google-fonts/inter/400Regular/Inter_400Regular.f00d.ttf',
       '/assets/src/art/leaf.1234.png',
       '/favicon.ico',
+      '/icon-180.png',
       '/icon-192.png',
       '/icon-512.png',
       '/manifest.webmanifest',
@@ -227,7 +196,7 @@ describe('offline build', () => {
   });
 
   it('fails clearly without an export', async () => {
-    const res = spawnSync(process.execPath, [script, '--dist', path.join(tmp, 'missing'), '--icon', icon, '--config', config], {
+    const res = spawnSync(process.execPath, [script, '--dist', path.join(tmp, 'missing'), '--config', config], {
       encoding: 'utf8',
     });
     assert.equal(res.status, 1);
@@ -306,13 +275,4 @@ describe('registration script', () => {
     assert.deepEqual(await register('Mozilla/5.0 Chrome/140.0 Electron/45.8.2 Safari/537.36'), []);
     assert.deepEqual(await register('Mozilla/5.0 Safari/605.1.15', false), []);
   });
-});
-
-// Реальная иконка проекта декодируется и уменьшается (если она есть).
-it('handles the project icon', async () => {
-  const real = path.resolve(__dirname, '../assets/icon.png');
-  const buf = await readFile(real).catch(() => null);
-  if (!buf) return;
-  const out = offline.decodePng(offline.encodePng(offline.resize(offline.decodePng(buf), 180)));
-  assert.equal(out.width, 180);
 });
