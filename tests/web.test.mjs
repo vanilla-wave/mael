@@ -116,3 +116,35 @@ test('phone drawer, selection, checkbox and comfortable reading width', async t 
   assert.equal(await check.getAttribute('aria-checked'),'false');
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 });
+
+test('move to another branch from the menu, set an icon, change the cover and pin', async t => {
+  const {page,button,title,saved,menu} = await workspace(t);
+  await button('Лиссабон').click();
+  await menu('Переместить в…');
+  await page.getByText('Проекты',{exact:true}).last().click();
+  await page.getByText('В конец',{exact:true}).click();
+  await page.getByRole('link',{name:'Проекты'}).waitFor();
+  await button('Сменить иконку').click();
+  await button('Кофе').click();
+  await menu('Убрать обложку');
+  await menu('Добавить в избранное');
+  await saved();
+  await page.reload();
+  assert.equal(await title.inputValue(),'Лиссабон');
+  assert.equal(await button('Лиссабон').count(),2);
+  await button('Убрать из избранного').click();
+  assert.equal(await button('Лиссабон').count(),1);
+  await menu('Добавить обложку');
+  await button('Обложка forest').click();
+  await menu('Удалить');
+  await page.getByText('Отменить',{exact:true}).click();
+  assert.equal(await title.inputValue(),'Лиссабон');
+});
+
+test('immediate reload preserves the last keystroke', async t => {
+  const {page,title,saved} = await workspace(t);
+  await saved();
+  await title.fill('Закрыть сразу');
+  await page.reload();
+  assert.equal(await title.inputValue(),'Закрыть сразу');
+});
