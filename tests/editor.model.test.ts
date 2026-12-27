@@ -1,0 +1,237 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { Block } from '../src/core';
+import {
+  TITLE,
+  History,
+  applyMultilineChange,
+  backspaceAtStart,
+  createBlock,
+  deleteAtEnd,
+  diffText,
+  duplicateBlock,
+  filterCommands,
+  listNumbers,
+  markdownShortcut,
+  moveBlock,
+  moveBlockTo,
+  parseLine,
+  removeBlock,
+  setBlockType,
+  splitBlock,
+  stripSlash,
+  toggleChecked,
+  updateSlash,
+} from '../src/editor/model';
+
+const b = (id: string, type: Block['type'], text = '', checked?: boolean): Block =>
+  type === 'todo' ? { id, type, text, checked: !!checked } : { id, type, text };
+const shape = (blocks: Block[]) => blocks.map((x) => `${x.type}:${x.text}${x.checked ? '✓' : ''}`);
+
+test('diffText finds insertion and caret', () => {
+  assert.deepEqual(diffText('abcdef', 'abcXdef'), { start: 3, oldEnd: 3, inserted: 'X', caret: 4 });
+  assert.deepEqual(diffText('aaa', 'aaaa'), { start: 3, oldEnd: 3, inserted: 'a', caret: 4 });
+  assert.deepEqual(diffText('hello world', 'hello'), { start: 5, oldEnd: 11, inserted: '', caret: 5 });
+});
+
+test('splitBlock splits text and continues list types', () => {
+  const r = splitBlock([b('a', 'bullet', 'onetwo')], 'a', 3)!;
+  assert.deepEqual(shape(r.blocks), ['bullet:one', 'bullet:two']);
+  assert.equal(r.focus!.id, r.blocks[1].id);
+  assert.equal(r.focus!.caret, 0);
+
+  const h = splitBlock([b('a', 'h1', 'Title')], 'a', 5)!;
+  assert.deepEqual(shape(h.blocks), ['h1:Title', 'text:']);
+
+  const todo = splitBlock([b('a', 'todo', 'done', true)], 'a', 4)!;
+  assert.deepEqual(shape(todo.blocks), ['todo:done✓', 'todo:']);
+});
+
+test('splitBlock on empty list item turns it into text', () => {
+  const r = splitBlock([b('a', 'number', '')], 'a', 0)!;
+  assert.deepEqual(shape(r.blocks), ['text:']);
+  assert.deepEqual(r.focus, { id: 'a', caret: 0 });
+});
+
+test('splitBlock at start inserts a block above and keeps focus', () => {
+  const r = splitBlock([b('a', 'h2', 'Heading')], 'a', 0)!;
+  assert.deepEqual(shape(r.blocks), ['text:', 'h2:Heading']);
+  assert.deepEqual(r.focus, { id: 'a', caret: 0 });
+});
+
+test('splitBlock replaces a selection', () => {
+  const r = splitBlock([b('a', 'text', 'abcdef')], 'a', 4, 1)!;
+  assert.deepEqual(shape(r.blocks), ['text:a', 'text:ef']);
+});
+
+test('backspaceAtStart converts, joins, and reaches the title', () => {
+  const doc = { title: 'T', blocks: [b('a', 'text', 'one'), b('b', 'bullet', 'two')] };
+  const r1 = backspaceAtStart(doc, 'b')!;
+  assert.deepEqual(shape(r1.blocks), ['text:one', 'text:two']);
+  const r2 = backspaceAtStart({ ...doc, blocks: r1.blocks }, 'b')!;
+  assert.deepEqual(shape(r2.blocks), ['text:onetwo']);
+  assert.deepEqual(r2.focus, { id: 'a', caret: 3 });
+
+  const r3 = backspaceAtStart({ title: 'T', blocks: [b('a', 'text', ''), b('b', 'text', 'x')] }, 'a')!;
+  assert.deepEqual(shape(r3.blocks), ['text:x']);
+  assert.deepEqual(r3.focus, { id: TITLE, caret: 1 });
+
+  const r4 = backspaceAtStart({ title: 'Ti', blocks: [b('a', 'text', 'tle')] }, 'a')!;
+  assert.equal(r4.title, 'Title');
+  assert.equal(r4.blocks.length, 1);
+  assert.equal(r4.blocks[0].text, '');
+});
+
+test('backspace after a divider removes the divider', () => {
+  const r = backspaceAtStart({ title: '', blocks: [b('a', 'text', 'x'), b('d', 'divider'), b('c', 'text', 'y')] }, 'c')!;
+  assert.deepEqual(shape(r.blocks), ['text:x', 'text:y']);
+  assert.deepEqual(r.focus, { id: 'c', caret: 0 });
+});
+
+test('deleteAtEnd pulls the next block in', () => {
+  const r = deleteAtEnd([b('a', 'text', 'ab'), b('b', 'h1', 'cd')], 'a')!;
+  assert.deepEqual(shape(r.blocks), ['text:abcd']);
+  assert.deepEqual(r.focus, { id: 'a', caret: 2 });
+  assert.equal(deleteAtEnd([b('a', 'text', 'ab')], 'a'), null);
+});
+
+test('remove, duplicate, move', () => {
+  const blocks = [b('a', 'text', 'a'), b('b', 'text', 'b'), b('c', 'text', 'c')];
+  const rm = removeBlock(blocks, 'b')!;
+  assert.deepEqual(shape(rm.blocks), ['text:a', 'text:c']);
+  assert.deepEqual(rm.focus, { id: 'a', caret: 1 });
+  const only = removeBlock([b('a', 'text', 'a')], 'a')!;
+  assert.equal(only.blocks.length, 1);
+  assert.equal(only.blocks[0].text, '');
+
+  const dup = duplicateBlock(blocks, 'a')!;
+  assert.deepEqual(shape(dup.blocks), ['text:a', 'text:a', 'text:b', 'text:c']);
+  assert.notEqual(dup.blocks[0].id, dup.blocks[1].id);
+
+  assert.deepEqual(moveBlock(blocks, 'a', 1)!.map((x) => x.id), ['b', 'a', 'c']);
+  assert.equal(moveBlock(blocks, 'a', -1), null);
+  assert.deepEqual(moveBlockTo(blocks, 'a', 3)!.map((x) => x.id), ['b', 'c', 'a']);
+  assert.deepEqual(moveBlockTo(blocks, 'c', 0)!.map((x) => x.id), ['c', 'a', 'b']);
+  assert.equal(moveBlockTo(blocks, 'b', 2), null);
+});
+
+test('setBlockType handles todo and divider', () => {
+  const t = setBlockType([b('a', 'text', 'x')], 'a', 'todo')!;
+  assert.deepEqual(t.blocks[0], { id: 'a', type: 'todo', text: 'x', checked: false });
+  const back = setBlockType(t.blocks, 'a', 'text')!;
+  assert.equal('checked' in back.blocks[0], false);
+
+  const d = setBlockType([b('a', 'text', '')], 'a', 'divider')!;
+  assert.deepEqual(shape(d.blocks), ['divider:', 'text:']);
+  assert.equal(d.focus!.id, d.blocks[1].id);
+
+  const d2 = setBlockType([b('a', 'text', 'keep')], 'a', 'divider')!;
+  assert.deepEqual(shape(d2.blocks), ['text:keep', 'divider:', 'text:']);
+});
+
+test('toggleChecked', () => {
+  assert.equal(toggleChecked([b('a', 'todo', 'x')], 'a')![0].checked, true);
+  assert.equal(toggleChecked([b('a', 'text', 'x')], 'a'), null);
+});
+
+test('listNumbers restarts after other blocks', () => {
+  const blocks = [b('1', 'number'), b('2', 'number'), b('3', 'text'), b('4', 'number')];
+  assert.deepEqual(listNumbers(blocks), [1, 2, 0, 1]);
+});
+
+test('markdown shortcuts fire on the typed space only', () => {
+  assert.deepEqual(markdownShortcut('#', '# ', 'text'), { type: 'h1', text: '', checked: undefined });
+  assert.deepEqual(markdownShortcut('##', '## ', 'text')!.type, 'h2');
+  assert.deepEqual(markdownShortcut('-', '- ', 'text')!.type, 'bullet');
+  assert.deepEqual(markdownShortcut('1.', '1. ', 'text')!.type, 'number');
+  assert.deepEqual(markdownShortcut('[]', '[] ', 'text')!.type, 'todo');
+  assert.deepEqual(markdownShortcut('[x]', '[x] ', 'text'), { type: 'todo', text: '', checked: true });
+  assert.deepEqual(markdownShortcut('>', '> ', 'text')!.type, 'quote');
+  assert.deepEqual(markdownShortcut('-hello', '- hello', 'text'), { type: 'bullet', text: 'hello', checked: undefined });
+  assert.deepEqual(markdownShortcut('--', '---', 'text'), { type: 'divider', text: '' });
+  // Typing later in the line must not trigger.
+  assert.equal(markdownShortcut('- a', '- ab', 'text'), null);
+  // Same type keeps the literal characters.
+  assert.equal(markdownShortcut('-', '- ', 'bullet'), null);
+  // A paste (more than one char) is not a shortcut.
+  assert.equal(markdownShortcut('', '# ', 'text'), null);
+});
+
+test('parseLine understands pasted markdown', () => {
+  assert.deepEqual(parseLine('# Big'), { type: 'h1', text: 'Big' });
+  assert.deepEqual(parseLine('### Small'), { type: 'h2', text: 'Small' });
+  assert.deepEqual(parseLine('- [x] done'), { type: 'todo', text: 'done', checked: true });
+  assert.deepEqual(parseLine('* item'), { type: 'bullet', text: 'item' });
+  assert.deepEqual(parseLine('12. item'), { type: 'number', text: 'item' });
+  assert.deepEqual(parseLine('> said'), { type: 'quote', text: 'said' });
+  assert.deepEqual(parseLine('---'), { type: 'divider', text: '' });
+  assert.deepEqual(parseLine('plain  '), { type: 'text', text: 'plain' });
+});
+
+test('Enter arriving as a newline in the text splits the block', () => {
+  const r = applyMultilineChange([b('a', 'bullet', 'onetwo')], 'a', 'one\ntwo')!;
+  assert.deepEqual(shape(r.blocks), ['bullet:one', 'bullet:two']);
+  assert.equal(applyMultilineChange([b('a', 'text', 'x')], 'a', 'xy'), null);
+});
+
+test('multi-line paste creates blocks and keeps the tail', () => {
+  const r = applyMultilineChange([b('a', 'text', 'startEND')], 'a', 'start pasted\n\n- item\n[ ] task\nlastEND')!;
+  assert.deepEqual(shape(r.blocks), ['text:start pasted', 'bullet:item', 'todo:task', 'text:lastEND']);
+  const last = r.blocks[3];
+  assert.deepEqual(r.focus, { id: last.id, caret: 4 });
+
+  const md = applyMultilineChange([b('a', 'text', '')], 'a', '# Title\nbody\r\n')!;
+  assert.deepEqual(shape(md.blocks), ['h1:Title', 'text:body']);
+  assert.deepEqual(md.focus, { id: md.blocks[1].id, caret: 4 });
+});
+
+test('soft line breaks already in the block are kept', () => {
+  assert.equal(applyMultilineChange([b('a', 'text', 'a\nb')], 'a', 'a\nbc'), null);
+});
+
+test('filterCommands ranks by label and keywords (ru + en)', () => {
+  assert.equal(filterCommands('')[0].id, 'text');
+  assert.equal(filterCommands('h1')[0].id, 'h1');
+  assert.equal(filterCommands('заго')[0].id, 'h1');
+  assert.equal(filterCommands('todo')[0].id, 'todo');
+  assert.equal(filterCommands('цит')[0].id, 'quote');
+  assert.equal(filterCommands('удал')[0].id, 'delete');
+  assert.equal(filterCommands('удал', { actions: false }).length, 0);
+  assert.equal(filterCommands('zzzz').length, 0);
+});
+
+test('slash state follows typing and closes', () => {
+  let s = updateSlash(null, 'a', '', '/');
+  assert.deepEqual(s, { id: 'a', start: 0, query: '' });
+  s = updateSlash(s, 'a', '/', '/за');
+  assert.deepEqual(s, { id: 'a', start: 0, query: 'за' });
+  assert.equal(updateSlash(s, 'a', '/за', ''), null);
+  assert.equal(updateSlash(null, 'a', 'and', 'and/'), null);
+  assert.deepEqual(updateSlash(null, 'a', 'and ', 'and /'), { id: 'a', start: 4, query: '' });
+  assert.equal(updateSlash({ id: 'a', start: 0, query: 'zzz' }, 'a', '/zzz', '/zzz '), null);
+  assert.deepEqual(stripSlash('ab /h1 cd', { id: 'a', start: 3, query: 'h1' }), { text: 'ab  cd', caret: 3 });
+});
+
+test('History coalesces typing and supports undo/redo', () => {
+  let t = 0;
+  const h = new History({ now: () => t });
+  const s0 = { title: '', blocks: [] };
+  const s1 = { title: 'a', blocks: [] };
+  const s2 = { title: 'ab', blocks: [] };
+  h.record(s0, 'title');
+  t = 100;
+  h.record(s1, 'title');
+  assert.deepEqual(h.undo(s2), s0);
+  assert.deepEqual(h.redo(s0), s2);
+  t = 5000;
+  h.record(s2, 'title');
+  assert.equal(h.canUndo, true);
+  assert.deepEqual(h.undo({ title: 'abc', blocks: [] }), s2);
+  assert.deepEqual(h.undo(s2), s0);
+  assert.equal(h.undo(s0), null);
+});
+
+test('createBlock ids are unique', () => {
+  const ids = new Set(Array.from({ length: 500 }, () => createBlock().id));
+  assert.equal(ids.size, 500);
+});
