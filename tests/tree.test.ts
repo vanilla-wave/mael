@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Note, Snapshot } from '../core';
-import { liveDescendants, moveTargets, plural, sidebarItems, snippet, trashRoots } from './tree';
+import type { Note, Snapshot } from '../src/core';
+import { liveDescendants, moveTargets, plural, sidebarItems, snippet, trashRoots } from '../src/ui/tree';
 
 function note(id: string, parentId: string | null, order: number, extra: Partial<Note> = {}): Note {
   return {
@@ -59,4 +59,22 @@ test('snippet and plural helpers', () => {
   assert.match(snippet(n, 'поезд'), /поезд/);
   assert.equal(snippet(n, 'самолёт'), '');
   assert.deepEqual([1, 2, 5, 11, 21, 23].map((k) => plural(k, 'а', 'б', 'в')), ['а', 'б', 'в', 'в', 'а', 'б']);
+});
+
+test('deep trees stay navigable without recursive rendering', () => {
+  const notes = Array.from({length: 10_000}, (_,i) => note('n'+i, i ? 'n'+(i-1) : null, i));
+  const s = snap(notes, notes.map(n=>n.id));
+  assert.equal(sidebarItems(s).length, notes.length + 1);
+  assert.equal(moveTargets(s, 'n9000').length, 9000);
+});
+
+test('typing leaves the tree intact, edits to its labels invalidate it', async () => {
+  const { openStoreWith, memoryBackend } = await import('../src/core');
+  const store = await openStoreWith(snap([note('a',null,0)]), memoryBackend());
+  const original = sidebarItems(store.getSnapshot());
+  store.update('a', {blocks:[{id:'b',type:'text',text:'Текст'}]});
+  assert.equal(sidebarItems(store.getSnapshot()),original);
+  store.update('a',{title:'Заголовок'});
+  assert.notEqual(sidebarItems(store.getSnapshot()),original);
+  await store.flush();
 });

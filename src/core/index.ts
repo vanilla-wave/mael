@@ -7,7 +7,7 @@ export type { Backend, Loaded, WriteBatch } from './backend';
 export type { StoreOptions } from './store';
 export { memoryBackend } from './backend';
 export { openStoreWith, newId, readNote } from './store';
-export { ancestors, children, descendantIds, favorites, isWithin, parentOf, trashed } from './tree';
+export { navigationKey, ancestors, children, descendantIds, favorites, isWithin, parentOf, trashed } from './tree';
 
 /**
  * Opens the notebook on this device's storage: IndexedDB on the web, SQLite (expo-sqlite) on

@@ -11,6 +11,15 @@ type Index = {
   kids: Map<string | null, string[]>;
 };
 
+// The sidebar is independent of body text and the edit timestamp. Its token is
+// shared only while all the names, icons, favorites and tree positions match.
+const navigationKeys = new WeakMap<Notes, object>();
+export function navigationKey(notes: Notes): object {
+  let key = navigationKeys.get(notes);
+  if (!key) navigationKeys.set(notes, key = {});
+  return key;
+}
+
 const indexes = new WeakMap<Notes, Index>();
 const childCache = new WeakMap<Notes, Map<string | null, Note[]>>();
 const EMPTY: Note[] = [];
@@ -97,6 +106,10 @@ export function replaceContent(notes: Notes, note: Note): Notes {
   const next: Notes = {};
   for (const id of index.ids) next[id] = notes[id];
   next[note.id] = note;
+  const previous = notes[note.id];
+  if (previous.title === note.title && previous.icon === note.icon && previous.favorite === note.favorite) {
+    navigationKeys.set(next, navigationKey(notes));
+  }
   indexes.set(next, index);
   return next;
 }

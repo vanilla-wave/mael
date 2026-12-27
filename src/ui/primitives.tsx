@@ -10,19 +10,13 @@ export type TapProps = Omit<PressableProps, 'style' | 'children'> & {
 };
 
 /** Pressable that also reports pointer hover (web and desktop) to its style and children. */
-export const Tap = forwardRef<View, TapProps>(function Tap({ style, children, onHoverIn, onHoverOut, ...rest }, ref) {
+export const Tap = forwardRef<View, TapProps>(function Tap({ style, children, ...rest }, ref) {
   const [hovered, setHovered] = useState(false);
   return (
     <Pressable
       ref={ref}
-      onHoverIn={(e) => {
-        setHovered(true);
-        onHoverIn?.(e);
-      }}
-      onHoverOut={(e) => {
-        setHovered(false);
-        onHoverOut?.(e);
-      }}
+      onPointerEnter={(e) => { if (e.nativeEvent.pointerType !== 'touch') setHovered(true); }}
+      onPointerLeave={() => setHovered(false)}
       style={({ pressed }) => [web({ cursor: 'pointer' }), typeof style === 'function' ? style({ pressed, hovered }) : style]}
       {...rest}
     >
