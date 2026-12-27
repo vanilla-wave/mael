@@ -53,7 +53,7 @@ import {
   type Slash,
   type TextDiff,
 } from './model';
-import { colors, getMetrics } from './theme';
+import { editorStyles, getMetrics } from './theme';
 import { adjacentOffset, edgeColumn, ensureVisible, positionMenu } from './web';
 
 export type EditorProps = {
@@ -127,6 +127,7 @@ function placeholderFor(block: Block, focused: boolean, onlyBlock: boolean): str
 
 export default function Editor({ note, onChange, compact, autoFocus, reveal }: EditorProps) {
   const { toast } = useUi();
+  const { colors, styles } = useStyles();
   const metrics = useMemo(() => getMetrics(compact), [compact]);
   const [touch, setTouch] = useState(() => isWeb && typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches);
   const gutterMode = isWeb && !compact && !touch;
@@ -1172,11 +1173,11 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = editorStyles(colors => StyleSheet.create({
   root: { alignSelf: 'stretch' },
   title: { color: colors.title },
   blocks: { position: 'relative', zIndex: 1 },
   drop: { position: 'absolute', left: 0, right: 0, height: 3, borderRadius: 1.5, backgroundColor: colors.drop },
   popover: { position: 'absolute', zIndex: 30 },
   inlineMenu: { marginTop: 6, marginBottom: 6, width: '100%', maxWidth: 380 },
-});
+}));

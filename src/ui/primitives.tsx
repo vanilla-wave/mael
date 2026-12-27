@@ -1,6 +1,6 @@
 import { forwardRef, useState, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
-import { color, font, web } from './theme';
+import { font, themed, useTheme, web } from './theme';
 
 export type TapState = { pressed: boolean; hovered: boolean };
 
@@ -35,9 +35,11 @@ type IconButtonProps = Omit<PressableProps, 'style' | 'children'> & {
 
 /** Square, quiet icon button with hover and pressed tints. */
 export const IconButton = forwardRef<View, IconButtonProps>(function IconButton(
-  { label, size = 28, style, hoverColor = color.hover, children, disabled, onPress, ...rest },
+  { label, size = 28, style, hoverColor, children, disabled, onPress, ...rest },
   ref,
 ) {
+  const { color } = useTheme();
+  const styles = useStyles();
   return (
     <Tap
       ref={ref}
@@ -52,7 +54,7 @@ export const IconButton = forwardRef<View, IconButtonProps>(function IconButton(
       style={({ pressed, hovered }) => [
         styles.iconButton,
         { width: size, height: size },
-        (hovered || pressed) && !disabled && { backgroundColor: pressed ? color.pressed : hoverColor },
+        (hovered || pressed) && !disabled && { backgroundColor: pressed ? color.pressed : (hoverColor ?? color.hover) },
         disabled && { opacity: 0.35 },
         style,
       ]}
@@ -72,7 +74,8 @@ type ButtonProps = {
 };
 
 export function Button({ label, onPress, kind = 'secondary', icon, style }: ButtonProps) {
-  const tone = tones[kind];
+  const styles = useStyles();
+  const tone = useTones()[kind];
   return (
     <Tap
       accessibilityRole="button"
@@ -90,28 +93,29 @@ export function Button({ label, onPress, kind = 'secondary', icon, style }: Butt
   );
 }
 
-const tones = {
-  primary: { bg: color.brand, hover: '#2f5db0', border: color.brand, fg: '#fff' },
-  secondary: { bg: '#fff', hover: color.hoverMain, border: '#e1e1de', fg: color.text },
-  danger: { bg: color.danger, hover: '#bb3a31', border: color.danger, fg: '#fff' },
+const useTones = themed(({ color }) => ({
+  primary: { bg: color.primary, hover: color.primaryHover, border: color.primary, fg: color.onPrimary },
+  secondary: { bg: color.panel, hover: color.hoverMain, border: color.outline, fg: color.text },
+  danger: { bg: color.destructive, hover: color.destructiveHover, border: color.destructive, fg: color.onPrimary },
   ghost: { bg: 'transparent', hover: color.hoverMain, border: 'transparent', fg: color.textSoft },
-};
+}));
 
 /** Blue rounded square with two overlapping white pages. */
 export function BrandMark({ size = 24 }: { size?: number }) {
+  const { color } = useTheme();
   const u = size / 24;
   return (
-    <View style={{ width: size, height: size, borderRadius: 6.5 * u, backgroundColor: color.brand, overflow: 'hidden' }}>
+    <View style={{ width: size, height: size, borderRadius: 6.5 * u, backgroundColor: color.primary, overflow: 'hidden' }}>
       <View
         style={{
           position: 'absolute', left: 8.5 * u, top: 4.5 * u, width: 10 * u, height: 13 * u,
-          borderRadius: 2 * u, backgroundColor: 'rgba(255,255,255,0.55)',
+          borderRadius: 2 * u, backgroundColor: color.onPrimary, opacity: 0.55,
         }}
       />
       <View
         style={{
           position: 'absolute', left: 5 * u, top: 7 * u, width: 10.5 * u, height: 13 * u,
-          borderRadius: 2 * u, backgroundColor: '#fff',
+          borderRadius: 2 * u, backgroundColor: color.onPrimary,
         }}
       >
         {[3.2, 5.6, 8].map((top, i) => (
@@ -119,7 +123,7 @@ export function BrandMark({ size = 24 }: { size?: number }) {
             key={top}
             style={{
               position: 'absolute', left: 2.2 * u, top: top * u, height: 1.1 * u,
-              width: (i === 2 ? 3.6 : 6) * u, borderRadius: u, backgroundColor: 'rgba(55,106,198,0.45)',
+              width: (i === 2 ? 3.6 : 6) * u, borderRadius: u, backgroundColor: color.primary, opacity: 0.45,
             }}
           />
         ))}
@@ -129,6 +133,7 @@ export function BrandMark({ size = 24 }: { size?: number }) {
 }
 
 export function Kbd({ children }: { children: string }) {
+  const styles = useStyles();
   return (
     <View style={styles.kbd}>
       <Text style={styles.kbdText}>{children}</Text>
@@ -136,7 +141,7 @@ export function Kbd({ children }: { children: string }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color }) => StyleSheet.create({
   iconButton: { alignItems: 'center', justifyContent: 'center', borderRadius: 6 },
   button: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
@@ -145,7 +150,7 @@ const styles = StyleSheet.create({
   buttonText: { textAlign: 'center', flexShrink: 1, fontFamily: font.medium, fontSize: 14 },
   kbd: {
     paddingHorizontal: 5, height: 19, borderRadius: 5, justifyContent: 'center',
-    borderWidth: StyleSheet.hairlineWidth, borderColor: '#dcdcd8', backgroundColor: color.chip,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: color.outline, backgroundColor: color.chip,
   },
   kbdText: { fontFamily: font.medium, fontSize: 11, color: color.textMuted },
-});
+}));

@@ -6,9 +6,9 @@ import { bodyHit, firstLine, fold, shorterQuery } from '../../core/search';
 import PageIcon from '../../PageIcon';
 import { useSnapshot, useUi } from '../context';
 import { IconButton, Tap } from '../primitives';
-import { color, isWeb, text, untitled, web } from '../theme';
+import { isWeb, themed, untitled, useTheme, web } from '../theme';
 import { head, isLive } from '../tree';
-import { Dialog, dialogStyles } from './Dialog';
+import { Dialog, useDialogStyles } from './Dialog';
 
 // React Native's role union omits the web-only listbox role.
 const listbox: Record<string, string> = isWeb ? { role: 'listbox', 'aria-label': 'Результаты поиска' } : {};
@@ -28,6 +28,9 @@ function contextPath(snapshot: Snapshot, note: Note) {
 /** Ctrl/Cmd+K opens a virtualized list of hits, or previously opened pages. */
 export default function Search() {
   const ui = useUi();
+  const { color, text, dark } = useTheme();
+  const styles = useStyles();
+  const dialogStyles = useDialogStyles();
   const snapshot = useSnapshot((s) => s);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
@@ -103,6 +106,7 @@ export default function Search() {
           submitBehavior="submit"
           placeholder="Искать по заголовкам и тексту…"
           placeholderTextColor={color.textMuted}
+          keyboardAppearance={dark ? 'dark' : 'light'}
           returnKeyType="go"
           autoCorrect={false}
           autoCapitalize="none"
@@ -191,7 +195,7 @@ export default function Search() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color, text }) => StyleSheet.create({
   inputRow: {
     flexDirection: 'row', alignItems: 'center', paddingLeft: 16,
     borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.hairline,
@@ -206,4 +210,4 @@ const styles = StyleSheet.create({
   meta: { lineHeight: 16, color: color.textSoft },
   empty: { alignItems: 'center', paddingVertical: 18 },
   suggest: { padding: 12 },
-});
+}));

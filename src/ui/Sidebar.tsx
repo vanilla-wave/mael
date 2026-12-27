@@ -1,13 +1,17 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import Moon from 'lucide-react-native/icons/moon';
+import Sun from 'lucide-react-native/icons/sun';
+import Settings from 'lucide-react-native/icons/settings';
+import { usePreferences } from './Preferences';
 import Archive from 'lucide-react-native/icons/archive';
 import type { Store } from '../core';
 import { FlatList, Platform, StyleSheet, Text, View, type ListRenderItem } from 'react-native';
-import { ChevronDown, ChevronRight, ChevronsLeft, Ellipsis, Plus, Search, SquarePen, Trash } from '../icons';
+import { ChevronDown, ChevronRight, ChevronsLeft, Ellipsis, House, Plus, Search, SquarePen, Trash } from '../icons';
 import PageIcon from '../PageIcon';
-import useTreeDrag from './useTreeDrag';
+import useTreeDrag, { useRootDrop } from './useTreeDrag';
 import { shallowEqual, useNavigationSnapshot, useUi } from './context';
 import { BrandMark, IconButton, Kbd, Tap } from './primitives';
-import { color, font, isWeb, metrics, modKey, newNoteShortcut, text, untitled, web } from './theme';
+import { themed, useTheme, font, isWeb, metrics, modKey, newNoteShortcut, untitled, web } from './theme';
 import { onReveal, sidebarData, type SidebarItem } from './tree';
 
 type RowItem = Extract<SidebarItem, { kind: 'row' }>;
@@ -25,8 +29,13 @@ function isTouchScreen() {
 type SidebarProps = { width: number; onCollapse: () => void; insetTop?: number; insetBottom?: number };
 
 export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBottom = 0 }: SidebarProps) {
+  const styles = useStyles();
+  const { color, dark } = useTheme();
   const ui = useUi();
   const snapshot = useNavigationSnapshot(true);
+  const { setScheme } = usePreferences();
+  const [rootNode, setRootNode] = useState<HTMLElement | null>(null);
+  const root = useRootDrop(rootNode);
   const { rows: items, trashCount } = sidebarData(snapshot);
   const touch = ui.compact || isTouchScreen();
   const rowHeight = touch ? 44 : metrics.row;
@@ -46,13 +55,14 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
     return out;
   }, [items, rowHeight]);
 
-  const selectedKey = 't:' + snapshot.selectedId;
-  const selectedIndex = items.findIndex((row) => row.key === selectedKey);
-  const selection = useRef<number | undefined>(undefined);
-  selection.current = offsets[selectedIndex];
+  const requested = useRef(snapshot.selectedId);
+  const layout = useRef({ items, offsets });
+  layout.current = { items, offsets };
   const revealSelected = useCallback(() => {
     if (!viewport.current) return;
-    const selectedY = selection.current;
+    const { items, offsets } = layout.current;
+    const key = 't:' + requested.current;
+    const selectedY = offsets[items.findIndex(item => item.key === key)];
     const previous = scrollPositions.get(ui.store) ?? 0;
     let offset = mounted.current ? scrollTop.current : previous;
     if (selectedY !== undefined && (selectedY < offset || selectedY + rowHeight > offset + viewport.current)) {
@@ -67,8 +77,10 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
   // Wait for the expanded list to finish layout. Never jump back to the selection
   // when the user is browsing another branch and expands it by hand.
   useLayoutEffect(() => {
+    requested.current = snapshot.selectedId;
     let frame = requestAnimationFrame(revealSelected);
-    const unsubscribe = onReveal(ui.store, () => {
+    const unsubscribe = onReveal(ui.store, id => {
+      requested.current = id;
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(revealSelected);
     });
@@ -102,9 +114,29 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
   return (
     <View style={[styles.sidebar, { width, paddingTop: insetTop }]}>
       <View style={styles.brand}>
-        <BrandMark size={24} />
-        <Text style={styles.brandName}>Листы</Text>
-        <View style={styles.flex} />
+        <Tap
+          ref={isWeb ? setRootNode as unknown as React.Ref<View> : undefined}
+          accessibilityRole="button" accessibilityLabel={'Открыть пространство «' + ui.workspaceName + '»'}
+          accessibilityState={{selected: snapshot.selectedId === null}}
+          onPress={() => ui.selectNote(null)}
+          style={({ hovered }) => [
+            styles.workspace, (hovered || snapshot.selectedId === null) && { backgroundColor: color.hover },
+            root.dragging && { borderColor: color.brand }, root.over && styles.dropInside,
+          ]}
+        >
+          <BrandMark size={23} />
+          <Text numberOfLines={1} style={styles.brandName}>{root.dragging ? 'В корень' : ui.workspaceName}</Text>
+        </Tap>
+        <IconButton label={dark ? 'Включить светлую тему' : 'Включить тёмную тему'}
+          size={touch ? 36 : 28}
+          onPress={() => {
+            if (!setScheme(dark ? 'light' : 'dark')) ui.toast('Тема изменена до закрытия приложения');
+          }}>
+          {dark ? <Sun size={17} color={color.textSoft} /> : <Moon size={16} color={color.textSoft} />}
+        </IconButton>
+        <IconButton label="Настройки пространства" size={touch ? 36 : 28} onPress={() => ui.open({ type: 'settings' })}>
+          <Settings size={16} color={color.textSoft} strokeWidth={1.8} />
+        </IconButton>
         <IconButton label="Скрыть боковую панель" onPress={onCollapse}>
           <ChevronsLeft size={18} color={color.textMuted} strokeWidth={1.8} />
         </IconButton>
@@ -122,8 +154,10 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
       <FlatList
         ref={list}
         onLayout={(e) => {
-          viewport.current = e.nativeEvent.layout.height;
-          if (!mounted.current) revealSelected();
+          const height = e.nativeEvent.layout.height;
+          const shrank = height < viewport.current;
+          viewport.current = height;
+          if (!mounted.current || shrank) revealSelected();
         }}
         onScroll={(e) => {
           scrollTop.current = Math.max(0, e.nativeEvent.contentOffset.y);
@@ -132,6 +166,8 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
         scrollEventThrottle={16}
         style={styles.flex}
         contentContainerStyle={styles.list}
+        ListFooterComponent={isWeb && !ui.compact ? RootTail : undefined}
+        ListFooterComponentStyle={styles.fill}
         data={items}
         keyExtractor={(item) => item.key}
         renderItem={renderItem}
@@ -156,9 +192,29 @@ export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBot
   );
 });
 
+function RootTail() {
+  const ui = useUi();
+  const { color, text } = useTheme();
+  const styles = useStyles();
+  const [node, setNode] = useState<HTMLElement | null>(null);
+  const { dragging, over } = useRootDrop(node, 'tail');
+  return (
+    <View ref={setNode as unknown as React.Ref<View>} style={[styles.fill, over && styles.dropInside]}>
+      {dragging && (
+        <View pointerEvents="none" style={styles.rootTarget}>
+          <House size={15} color={color.brand} />
+          <Text numberOfLines={1} style={[text.small, { color: color.brand }]}>В корень · {ui.workspaceName}</Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
 function Command({
   label, shortcut, count, onPress, children,
 }: { label: string; shortcut?: string; count?: number; onPress: () => void; children: React.ReactNode }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   return (
     <Tap
       accessibilityRole="button"
@@ -179,10 +235,12 @@ function Command({
 }
 
 function SectionHeader({ section }: { section: 'favorites' | 'notes' }) {
+  const styles = useStyles();
+  const { color, text } = useTheme();
   const ui = useUi();
   return (
     <View style={styles.header}>
-      <Text style={[text.section, styles.flex]}>{section === 'favorites' ? 'Избранное' : 'Мои заметки'}</Text>
+      <Text style={[text.section, styles.flex]}>{section === 'favorites' ? 'Избранное' : 'Страницы'}</Text>
       {section === 'notes' && (
         <IconButton label="Новая заметка" size={22} onPress={() => ui.createNote(null)}>
           <Plus size={15} color={color.textMuted} strokeWidth={2} />
@@ -193,6 +251,8 @@ function SectionHeader({ section }: { section: 'favorites' | 'notes' }) {
 }
 
 function EmptyTree() {
+  const styles = useStyles();
+  const { text } = useTheme();
   const ui = useUi();
   return (
     <View style={styles.empty}>
@@ -207,16 +267,20 @@ function EmptyTree() {
 }
 
 const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; height: number; nested: boolean; touch: boolean }) {
+  const styles = useStyles();
+  const { color, text } = useTheme();
   const ui = useUi();
   const more = useRef<View>(null);
   const longPressed = useRef(false);
+  const touching = useRef(false);
   const { id } = item;
   const place = nested ? 'row' : 'favorite';
   const [node, setNode] = useState<HTMLElement | null>(null);
   const [focused, setFocused] = useState(false);
   const position = useTreeDrag(id, nested && isWeb && !ui.compact, ui, node);
-  const indent = 6 + Math.min(item.depth, 4) * (touch ? 8 : 12) +
-    Math.min(Math.max(0, item.depth - 4), 8) * (touch ? 1 : 2);
+  const indentAt = (depth: number) => 6 + Math.min(depth, 4) * (touch ? 8 : 12) +
+    Math.min(Math.max(0, depth - 4), 8) * (touch ? 1 : 2);
+  const indent = indentAt(item.depth);
   const actionSize = touch ? 40 : 24;
 
   useEffect(() => {
@@ -226,6 +290,9 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
     const blur = (e: FocusEvent) => {
       if (!(e.relatedTarget instanceof Node && node.contains(e.relatedTarget))) setFocused(false);
     };
+    const resetMouse = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse') longPressed.current = false;
+    };
     const contextMenu = (e: MouseEvent) => {
       e.preventDefault();
       if (longPressed.current) return;
@@ -233,10 +300,12 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
     };
     node.addEventListener('focusin', focus);
     node.addEventListener('focusout', blur);
+    node.addEventListener('pointerdown', resetMouse);
     node.addEventListener('contextmenu', contextMenu);
     return () => {
       node.removeEventListener('focusin', focus);
       node.removeEventListener('focusout', blur);
+      node.removeEventListener('pointerdown', resetMouse);
       node.removeEventListener('contextmenu', contextMenu);
     };
   }, [node, item.title, id, place, ui]);
@@ -256,11 +325,14 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
       aria-expanded={item.hasChildren ? item.expanded : undefined}
       onPress={() => ui.selectNote(id)}
       onLongPress={touch ? () => {
+        if (isWeb && !touching.current) return;
         longPressed.current = true;
         openMenu();
       } : undefined}
-      onTouchStart={() => { longPressed.current = false; }}
+      onTouchStart={() => { touching.current = true; longPressed.current = false; }}
+      onTouchCancel={() => { touching.current = false; }}
       onTouchEnd={(event) => {
+        touching.current = false;
         // Mobile browsers can synthesize a click on the newly opened menu
         // item under the finger, bypassing the row's long-press handling.
         if (isWeb && longPressed.current) event.preventDefault();
@@ -276,8 +348,9 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
         const actions = hovered || focused || (touch && item.selected);
         return (
           <>
-            {(position === 'before' || position === 'after') && (
-              <View pointerEvents="none" style={[styles.dropLine, { left: indent }, position === 'before' ? { top: 0 } : { bottom: -item.span * height }]} />
+            {position && position !== 'inside' && (
+              <View pointerEvents="none" style={[styles.dropLine, { left: indentAt(position.depth) },
+                position.edge === 'before' ? { top: -1 } : { bottom: -1 }]} />
             )}
             {nested &&
               (item.hasChildren ? (
@@ -327,7 +400,7 @@ const Row = memo(function Row({ item, height, nested, touch }: { item: RowItem; 
   );
 }, (a, b) => a.height === b.height && a.nested === b.nested && shallowEqual(a.item, b.item));
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color, text }) => StyleSheet.create({
   flex: { flex: 1 },
   sidebar: {
     height: '100%',
@@ -336,19 +409,23 @@ const styles = StyleSheet.create({
     borderRightColor: color.hairline,
     ...web({ userSelect: 'none' }),
   },
-  brand: { height: metrics.topBar, flexDirection: 'row', alignItems: 'center', gap: 10, paddingLeft: 16, paddingRight: 10 },
-  brandName: { fontFamily: font.bold, fontSize: 17, color: color.text, letterSpacing: -0.2 },
+  brand: { height: metrics.topBar, flexDirection: 'row', alignItems: 'center', gap: 2, paddingHorizontal: 8 },
+  workspace: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 8, height: 38, paddingHorizontal: 6,
+    borderRadius: 7, borderWidth: 1, borderColor: 'transparent' },
+  brandName: { fontFamily: font.semibold, fontSize: 15, flexShrink: 1, color: color.text, letterSpacing: -0.2 },
   commands: { paddingHorizontal: 6, paddingBottom: 4 },
   command: { height: 32, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, borderRadius: 6 },
   commandIcon: { width: 18, alignItems: 'center' },
   commandLabel: { ...text.label, flex: 1 },
   count: { fontFamily: font.medium, fontSize: 12, color: color.textFaint },
-  list: { paddingBottom: 12 },
+  list: { flexGrow: 1, paddingBottom: 12 },
+  fill: { flexGrow: 1, borderRadius: 6 },
+  rootTarget: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16 },
   header: { height: HEADER, flexDirection: 'row', alignItems: 'flex-end', paddingBottom: 6, paddingLeft: 16, paddingRight: 12 },
   empty: { height: EMPTY, paddingHorizontal: 16, paddingTop: 6, gap: 4 },
   emptyLink: { fontFamily: font.medium, fontSize: 13, color: color.brand },
   row: { flexDirection: 'row', alignItems: 'center', marginHorizontal: 6, paddingRight: 4, borderRadius: 6, gap: 4 },
-  dropInside: { backgroundColor: '#c9dcfa' },
+  dropInside: { backgroundColor: color.dropInside },
   dropLine: { position: 'absolute', left: 6, right: 6, height: 2, backgroundColor: color.brand },
   rowSelected: { backgroundColor: color.selected },
   level: { ...text.small, fontSize: 11, borderLeftWidth: 1, borderLeftColor: color.textFaint, paddingLeft: 4 },
@@ -364,4 +441,4 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: color.hairline,
   },
-});
+}));

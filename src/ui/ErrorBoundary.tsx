@@ -1,7 +1,7 @@
 import { Component, type ReactNode } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Button } from './primitives';
-import { color, font, text } from './theme';
+import { font, themed } from './theme';
 
 type Props = { title: string; children: ReactNode };
 
@@ -19,18 +19,24 @@ export default class ErrorBoundary extends Component<Props, { error: Error | nul
 
   render() {
     if (!this.state.error) return this.props.children;
-    return (
-      <View style={styles.box}>
-        <Text style={styles.title}>{this.props.title}</Text>
-        <Text style={text.small}>{this.state.error.message}</Text>
-        <Button label="Попробовать снова" onPress={() => this.setState({ error: null })} style={styles.button} />
-      </View>
-    );
+    return <ErrorNotice title={this.props.title} error={this.state.error} retry={() => this.setState({ error: null })} />;
   }
 }
 
-const styles = StyleSheet.create({
+function ErrorNotice({ title, error, retry }: { title: string; error: Error; retry: () => void }) {
+  const styles = useStyles();
+  return (
+    <View style={styles.box}>
+      <Text style={styles.title}>{title}</Text>
+      <Text style={styles.message}>{error.message}</Text>
+      <Button label="Попробовать снова" onPress={retry} style={styles.button} />
+    </View>
+  );
+}
+
+const useStyles = themed(({ color, text }) => StyleSheet.create({
   box: { paddingVertical: 32, gap: 8, alignItems: 'flex-start' },
   title: { fontFamily: font.semibold, fontSize: 15, color: color.text },
+  message: text.small,
   button: { marginTop: 8 },
-});
+}));

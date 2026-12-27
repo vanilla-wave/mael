@@ -17,7 +17,7 @@ import {
 } from 'react-native';
 import { Check, Ellipsis, GripVertical, Plus } from '../icons';
 import type { Block } from '../core';
-import { bareInput, colors, fonts, type Metrics } from './theme';
+import { bareInput, editorStyles, fonts, type Metrics } from './theme';
 import { useUi } from '../ui/context';
 import { webLinks } from './model';
 
@@ -67,6 +67,7 @@ type Props = {
 };
 
 function BlockRowImpl(props: Props) {
+  const { colors, styles } = useStyles();
   const { block, number, metrics, api, focused, hovered, placeholder, gutter, trailing, dragging, menuOpen, space, overlay } = props;
   const { id, type } = block;
   const typo = metrics.typo[type];
@@ -159,6 +160,7 @@ function BlockRowImpl(props: Props) {
 export const BlockRow = memo(BlockRowImpl);
 
 function BlockLink({ url }: { url: string }) {
+  const { styles } = useStyles();
   const { toast } = useUi();
   const open = () => {
     if (isWeb) window.open(url, '_blank', 'noopener,noreferrer');
@@ -172,6 +174,7 @@ function BlockLink({ url }: { url: string }) {
 }
 
 function Marker({ block, number, metrics, api }: { block: Block; number: number; metrics: Metrics; api: RowApi }) {
+  const { colors, styles } = useStyles();
   const typo = metrics.typo[block.type];
   const w = metrics.markerWidth;
   switch (block.type) {
@@ -218,7 +221,7 @@ function Marker({ block, number, metrics, api }: { block: Block; number: number;
                 pressed && { opacity: 0.7 },
               ]}
             >
-              {checked ? <Check size={size - 4} color="#FFFFFF" strokeWidth={3.2} /> : null}
+              {checked ? <Check size={size - 4} color={colors.checkMark} strokeWidth={3.2} /> : null}
             </View>
           )}
         </Pressable>
@@ -252,13 +255,14 @@ type GrowingProps = TextInputProps & {
  * caret to measure visual lines. Other browsers use it for sizing too.
  */
 export function GrowingInput({ inputRef, style, value, placeholder, measure = true, ...rest }: GrowingProps) {
+  const { colors, styles, appearance } = useStyles();
   const common: TextInputProps = {
     value,
     placeholder,
     multiline: true,
     scrollEnabled: false,
     placeholderTextColor: colors.placeholder,
-    selectionColor: isWeb ? colors.selection : colors.blue,
+    selectionColor: Platform.OS === 'ios' ? colors.blue : colors.selection,
     cursorColor: colors.blue,
     underlineColorAndroid: 'transparent',
     disableFullscreenUI: true,
@@ -272,11 +276,11 @@ export function GrowingInput({ inputRef, style, value, placeholder, measure = tr
             {(value || placeholder || '') + '\u200b'}
           </Text>
         )}
-        <TextInput ref={inputRef} {...common} numberOfLines={1} style={[bareInput, style, autoHeight ? styles.autoHeight : styles.fill]} />
+        <TextInput ref={inputRef} {...common} numberOfLines={1} style={[styles.input, style, autoHeight ? styles.autoHeight : styles.fill]} />
       </View>
     );
   }
-  return <TextInput ref={inputRef} {...common} style={[bareInput, style]} />;
+  return <TextInput ref={inputRef} {...common} keyboardAppearance={appearance} style={[styles.input, style]} />;
 }
 
 const BlockInput = memo(function BlockInput({ id, api, value, placeholder, style, measure }: InputProps) {
@@ -298,6 +302,7 @@ const BlockInput = memo(function BlockInput({ id, api, value, placeholder, style
 });
 
 function Gutter({ id, api, top, width }: { id: string; api: RowApi; top: number; width: number }) {
+  const { colors, styles } = useStyles();
   const moved = useRef(false);
   const responder = useRef(
     PanResponder.create({
@@ -346,7 +351,8 @@ function Gutter({ id, api, top, width }: { id: string; api: RowApi; top: number;
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = editorStyles(colors => StyleSheet.create({
+  input: bareInput(colors),
   raised: { zIndex: 20 },
   autoHeight: { fieldSizing: 'content', width: '100%', minWidth: 0 } as TextStyle,
   link: { alignSelf: 'flex-start', maxWidth: '100%', paddingVertical: 6 },
@@ -354,15 +360,15 @@ const styles = StyleSheet.create({
   fill: { position: 'absolute', top: 0, left: 0, width: '100%', height: '100%' },
   dragging: { opacity: 0.35 },
   inner: { flexDirection: 'row', alignItems: 'flex-start', borderRadius: 4 },
-  selected: { backgroundColor: 'rgba(55,106,198,0.09)' },
+  selected: { backgroundColor: colors.selectedBlock },
   field: { flex: 1, minWidth: 0 },
   mirror: { color: 'transparent', ...(isWeb ? ({ pointerEvents: 'none', userSelect: 'none' } as object) : null) },
-  checkedText: { color: colors.muted, textDecorationLine: 'line-through', textDecorationColor: '#C9C8C4' } as TextStyle,
+  checkedText: { color: colors.muted, textDecorationLine: 'line-through', textDecorationColor: colors.strike } as TextStyle,
   marker: { alignItems: 'flex-start', justifyContent: 'center' },
   number: { paddingRight: 6, fontVariant: ['tabular-nums'] },
   box: { borderRadius: 4, alignItems: 'center', justifyContent: 'center', marginLeft: 1 },
-  boxEmpty: { borderWidth: 1.6, borderColor: colors.checkBorder, backgroundColor: '#FFFFFF' },
-  boxChecked: { backgroundColor: colors.blue },
+  boxEmpty: { borderWidth: 1.6, borderColor: colors.checkBorder, backgroundColor: colors.checkEmpty },
+  boxChecked: { backgroundColor: colors.checkFill },
   quoteInner: { paddingLeft: 17 },
   quoteBar: { position: 'absolute', left: 1, width: 3, borderRadius: 1.5, backgroundColor: colors.quoteBar },
   dividerHit: { paddingVertical: 12, borderRadius: 4, ...(isWeb ? ({ cursor: 'default' } as object) : null) },
@@ -378,4 +384,4 @@ const styles = StyleSheet.create({
     ...(isWeb ? ({ cursor: 'pointer', userSelect: 'none' } as object) : null),
   },
   grip: isWeb ? ({ cursor: 'grab' } as object) : {},
-});
+}));

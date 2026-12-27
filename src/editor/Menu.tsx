@@ -18,7 +18,7 @@ import {
   Undo2,
 } from '../icons';
 import { COMMANDS, type BlockType, type Command, type CommandId } from './model';
-import { colors, fonts, shadow } from './theme';
+import { editorStyles, fonts } from './theme';
 import { isMac } from '../ui/theme';
 
 const isWeb = Platform.OS === 'web';
@@ -59,6 +59,7 @@ type MenuProps = {
 };
 
 export function CommandMenu({ commands, selected, onSelect, onPick, currentType, heading, style, retainFocus, menuRef, undo, redo }: MenuProps) {
+  const { colors, styles, shadow } = useStyles();
   const itemRefs = useRef<(View | null)[]>([]);
 
   useEffect(() => {
@@ -186,6 +187,7 @@ const SHORT_LABELS: Partial<Record<CommandId, string>> = {
 
 /** Bottom sheet with block actions, used on phones and tablets. */
 export function BlockSheet({ visible, blockType, canUndo, canRedo, onPick, onUndo, onRedo, onClose }: SheetProps) {
+  const { colors, styles, shadow } = useStyles();
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
       <Pressable style={styles.backdrop} onPress={onClose} accessibilityLabel="Закрыть" />
@@ -259,7 +261,7 @@ export function BlockSheet({ visible, blockType, canUndo, canRedo, onPick, onUnd
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = editorStyles(colors => StyleSheet.create({
   menu: {
     width: 300,
     maxWidth: '100%',
@@ -326,7 +328,7 @@ const styles = StyleSheet.create({
     paddingBottom: 34,
     paddingTop: 8,
   },
-  grabber: { alignSelf: 'center', width: 36, height: 4, borderRadius: 2, backgroundColor: '#DAD9D6', marginBottom: 12 },
+  grabber: { alignSelf: 'center', width: 36, height: 4, borderRadius: 2, backgroundColor: colors.grabber, marginBottom: 12 },
   sheetHeading: { fontFamily: fonts.medium, fontSize: 12.5, color: colors.muted, paddingHorizontal: 8, marginBottom: 10 },
   grid: { flexDirection: 'row', flexWrap: 'wrap' },
   gridItem: { width: '25%', alignItems: 'center', paddingVertical: 6 },
@@ -340,11 +342,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     backgroundColor: colors.tile,
   },
-  gridTileActive: { borderColor: colors.blue, backgroundColor: 'rgba(55,106,198,0.07)' },
+  gridTileActive: { borderColor: colors.blue, backgroundColor: colors.tileSelected },
   gridLabel: { fontFamily: fonts.regular, fontSize: 11.5, color: colors.text, marginTop: 6 },
   sheetActions: { marginTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.divider, paddingTop: 6 },
   sheetRow: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingHorizontal: 12, height: 46, borderRadius: 10 },
   sheetRowText: { fontFamily: fonts.regular, fontSize: 16, color: colors.text },
   sheetUndoRow: { flexDirection: 'row', marginTop: 2 },
   sheetHalf: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 14, paddingHorizontal: 12, height: 46, borderRadius: 10 },
-});
+}));

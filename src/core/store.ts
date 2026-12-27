@@ -578,8 +578,8 @@ class LocalStore implements Store {
     this.commit(replaceContent(notes, next), [id]);
   };
 
-  select = (id: string): void => {
-    if (typeof id !== 'string' || !hasOwn(this.snap.notes, id) || this.snap.selectedId === id) return;
+  select = (id: string | null): void => {
+    if (this.snap.selectedId === id || (id !== null && (typeof id !== 'string' || !hasOwn(this.snap.notes, id)))) return;
     this.commit(this.snap.notes, [], { selectedId: id });
   };
 

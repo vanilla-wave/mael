@@ -16,6 +16,7 @@ export type Overlay =
   | { type: 'menu'; anchor: Rect | null; items: (MenuItem | 'divider')[] }
   | { type: 'search' }
   | { type: 'archive' }
+  | { type: 'settings' }
   | { type: 'versions'; id: string }
   | { type: 'move'; id: string }
   | { type: 'icon'; id: string }
@@ -33,6 +34,7 @@ export type Overlay =
 export type Ui = {
   store: Store;
   compact: boolean;
+  workspaceName: string;
   open(overlay: Overlay): void;
   /** Closes the topmost overlay. */
   close(): void;
@@ -40,7 +42,7 @@ export type Ui = {
   /** Runs a store operation and reports a failure instead of crashing the screen. */
   attempt(run: () => void, failure: string): void;
   recentIds(): readonly string[];
-  selectNote(id: string, match?: { blockId: string; start: number; end: number }): void;
+  selectNote(id: string | null, match?: { blockId: string; start: number; end: number }): void;
   createNote(parentId: string | null): void;
   trashNote(id: string): void;
   noteMenu(id: string, anchor: Rect | null, place: 'row' | 'page' | 'favorite'): void;

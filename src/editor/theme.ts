@@ -1,35 +1,50 @@
 import { Platform, type TextStyle } from 'react-native';
+import { font as fonts, themed, type Theme } from '../ui/theme';
 import type { BlockType } from './model';
 
-export const colors = {
-  title: '#242528',
-  text: '#37352F',
-  muted: '#706F6B',
-  placeholder: '#75766F',
-  icon: '#75746F',
-  iconActive: '#6F6E69',
-  hover: 'rgba(55, 53, 47, 0.07)',
-  pressed: 'rgba(55, 53, 47, 0.12)',
-  divider: '#E6E5E2',
-  blue: '#376AC6',
-  checkBorder: '#A8A7A3',
-  selection: 'rgba(55, 106, 198, 0.28)',
-  drop: 'rgba(55, 106, 198, 0.5)',
-  quoteBar: '#242528',
-  menu: '#FFFFFF',
-  menuBorder: 'rgba(15, 15, 15, 0.08)',
-  tile: '#FFFFFF',
-  tileBorder: 'rgba(15, 15, 15, 0.09)',
-  danger: '#C4443B',
-  backdrop: 'rgba(15, 15, 15, 0.28)',
-};
+export { fonts };
 
-export const fonts = {
-  regular: 'Inter_400Regular',
-  medium: 'Inter_500Medium',
-  semibold: 'Inter_600SemiBold',
-  bold: 'Inter_700Bold',
-};
+const editorColors = ({ dark, color }: Theme) => ({
+  title: dark ? '#F4F4F2' : '#242528',
+  text: dark ? '#E5E5E2' : '#37352F',
+  muted: dark ? color.textMuted : '#706F6B',
+  placeholder: dark ? color.textFaint : '#75766F',
+  icon: dark ? color.textFaint : '#75746F',
+  iconActive: dark ? color.textSoft : '#6F6E69',
+  hover: dark ? color.hoverMain : 'rgba(55, 53, 47, 0.07)',
+  pressed: dark ? color.pressed : 'rgba(55, 53, 47, 0.12)',
+  divider: dark ? color.divider : '#E6E5E2',
+  blue: color.brand,
+  checkBorder: dark ? '#858582' : '#A8A7A3',
+  checkFill: dark ? '#4177CF' : color.primary,
+  checkEmpty: dark ? 'transparent' : color.canvas,
+  checkMark: color.onPrimary,
+  strike: dark ? '#888885' : '#C9C8C4',
+  selectedBlock: dark ? color.selected : 'rgba(55, 106, 198, 0.09)',
+  selection: dark ? 'rgba(103, 160, 255, 0.33)' : 'rgba(55, 106, 198, 0.28)',
+  drop: dark ? color.brand : 'rgba(55, 106, 198, 0.5)',
+  quoteBar: dark ? color.textSoft : '#242528',
+  menu: color.panel,
+  menuBorder: dark ? color.outline : 'rgba(15, 15, 15, 0.08)',
+  tile: color.chip,
+  tileBorder: dark ? color.outline : 'rgba(15, 15, 15, 0.09)',
+  tileSelected: dark ? color.selected : 'rgba(55, 106, 198, 0.07)',
+  grabber: dark ? '#656565' : '#DAD9D6',
+  danger: dark ? color.danger : '#C4443B',
+  backdrop: color.scrim,
+});
+
+type EditorColors = ReturnType<typeof editorColors>;
+
+// The shared theme hook caches each sheet per palette. Context changes reach
+// memoized rows without replacing their TextInputs or editor history.
+export function editorStyles<T>(create: (colors: EditorColors) => T) {
+  return themed(theme => {
+    const colors = editorColors(theme);
+    const appearance: 'dark' | 'light' = theme.dark ? 'dark' : 'light';
+    return { colors, styles: create(colors), appearance, shadow: theme.shadow };
+  });
+}
 
 export type Metrics = ReturnType<typeof getMetrics>;
 
@@ -78,27 +93,18 @@ export function getMetrics(compact: boolean) {
 }
 
 /** Styles that strip platform chrome from TextInput. */
-export const bareInput: TextStyle = {
-  padding: 0,
-  paddingTop: 0,
-  paddingBottom: 0,
-  margin: 0,
-  borderWidth: 0,
-  backgroundColor: 'transparent',
-  textAlignVertical: 'top',
-  includeFontPadding: false,
-  ...(Platform.OS === 'web'
-    ? ({ outlineStyle: 'none', outlineWidth: 0, resize: 'none', overflow: 'hidden', caretColor: colors.blue } as object)
-    : null),
-};
-
-export const shadow = Platform.select({
-  web: { boxShadow: '0 0 0 1px rgba(15,15,15,0.05), 0 3px 6px rgba(15,15,15,0.08), 0 9px 24px rgba(15,15,15,0.14)' } as object,
-  default: {
-    shadowColor: '#0F0F0F',
-    shadowOpacity: 0.14,
-    shadowRadius: 16,
-    shadowOffset: { width: 0, height: 6 },
-    elevation: 8,
-  },
-});
+export function bareInput(colors: EditorColors): TextStyle {
+  return {
+    padding: 0,
+    paddingTop: 0,
+    paddingBottom: 0,
+    margin: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    textAlignVertical: 'top',
+    includeFontPadding: false,
+    ...(Platform.OS === 'web'
+      ? ({ outlineStyle: 'none', outlineWidth: 0, resize: 'none', overflow: 'hidden', caretColor: colors.blue } as object)
+      : null),
+  };
+}

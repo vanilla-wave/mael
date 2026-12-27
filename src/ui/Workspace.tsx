@@ -1,3 +1,7 @@
+import CornerUpLeft from 'lucide-react-native/icons/corner-up-left';
+import { usePreferences } from './Preferences';
+import WorkspaceSettings from './overlays/WorkspaceSettings';
+import { moveWithUndo } from './drop';
 import { usePageHistory } from './usePageHistory';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
@@ -5,7 +9,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
-  ArrowDown, ArrowUp, CloudOff, Copy, FilePlus, FolderInput, ImageOff, ImagePlus, PanelLeft, Star, Sticker, Trash as TrashIcon,
+  ArrowDown, ArrowUp, CloudOff, Copy, FilePlus, FolderInput, House, ImageOff, ImagePlus, PanelLeft, Star, Sticker, Trash as TrashIcon,
 } from '../icons';
 import { children, type Store } from '../core';
 import { setStringAsync } from 'expo-clipboard';
@@ -24,14 +28,17 @@ import Trash from './overlays/Trash';
 import Page from './Page';
 import { Button } from './primitives';
 import Sidebar from './Sidebar';
-import { color, font, isWeb, metrics, modKey, untitled } from './theme';
+import { themed, useTheme, font, isWeb, metrics, modKey, untitled } from './theme';
 import TopBar from './TopBar';
 import { isLive, liveDescendants, parentIdOf, plural, revealNote } from './tree';
 
 type Toast = { key: number; message: string; action?: { label: string; run: () => void } };
 
 export default function Workspace({ store }: { store: Store }) {
+  const styles = useStyles();
   const { width } = useWindowDimensions();
+  const { dark } = useTheme();
+  const { workspaceName, setScheme } = usePreferences();
   const insets = useSafeAreaInsets();
   const compact = width < metrics.compactBreakpoint;
 
@@ -65,10 +72,10 @@ export default function Workspace({ store }: { store: Store }) {
 
     const selectNote: Ui['selectNote'] = (id, match) =>
       attempt(() => {
-        if (match) setTarget({ noteId: id, id: match.blockId, start: match.start, end: match.end });
+        if (id && match) setTarget({ noteId: id, id: match.blockId, start: match.start, end: match.end });
         else setTarget(null);
         store.select(id);
-        revealNote(store, id);
+        if (id) revealNote(store, id);
         closeDrawer();
       }, 'Не удалось открыть заметку');
 
@@ -96,7 +103,7 @@ export default function Workspace({ store }: { store: Store }) {
           label: 'Отменить',
           run: () => attempt(() => {
             store.restore(id);
-            selectNote(isLive(store.getSnapshot(), before.selectedId) ? before.selectedId : id);
+            selectNote(before.selectedId === null || isLive(store.getSnapshot(), before.selectedId) ? before.selectedId : id);
           }, 'Не удалось восстановить заметку'),
         });
       }, 'Не удалось удалить заметку');
@@ -129,8 +136,9 @@ export default function Workspace({ store }: { store: Store }) {
       const siblings = children(s, parentId);
       const at = siblings.findIndex((n) => n.id === id);
       const hasCover = !!note.cover && Object.prototype.hasOwnProperty.call(covers, note.cover);
-      const reorder = (beforeId: string | undefined) =>
-        attempt(() => store.move(id, parentId, beforeId), 'Не удалось переместить заметку');
+      const move = (to: string | null, beforeId?: string) =>
+        moveWithUndo({ store, attempt, toast: showToast, workspaceName }, id, { parentId: to, beforeId });
+      const reorder = (beforeId?: string) => move(parentId, beforeId);
       const items: (MenuItem | 'divider' | false)[] = [
         {
           label: note.favorite ? 'Убрать из избранного' : 'Добавить в избранное',
@@ -156,6 +164,17 @@ export default function Workspace({ store }: { store: Store }) {
         },
         'divider',
         { label: 'Переместить в…', icon: FolderInput, run: () => open({ type: 'move', id }) },
+        parentId !== null && {
+          label: 'На уровень выше', icon: CornerUpLeft,
+          run: () => {
+            const outer = parentIdOf(s, parentId);
+            const list = children(s, outer);
+            move(outer, list[list.findIndex(n => n.id === parentId) + 1]?.id);
+          },
+        },
+        parentId !== null && parentIdOf(s, parentId) !== null && {
+          label: 'В корень пространства', icon: House, run: () => move(null),
+        },
         place !== 'favorite' && { label: 'Поднять выше', icon: ArrowUp, disabled: at <= 0, run: () => reorder(siblings[at - 1]?.id) },
         place !== 'favorite' && {
           label: 'Опустить ниже',
@@ -175,8 +194,8 @@ export default function Workspace({ store }: { store: Store }) {
       open({ type: 'menu', anchor, items: items.filter((i): i is MenuItem | 'divider' => i !== false) });
     };
 
-    return { store, compact, recentIds: () => recent.current, open, close, toast: showToast, attempt, selectNote, createNote, trashNote, noteMenu, toggleSidebar };
-  }, [store, compact]);
+    return { store, workspaceName, compact, recentIds: () => recent.current, open, close, toast: showToast, attempt, selectNote, createNote, trashNote, noteMenu, toggleSidebar };
+  }, [store, compact, workspaceName]);
 
   // Back/forward history of opened notes.
   const selectedId = useStoreSelector(store, (s) => s.selectedId);
@@ -215,7 +234,10 @@ export default function Workspace({ store }: { store: Store }) {
         return;
       }
       if (!mod || e.altKey) return;
-      if (e.code === 'KeyK' && !e.shiftKey) {
+      if (e.code === 'KeyL' && e.shiftKey) {
+        e.preventDefault();
+        if (!setScheme(dark ? 'light' : 'dark')) ui.toast('Тема изменена до закрытия приложения');
+      } else if (e.code === 'KeyK' && !e.shiftKey) {
         e.preventDefault();
         if (top?.type === 'search') ui.close();
         else if (!top) ui.open({ type: 'search' });
@@ -232,7 +254,7 @@ export default function Workspace({ store }: { store: Store }) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [ui, travel, findStep]);
+  }, [ui, travel, findStep, dark, setScheme]);
 
   // Write pending changes whenever the app leaves the foreground or the page is closed.
   useEffect(() => {
@@ -329,6 +351,8 @@ function OverlayView({ overlay }: { overlay: Overlay }) {
       return <Search />;
     case 'versions':
       return <Versions id={overlay.id} />;
+    case 'settings':
+      return <WorkspaceSettings />;
     case 'archive':
       return <Archive />;
     case 'move':
@@ -345,6 +369,8 @@ function OverlayView({ overlay }: { overlay: Overlay }) {
 }
 
 function Drawer({ open, width, onClose, children }: { open: boolean; width: number; onClose: () => void; children: React.ReactNode }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   const progress = useRef(new Animated.Value(open ? 1 : 0)).current;
   const [mounted, setMounted] = useState(open);
   useEffect(() => {
@@ -383,6 +409,8 @@ function DrawerLayer({ open, children }: { open: boolean; children: React.ReactN
 }
 
 function SaveErrorBanner() {
+  const styles = useStyles();
+  const { color } = useTheme();
   const status = useSaveStatus();
   const { store } = useUi();
   const unreadable = useSyncExternalStore(store.subscribe, store.unreadableCount, store.unreadableCount);
@@ -405,6 +433,7 @@ function SaveErrorBanner() {
 function ToastView({ toast, bottom, docked, onDone }: {
   toast: Toast; bottom: number; docked: boolean; onDone: () => void;
 }) {
+  const styles = useStyles();
   return (
     <View pointerEvents="box-none" style={[styles.toastLayer, docked ? { paddingBottom: bottom + 8 } : [styles.floating, { bottom: bottom + 18 }]]}>
       <View style={styles.toast} accessibilityLiveRegion="polite" accessibilityRole="alert">
@@ -426,7 +455,7 @@ function ToastView({ toast, bottom, docked, onDone }: {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color }) => StyleSheet.create({
   root: { flex: 1, flexDirection: 'row', backgroundColor: color.canvas },
   main: { flex: 1, minWidth: 0, backgroundColor: color.canvas },
   drawer: { position: 'absolute', top: 0, bottom: 0, left: 0 },
@@ -434,14 +463,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 10, marginHorizontal: 12, marginBottom: 4,
     paddingLeft: 12, paddingRight: 6, paddingVertical: 6, borderRadius: 8, backgroundColor: color.dangerSoft,
   },
-  bannerText: { flex: 1, fontFamily: font.regular, fontSize: 13, color: '#8f2e27' },
+  bannerText: { flex: 1, fontFamily: font.regular, fontSize: 13, color: color.dangerText },
 
   toastLayer: { paddingHorizontal: 16, alignItems: 'center', zIndex: 60 },
   floating: { position: 'absolute', left: 0, right: 0 },
   toast: {
     flexDirection: 'row', alignItems: 'center', gap: 16, maxWidth: 520, paddingHorizontal: 16, paddingVertical: 11,
-    borderRadius: 10, backgroundColor: '#2c2c2a',
+    borderRadius: 10, backgroundColor: color.toast,
   },
-  toastText: { flexShrink: 1, fontFamily: font.regular, fontSize: 14, color: '#f4f4f2' },
-  toastAction: { fontFamily: font.semibold, fontSize: 14, color: '#9dbcf2' },
-});
+  toastText: { flexShrink: 1, fontFamily: font.regular, fontSize: 14, color: color.toastText },
+  toastAction: { fontFamily: font.semibold, fontSize: 14, color: color.toastAction },
+}));

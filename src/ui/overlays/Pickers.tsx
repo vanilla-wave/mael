@@ -4,11 +4,13 @@ import { covers } from '../../art';
 import PageIcon, { icons } from '../../PageIcon';
 import { useSnapshot, useUi } from '../context';
 import { Tap } from '../primitives';
-import { color, font } from '../theme';
+import { font, themed, useTheme } from '../theme';
 import { Dialog } from './Dialog';
 
 export function IconPicker({ id }: { id: string }) {
   const ui = useUi();
+  const { color } = useTheme();
+  const styles = useStyles();
   const current = useSnapshot((s) => s.notes[id]?.icon ?? '');
   const choose = (icon: string) => {
     ui.close();
@@ -42,6 +44,8 @@ const coverNames: Record<string, string> = { japan: 'Япония', forest: 'Л�
 
 export function CoverPicker({ id }: { id: string }) {
   const ui = useUi();
+  const { color } = useTheme();
+  const styles = useStyles();
   const current = useSnapshot((s) => s.notes[id]?.cover ?? '');
   const choose = (cover: string) => {
     ui.close();
@@ -77,7 +81,7 @@ export function CoverPicker({ id }: { id: string }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color }) => StyleSheet.create({
   iconGrid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: 10, paddingBottom: 14, gap: 2 },
   iconCell: { width: 46, height: 46, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
   selectedCell: { backgroundColor: color.selected },
@@ -90,4 +94,4 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.hairline,
   },
   removeText: { fontFamily: font.regular, fontSize: 14, color: color.textSoft },
-});
+}));

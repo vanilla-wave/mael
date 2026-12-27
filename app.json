@@ -3,10 +3,10 @@
     "name": "Листы",
     "slug": "listy",
     "scheme": "listy",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "primaryColor": "#376AC6",
     "platforms": [
       "ios",
@@ -15,7 +15,7 @@
     ],
     "ios": {
       "bundleIdentifier": "app.listy.notes",
-      "buildNumber": "2",
+      "buildNumber": "3",
       "supportsTablet": true,
       "icon": "./assets/icon.png",
       "config": {
@@ -27,7 +27,7 @@
     },
     "android": {
       "package": "app.listy.notes",
-      "versionCode": 2,
+      "versionCode": 3,
       "softwareKeyboardLayoutMode": "resize",
       "allowBackup": false,
       "permissions": [],
@@ -57,7 +57,8 @@
           "image": "./assets/icon-splash.png",
           "imageWidth": 160,
           "resizeMode": "contain",
-          "backgroundColor": "#376AC6"
+          "backgroundColor": "#376AC6",
+          "dark": { "backgroundColor": "#191919" }
         }
       ]
     ]

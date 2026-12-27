@@ -4,11 +4,13 @@ import { useStoreSelector, type Ui } from './context';
 import { isLive, revealNote } from './tree';
 import { desktop, isWeb } from './theme';
 
-type Entry = { id: string; key: string };
+type Entry = { id: string | null; key: string };
+const routeHash = (id: string | null) => id === null ? '#workspace' : '#note=' + encodeURIComponent(id);
 const inBrowser = isWeb && !desktop && typeof window !== 'undefined';
 
 export function openNoteLink(store: Store) {
   if (!inBrowser) return;
+  if (location.hash === '#workspace') return store.select(null);
   const id = new URLSearchParams(location.hash.slice(1)).get('note');
   const snapshot = store.getSnapshot();
   const current = snapshot.selectedId && snapshot.notes[snapshot.selectedId];
@@ -25,7 +27,7 @@ export function openNoteLink(store: Store) {
 const sessionKey = 'listy:page-history';
 
 function restoreRoute(id: string | null) {
-  if (inBrowser && id && window.history.state?.listy?.id === id) {
+  if (inBrowser && window.history.state?.listy?.id === id) {
     try {
       const stack: Entry[] = JSON.parse(sessionStorage.getItem(sessionKey) ?? '[]');
       const index = stack.findIndex(item => item.key === window.history.state.listy.key && item.id === id);
@@ -51,11 +53,11 @@ export function usePageHistory(ui: Ui, id: string | null, dismiss: () => void) {
 
   useLayoutEffect(() => {
     const h = route.current;
-    if (!id || h.stack[h.index]?.id === id) return;
+    if (h.stack[h.index]?.id === id) return;
     const entry = { id, key: newId() };
     if (inBrowser) {
       const method = h.index === -1 ? 'replaceState' : 'pushState';
-      window.history[method]({ listy: entry }, '', '#note=' + encodeURIComponent(id));
+      window.history[method]({ listy: entry }, '', routeHash(id));
     }
     h.stack = [...h.stack.slice(0, h.index + 1), entry].slice(-100);
     h.index = h.stack.length - 1;
@@ -72,7 +74,7 @@ export function usePageHistory(ui: Ui, id: string | null, dismiss: () => void) {
       if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
       if (!entry) return openNoteLink(store);
       const i = h.stack.findIndex(item => item.key === entry.key);
-      if (!isLive(store.getSnapshot(), entry.id)) {
+      if (entry.id !== null && !isLive(store.getSnapshot(), entry.id)) {
         // We have physically reached this browser entry, even if its note
         // no longer exists. Never jump past the known notebook history.
         const previous = h.stack[h.index];
@@ -80,7 +82,7 @@ export function usePageHistory(ui: Ui, id: string | null, dismiss: () => void) {
           const direction = i < h.index ? -1 : 1;
           h.index = i;
           for (let j = i + direction; j >= 0 && j < h.stack.length; j += direction) {
-            if (isLive(store.getSnapshot(), h.stack[j].id)) {
+            if (h.stack[j].id === null || isLive(store.getSnapshot(), h.stack[j].id)) {
               window.history.go(j - i);
               return;
             }
@@ -91,7 +93,7 @@ export function usePageHistory(ui: Ui, id: string | null, dismiss: () => void) {
           if (i < 0) h.stack = [fallback];
           else h.stack[i] = fallback;
           h.index = Math.max(0, i);
-          window.history.replaceState({ listy: fallback }, '', '#note=' + encodeURIComponent(fallback.id));
+          window.history.replaceState({ listy: fallback }, '', routeHash(fallback.id));
           saveRoute(h.stack);
           redraw();
         }
@@ -113,7 +115,7 @@ export function usePageHistory(ui: Ui, id: string | null, dismiss: () => void) {
     const s = store.getSnapshot();
     const { stack, index } = route.current;
     for (let i = index + dir; i >= 0 && i < stack.length; i += dir) {
-      if (isLive(s, stack[i].id) && stack[i].id !== s.selectedId) return i;
+      if ((stack[i].id === null || isLive(s, stack[i].id)) && stack[i].id !== s.selectedId) return i;
     }
     return -1;
   }, [store]);

@@ -10,13 +10,20 @@ import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
 import { openStore, type Store } from './src/core';
 import { seed } from './src/seed';
 import { BrandMark, Button } from './src/ui/primitives';
-import { color, font } from './src/ui/theme';
+import { themed, useTheme, font } from './src/ui/theme';
+import { PreferencesProvider } from './src/ui/Preferences';
 import { openNoteLink } from './src/ui/usePageHistory';
 import Workspace from './src/ui/Workspace';
 
 type Boot = { status: 'loading' } | { status: 'ready'; store: Store } | { status: 'failed'; error: unknown };
 
 export default function App() {
+  return <PreferencesProvider><Application /></PreferencesProvider>;
+}
+
+function Application() {
+  const styles = useStyles();
+  const { color, dark } = useTheme();
   const [fontsLoaded, fontError] = useFonts({ Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold });
   const [boot, setBoot] = useState<Boot>({ status: 'loading' });
 
@@ -36,7 +43,7 @@ export default function App() {
 
   return (
     <SafeAreaProvider style={styles.root}>
-      <StatusBar style="dark" />
+      <StatusBar style={dark ? "light" : "dark"} />
       {boot.status === 'ready' && fontsReady ? (
         <Notebook store={boot.store} />
       ) : boot.status === 'failed' ? (
@@ -59,6 +66,7 @@ export default function App() {
 }
 
 function Notebook({ store }: { store: Store }) {
+  const styles = useStyles();
   const state = useSyncExternalStore(store.subscribe, store.storageState, store.storageState);
   if (state !== 'unavailable') return <Workspace store={store} />;
   return (
@@ -73,10 +81,10 @@ function Notebook({ store }: { store: Store }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color }) => StyleSheet.create({
   root: { flex: 1, backgroundColor: color.canvas },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10, padding: 32, backgroundColor: color.canvas },
   title: { fontFamily: font.semibold, fontSize: 17, color: color.text, marginTop: 8 },
   message: { fontFamily: font.regular, fontSize: 14, color: color.textMuted, textAlign: 'center', marginBottom: 10, maxWidth: 360 },
   spinner: { marginTop: 18 },
-});
+}));

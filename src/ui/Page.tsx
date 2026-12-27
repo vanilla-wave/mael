@@ -7,9 +7,10 @@ import PageIcon from '../PageIcon';
 import { covers } from '../art';
 import ErrorBoundary from './ErrorBoundary';
 import { useNavigationSnapshot, useSnapshot, useUi } from './context';
-import { Button, Kbd, Tap } from './primitives';
-import { color, font, isWeb, metrics, newNoteShortcut, text, untitled } from './theme';
+import { Button, Tap } from './primitives';
+import { themed, useTheme, font, isWeb, metrics, untitled } from './theme';
 import { head, pathLabel } from './tree';
+import WorkspaceHome from './WorkspaceHome';
 import { confirmPurge } from './overlays/Trash';
 
 // Reading positions are session-only and independent for each open notebook.
@@ -27,12 +28,14 @@ export default memo(function Page({ target, freshId, insetBottom }: Props) {
   });
   const { store } = useUi();
   const id = state.slice(state.indexOf(':') + 1);
-  if (state === 'none') return <Nothing />;
+  if (state === 'none') return <WorkspaceHome insetBottom={insetBottom} />;
   if (state.startsWith('trash:')) return <Trashed id={id} />;
   return <Document key={store.editorKey(id)} target={target?.noteId === id ? target : null} id={id} autoFocus={freshId === id} insetBottom={insetBottom} />;
 });
 
 function Document({ id, autoFocus, insetBottom, target }: { target: Target | null; id: string; autoFocus: boolean; insetBottom: number }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   const ui = useUi();
   const note = useSnapshot((s) => s.notes[id]);
   const { width, height } = useWindowDimensions();
@@ -129,6 +132,7 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
 }
 
 const Cover = memo(function Cover({ id, cover, height, hoverable }: { id: string; cover: string; height: number; hoverable: boolean }) {
+  const styles = useStyles();
   const ui = useUi();
   const [hovered, setHovered] = useState(false);
   return (
@@ -153,6 +157,8 @@ const Cover = memo(function Cover({ id, cover, height, hoverable }: { id: string
 });
 
 const ChildLinks = memo(function ChildLinks({ id }: { id: string }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   const ui = useUi();
   const kids = children(useNavigationSnapshot(), id).map(head);
   if (!kids.length) return null;
@@ -176,6 +182,8 @@ const ChildLinks = memo(function ChildLinks({ id }: { id: string }) {
 });
 
 function SoftButton({ label, onPress, children: icon }: { label: string; onPress: () => void; children: React.ReactNode }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   return (
     <Tap
       accessibilityRole="button"
@@ -189,11 +197,13 @@ function SoftButton({ label, onPress, children: icon }: { label: string; onPress
 }
 
 function CoverButton({ label, onPress }: { label: string; onPress: () => void }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   return (
     <Tap
       accessibilityRole="button"
       onPress={onPress}
-      style={({ hovered }) => [styles.coverButton, hovered && { backgroundColor: '#f3f3f1' }]}
+      style={({ hovered }) => [styles.coverButton, hovered && { backgroundColor: color.hoverMain }]}
     >
       <Text style={styles.coverButtonText}>{label}</Text>
     </Tap>
@@ -201,6 +211,8 @@ function CoverButton({ label, onPress }: { label: string; onPress: () => void })
 }
 
 function Trashed({ id }: { id: string }) {
+  const styles = useStyles();
+  const { color, text } = useTheme();
   const ui = useUi();
   const note = useSnapshot(s => s.notes[id]);
   const path = useSnapshot(s => pathLabel(s, id, untitled));
@@ -221,21 +233,7 @@ function Trashed({ id }: { id: string }) {
   );
 }
 
-function Nothing() {
-  const ui = useUi();
-  return (
-    <ScrollView contentContainerStyle={styles.notice}>
-      <Text style={styles.noticeTitle}>Нет открытой заметки</Text>
-      <Text style={[text.small, styles.center]}>Выберите заметку в списке или начните новую.</Text>
-      <View style={styles.noticeActions}>
-        <Button kind="primary" label="Новая заметка" onPress={() => ui.createNote(null)} />
-        {isWeb && <Kbd>{newNoteShortcut}</Kbd>}
-      </View>
-    </ScrollView>
-  );
-}
-
-const styles = StyleSheet.create({
+const useStyles = themed(({ color }) => StyleSheet.create({
   flex: { flex: 1 },
   column: { width: '100%', maxWidth: metrics.column, alignSelf: 'center' },
   icon: { marginLeft: -4, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
@@ -245,16 +243,16 @@ const styles = StyleSheet.create({
   cover: { width: '100%', overflow: 'hidden', backgroundColor: color.hoverMain },
   coverImage: { width: '100%', height: '100%' },
   coverActions: { position: 'absolute', right: 16, top: 12, flexDirection: 'row', gap: 1, borderRadius: 6, overflow: 'hidden' },
-  coverButton: { height: 28, paddingHorizontal: 10, justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.92)' },
+  coverButton: { height: 28, paddingHorizontal: 10, justifyContent: 'center', backgroundColor: color.coverChip },
   coverButtonText: { fontFamily: font.medium, fontSize: 12.5, color: color.textSoft },
   children: { marginTop: 28, gap: 1 },
   childLink: { flexDirection: 'row', alignItems: 'center', gap: 8, height: 34, paddingHorizontal: 4, marginHorizontal: -4, borderRadius: 6 },
   childTitle: {
     fontFamily: font.medium, fontSize: 15.5, color: color.text, flexShrink: 1,
-    textDecorationLine: 'underline', textDecorationColor: '#d5d5d1',
+    textDecorationLine: 'underline', textDecorationColor: color.outline,
   },
   notice: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 8 },
   noticeTitle: { fontFamily: font.semibold, fontSize: 17, color: color.text, textAlign: 'center', marginTop: 6 },
   center: { textAlign: 'center' },
   noticeActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: 10, marginTop: 14 },
-});
+}));

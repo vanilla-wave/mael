@@ -70,10 +70,68 @@ describe('resolveDrop', () => {
 });
 
 describe('dropAt', () => {
-  test('combines the zone with the resolved move', () => {
-    assert.deepEqual(dropAt(s, 'c', 'a', 16, 32), { position: 'inside', move: { parentId: 'a' } });
-    assert.deepEqual(dropAt(s, 'c', 'a', 2, 32), { position: 'before', move: { parentId: null, beforeId: 'a' } });
-    assert.equal(dropAt(s, 'b', 'a', 30, 32), null);
+  // Visible rows: a { a1 { a1x }, a2 }, b, c
+  const open: Snapshot = { ...s, expanded: ['a', 'a1'] };
+  const top = { y: 2, height: 32 }, middle = { y: 16, height: 32 }, bottom = { y: 30, height: 32 };
+
+  test('the middle nests, whatever the horizontal travel', () => {
+    for (const dx of [-90, 0, 90]) {
+      assert.deepEqual(dropAt(open, 'c', 'a', { ...middle, dx }), { rowId: 'a', position: 'inside', move: { parentId: 'a' } });
+    }
+  });
+
+  test('both sides of a gap give the same drop at every level', () => {
+    const rows = ['a', 'a1', 'a1x', 'a2', 'b', 'c'];
+    const drags = [...rows.map((id) => [open, id] as const), [s, 'c'] as const];
+    for (const [tree, drag] of drags) {
+      const visible = tree === s ? rows.filter((id) => id !== 'a1x') : rows;
+      for (let i = 1; i < visible.length; i++) {
+        const pair = [visible[i - 1], visible[i]];
+        if (pair.some((id) => dropAt(tree, drag, id, middle) === null || id === drag)) continue;
+        for (const dx of [-60, -30, 0, 30, 60]) {
+          assert.deepEqual(dropAt(tree, drag, pair[0], { ...bottom, dx }), dropAt(tree, drag, pair[1], { ...top, dx }),
+            `${drag} between ${pair} at ${dx}`);
+        }
+      }
+    }
+  });
+
+  test('below an expanded parent is the place before its first child', () => {
+    assert.deepEqual(dropAt(open, 'c', 'a', bottom), { rowId: 'a1', position: 'before', move: { parentId: 'a', beforeId: 'a1' } });
+  });
+
+  test('below a branch the note keeps its level, sideways travel or the left edge changes it', () => {
+    const outer = { rowId: 'b', position: 'before', move: { parentId: null, beforeId: 'b' } };
+    const inner = { rowId: 'a2', position: 'after', move: { parentId: 'a' } };
+    assert.deepEqual(dropAt(open, 'c', 'a2', bottom), outer);
+    assert.deepEqual(dropAt(open, 'c', 'a2', { ...bottom, dx: 23 }), outer);
+    assert.deepEqual(dropAt(open, 'c', 'a2', { ...bottom, dx: 24 }), inner);
+    assert.deepEqual(dropAt(open, 'a1', 'a2', bottom), inner);
+    assert.deepEqual(dropAt(open, 'a1', 'a2', { ...bottom, dx: -24 }), outer);
+    assert.deepEqual(dropAt(open, 'a1', 'a2', { ...bottom, edge: true }), outer);
+  });
+
+  test('over its own row a note only changes level', () => {
+    for (const point of [top, middle, bottom]) {
+      assert.equal(dropAt(open, 'a2', 'a2', point)?.move, null);
+      assert.deepEqual(dropAt(open, 'a2', 'a2', { ...point, dx: -30 })?.move, { parentId: null, beforeId: 'b' });
+      assert.equal(dropAt(open, 'b', 'b', { ...point, dx: -30 })?.move, null);
+    }
+    assert.equal(dropAt(open, 'a1', 'a1', { ...middle, dx: -90 })?.move, null, 'siblings below hold the level');
+  });
+
+  test('the end of the tree can leave every branch', () => {
+    const tail: Snapshot = { ...open, notes: { ...open.notes, d: note('d', 'c', 0), e: note('e', 'd', 0) }, expanded: ['c', 'd'] };
+    assert.equal(dropAt(tail, 'e', 'e', middle)?.move, null);
+    assert.deepEqual(dropAt(tail, 'e', 'e', { ...middle, dx: -24 }), { rowId: 'd', position: 'after', move: { parentId: 'c' } });
+    assert.deepEqual(dropAt(tail, 'e', 'e', { ...middle, dx: -48 }), { rowId: 'c', position: 'after', move: { parentId: null } });
+  });
+
+  test('an unchanged place is allowed without a move, a cycle is refused', () => {
+    assert.equal(dropAt(open, 'b', 'c', top)?.move, null);
+    assert.equal(dropAt(open, 'a2', 'a', middle)?.move, null);
+    assert.equal(dropAt(open, 'a', 'a1x', bottom), null);
+    assert.equal(dropAt(open, 'gone', 'a', middle), null);
   });
 });
 
@@ -115,5 +173,16 @@ test('undo move preserves intervening content, no-op moves never announce succes
   const result = store.getSnapshot();
   assert.equal(result.notes.a.title, 'Edited after move');
   assert.deepEqual(children(result, null).map(n => n.id), ['a', 'b', 'c']);
+  await store.flush();
+});
+
+test('a move to the top level names the workspace when it has a name', async () => {
+  const { moveWithUndo } = await import('../src/ui/drop');
+  const store = await openStoreWith(s, memoryBackend());
+  const said: string[] = [];
+  const ui = { store, attempt: (run: () => void) => run(), toast: (message: string) => { said.push(message); } };
+  moveWithUndo({ ...ui, workspaceName: 'Дом' }, 'a1', { parentId: null });
+  moveWithUndo(ui, 'a2', { parentId: null });
+  assert.deepEqual(said, ['«a1» → Дом', '«a2» → Верхний уровень']);
   await store.flush();
 });

@@ -7,9 +7,9 @@ import { firstLine, fold } from '../../core/search';
 import PageIcon from '../../PageIcon';
 import { useSnapshot, useUi, type Ui } from '../context';
 import { IconButton, Tap } from '../primitives';
-import { color, untitled } from '../theme';
+import { themed, untitled, useTheme } from '../theme';
 import { head, pathLabel, plural, relativeTime, trashRoots } from '../tree';
-import { Dialog, dialogStyles } from './Dialog';
+import { Dialog, useDialogStyles } from './Dialog';
 
 const name = (note: Note) => head(note).title || untitled;
 
@@ -52,6 +52,9 @@ export function confirmPurge(ui: Ui, id: string) {
 
 export default function Trash() {
   const ui = useUi();
+  const { color, dark } = useTheme();
+  const styles = useStyles();
+  const dialogStyles = useDialogStyles();
   const [query, setQuery] = useState('');
   const snapshot = useSnapshot((s) => s);
   const { groups, deleted } = useMemo(() => ({
@@ -84,6 +87,7 @@ export default function Trash() {
           placeholder="Найти в корзине…"
           accessibilityLabel="Найти в корзине"
           placeholderTextColor={color.textFaint}
+          keyboardAppearance={dark ? 'dark' : 'light'}
           style={dialogStyles.input}
         />
       )}
@@ -109,7 +113,7 @@ export default function Trash() {
               <View style={styles.text}>
                 <Text numberOfLines={1} style={dialogStyles.rowTitle}>{name(item)}</Text>
                 <Text style={dialogStyles.rowMeta}>{from}</Text>
-                {!!excerpt && <Text numberOfLines={1} style={styles.excerpt}>{excerpt}</Text>}
+                {!!excerpt && <Text numberOfLines={1} style={[dialogStyles.rowMeta, styles.excerpt]}>{excerpt}</Text>}
                 <Text style={dialogStyles.rowMeta}>{relativeTime(item.deletedAt ?? 0)}</Text>
               </View>
               <IconButton label="Восстановить" size={ui.compact ? 40 : 32} onPress={() => restore(item)}>
@@ -129,9 +133,9 @@ export default function Trash() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color }) => StyleSheet.create({
   list: { flexGrow: 0, flexShrink: 1, paddingVertical: 4 },
   row: { paddingVertical: 8, paddingRight: 6 },
   text: { flex: 1, minWidth: 0, gap: 2 },
-  excerpt: { ...dialogStyles.rowMeta, color: color.textSoft },
-});
+  excerpt: { color: color.textSoft },
+}));

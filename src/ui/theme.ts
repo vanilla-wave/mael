@@ -1,6 +1,7 @@
+import { createContext, useContext } from 'react';
 import { Platform, type TextStyle, type ViewStyle } from 'react-native';
 
-export const color = {
+const light = {
   canvas: '#ffffff',
   sidebar: '#f7f7f6',
   hairline: '#ebebea',
@@ -19,7 +20,38 @@ export const color = {
   dangerSoft: '#fdeeed',
   scrim: 'rgba(24, 24, 22, 0.28)',
   chip: '#ffffff',
-} as const;
+  panel: '#ffffff',
+  outline: '#dededa',
+  primary: '#376ac6',
+  primaryHover: '#2f5db0',
+  destructive: '#c83a32',
+  destructiveHover: '#b1332b',
+  dangerText: '#922e1e',
+  dangerHover: '#fbdfdd',
+  notice: '#f4f6fa',
+  noticeText: '#3b526f',
+  onPrimary: '#ffffff',
+  dropInside: '#c9dcfa',
+  toast: '#2c2c2a',
+  toastText: '#f4f4f2',
+  toastAction: '#9dbcf2',
+  coverChip: 'rgba(255,255,255,0.94)',
+};
+export type Palette = typeof light;
+
+// Neutral surfaces keep illustrations and page icons in their original colours.
+const night: Palette = {
+  canvas: '#191919', sidebar: '#202020', panel: '#252525', chip: '#2b2b2b',
+  hairline: '#343434', divider: '#383838', outline: '#474747',
+  text: '#ededeb', textSoft: '#d5d5d2', textMuted: '#ababaa', textFaint: '#a5a5a3',
+  hover: '#2c2c2c', hoverMain: '#323232', pressed: '#3a3a39', selected: '#293b52',
+  brand: '#8bb4ff', star: '#f0b754', danger: '#ff9188', dangerSoft: '#402626',
+  scrim: 'rgba(0,0,0,0.52)', primary: '#376ac6', primaryHover: '#4275cf',
+  destructive: '#c83a32', destructiveHover: '#b1332b', dangerText: '#ffafa6', dangerHover: '#562b2a',
+  notice: '#202a36', noticeText: '#b8d3fa', onPrimary: '#ffffff', dropInside: '#314d70',
+  toast: '#393939', toastText: '#f5f5f4', toastAction: '#a8c9ff',
+  coverChip: 'rgba(32,32,32,0.95)',
+};
 
 export const font = {
   regular: 'Inter_400Regular',
@@ -48,7 +80,7 @@ export function web(style: Record<string, string | number>): ViewStyle & TextSty
   return (isWeb ? style : {}) as ViewStyle & TextStyle;
 }
 
-export const shadow: ViewStyle = Platform.select({
+const shadow: ViewStyle = Platform.select({
   web: { boxShadow: '0 0 0 1px rgba(15,15,15,0.05), 0 3px 6px rgba(15,15,15,0.08), 0 9px 24px rgba(15,15,15,0.14)' } as ViewStyle,
   default: {
     shadowColor: '#000',
@@ -59,11 +91,35 @@ export const shadow: ViewStyle = Platform.select({
   },
 });
 
-export const text = {
+const typography = (color: Palette) => ({
   body: { fontFamily: font.regular, fontSize: 14, color: color.text } as TextStyle,
   label: { fontFamily: font.medium, fontSize: 14, color: color.textSoft } as TextStyle,
   small: { fontFamily: font.regular, fontSize: 12.5, color: color.textMuted } as TextStyle,
   section: { fontFamily: font.semibold, fontSize: 12, color: color.textMuted, letterSpacing: 0.1 } as TextStyle,
-};
+});
+
+function themeFor(color: Palette, dark: boolean) {
+  return {
+    color, dark, text: typography(color),
+    shadow: dark && isWeb
+      ? web({ boxShadow: '0 0 0 1px #424242, 0 6px 24px rgba(0,0,0,.45)' })
+      : shadow,
+  };
+}
+
+export const themes = { light: themeFor(light, false), dark: themeFor(night, true) };
+export type Theme = typeof themes.light;
+export const ThemeContext = createContext<Theme>(themes.light);
+export const useTheme = () => useContext(ThemeContext);
+
+/** Build each sheet only once per colour scheme, including for virtualized rows. */
+export function themed<T>(create: (theme: Theme) => T) {
+  let day: T | undefined;
+  let evening: T | undefined;
+  return function useStyles() {
+    const theme = useTheme();
+    return theme.dark ? (evening ??= create(theme)) : (day ??= create(theme));
+  };
+}
 
 export const untitled = 'Без названия';

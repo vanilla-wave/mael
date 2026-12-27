@@ -5,10 +5,12 @@ import { serializeDoc } from '../editor/model';
 import { useSnapshot, useUi } from './context';
 import { Button, IconButton } from './primitives';
 import { Dialog } from './overlays/Dialog';
-import { color, desktop, font, isWeb, text } from './theme';
+import { desktop, font, isWeb, themed, useTheme } from './theme';
 
 export function PageNotice() {
   const ui = useUi();
+  const { color } = useTheme();
+  const styles = useStyles();
   const [example, setExample] = useState(() => ui.store.isFirstLaunch() ? ui.store.getSnapshot().selectedId : null);
   const id = useSnapshot(s => s.selectedId);
   const conflict = useSnapshot(s => s.selectedId ? s.notes[s.selectedId]?.conflictOf : null);
@@ -31,6 +33,8 @@ export function PageNotice() {
 
 export function Versions({ id }: { id: string }) {
   const ui = useUi();
+  const { text } = useTheme();
+  const styles = useStyles();
   const copy = useSnapshot(s => s.notes[id]);
   const original = useSnapshot(s => copy?.conflictOf ? s.notes[copy.conflictOf] : null);
   return (
@@ -54,10 +58,10 @@ export function Versions({ id }: { id: string }) {
   );
 }
 
-const styles = StyleSheet.create({
-  notice: { backgroundColor: '#f4f6fa', paddingHorizontal: 12, paddingVertical: 5, gap: 6, flexDirection: 'row', alignItems: 'center' },
-  label: { flex: 1, ...text.small, color: '#3b526f', lineHeight: 18 },
+const useStyles = themed(({ color, text }) => StyleSheet.create({
+  notice: { backgroundColor: color.notice, paddingHorizontal: 12, paddingVertical: 5, gap: 6, flexDirection: 'row', alignItems: 'center' },
+  label: { flex: 1, ...text.small, color: color.noticeText, lineHeight: 18 },
   comparison: { padding: 20, paddingTop: 4, gap: 12 },
   heading: { ...text.label, fontFamily: font.semibold, marginTop: 6 },
   doc: { ...text.body, padding: 12, borderRadius: 6, backgroundColor: color.sidebar, lineHeight: 22 },
-});
+}));

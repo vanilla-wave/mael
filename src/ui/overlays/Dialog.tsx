@@ -5,7 +5,7 @@ import { X } from '../../icons';
 import { useDialogLayer } from './useDialogLayer';
 import { useUi, type MenuItem, type Rect } from '../context';
 import { Button, IconButton, Tap } from '../primitives';
-import { color, font, isWeb, shadow, text, web } from '../theme';
+import { font, isWeb, themed, useTheme, web } from '../theme';
 
 function useFadeIn() {
   const opacity = useRef(new Animated.Value(0)).current;
@@ -47,6 +47,8 @@ type DialogProps = {
 /** Modal shell: centered card on desktop, bottom sheet (or full top sheet) on phones. */
 export function Dialog({ title, titleLabel, width = 480, placement = 'center', children, footer }: DialogProps) {
   const ui = useUi();
+  const { color } = useTheme();
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   const { height } = useWindowDimensions();
   const top = useViewportTop();
@@ -108,6 +110,7 @@ const MENU_WIDTH = 272;
 
 export function Menu({ anchor, items }: { anchor: Rect | null; items: (MenuItem | 'divider')[] }) {
   const ui = useUi();
+  const styles = useStyles();
 
   const run = (item: MenuItem) => {
     ui.close();
@@ -131,6 +134,7 @@ export function Menu({ anchor, items }: { anchor: Rect | null; items: (MenuItem 
 
 function FloatingMenu({ anchor, items, run }: { anchor: Rect; items: (MenuItem | 'divider')[]; run: (item: MenuItem) => void }) {
   const ui = useUi();
+  const styles = useStyles();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const opacity = useFadeIn();
@@ -154,6 +158,8 @@ function FloatingMenu({ anchor, items, run }: { anchor: Rect; items: (MenuItem |
 }
 
 function MenuRow({ item, onPress, tall }: { item: MenuItem; onPress: () => void; tall?: boolean }) {
+  const { color } = useTheme();
+  const styles = useStyles();
   const Icon = item.icon;
   const tint = item.destructive ? color.danger : color.textSoft;
   return (
@@ -169,7 +175,7 @@ function MenuRow({ item, onPress, tall }: { item: MenuItem; onPress: () => void;
       ]}
     >
       {Icon && <Icon size={tall ? 18 : 16} color={tint} strokeWidth={1.8} />}
-      <Text style={[styles.menuLabel, tall && { fontSize: 15.5 }, { color: item.destructive ? color.danger : color.text }]} numberOfLines={1}>
+      <Text style={[styles.menuLabel, tall && { fontSize: 15.5 }, { color: item.destructive ? color.dangerText : color.text }]} numberOfLines={1}>
         {item.label}
       </Text>
       {item.hint && isWeb && <Text style={styles.menuHint}>{item.hint}</Text>}
@@ -181,6 +187,7 @@ export function Confirm({
   title, message, confirmLabel, destructive, onConfirm,
 }: { title: string; message: string; confirmLabel: string; destructive?: boolean; onConfirm: () => void }) {
   const ui = useUi();
+  const styles = useStyles();
   const { width } = useWindowDimensions();
   const stacked = width < 390;
   const actionStyle = ui.compact && [styles.touchAction, !stacked && styles.flex];
@@ -188,7 +195,7 @@ export function Confirm({
     <Dialog titleLabel={title} width={420}>
       <ScrollView style={styles.sheetMenu} contentContainerStyle={styles.confirm}>
         <Text style={styles.confirmTitle} numberOfLines={3}>{title}</Text>
-        <Text style={[text.body, { color: color.textSoft, lineHeight: 20 }]}>{message}</Text>
+        <Text style={styles.confirmMessage}>{message}</Text>
         <View style={[styles.confirmActions, stacked && { flexDirection: 'column' }]}>
           <Button label="Отмена" onPress={ui.close} style={actionStyle} />
           <Button
@@ -206,7 +213,7 @@ export function Confirm({
   );
 }
 
-export const dialogStyles = StyleSheet.create({
+export const useDialogStyles = themed(({ color, text }) => StyleSheet.create({
   input: {
     fontFamily: font.regular,
     fontSize: 15,
@@ -215,7 +222,7 @@ export const dialogStyles = StyleSheet.create({
     paddingHorizontal: 16,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: color.hairline,
-    ...web({ outlineStyle: 'none' }),
+    ...web({ outlineStyle: 'none', caretColor: color.brand }),
   },
   emptyText: { ...text.small, textAlign: 'center', paddingVertical: 28 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 38, paddingHorizontal: 12, marginHorizontal: 6, borderRadius: 6 },
@@ -225,13 +232,13 @@ export const dialogStyles = StyleSheet.create({
     ...text.small, fontSize: 12, paddingHorizontal: 16, paddingVertical: 9,
     borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.hairline,
   },
-});
+}));
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color, text, shadow }) => StyleSheet.create({
   flex: { flex: 1 },
   layer: { zIndex: 50 },
   scrim: { backgroundColor: color.scrim },
-  card: { flexShrink: 1, backgroundColor: color.canvas, borderRadius: 12, overflow: 'hidden', ...shadow },
+  card: { flexShrink: 1, backgroundColor: color.panel, borderRadius: 12, overflow: 'hidden', ...shadow },
   sheet: { width: '100%', borderBottomLeftRadius: 0, borderBottomRightRadius: 0, borderTopLeftRadius: 16, borderTopRightRadius: 16 },
   sheetMenu: { flexGrow: 0 },
   titleRow: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, height: 48 },
@@ -243,6 +250,7 @@ const styles = StyleSheet.create({
   divider: { height: StyleSheet.hairlineWidth, backgroundColor: color.hairline, marginVertical: 4, marginHorizontal: 10 },
   confirm: { padding: 20, gap: 10 },
   confirmTitle: { fontFamily: font.semibold, fontSize: 16, color: color.text },
+  confirmMessage: { ...text.body, color: color.textSoft, lineHeight: 20 },
   touchAction: { minHeight: 44 },
   confirmActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 12 },
-});
+}));

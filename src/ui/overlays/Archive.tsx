@@ -4,13 +4,15 @@ import { exportArchive, parseArchive } from '../../core/archive';
 import { chooseBackup, saveBackup } from '../archiveFiles';
 import { useSnapshot, useUi } from '../context';
 import { Button } from '../primitives';
-import { color, desktop, font, isWeb, text } from '../theme';
+import { desktop, font, isWeb, themed, useTheme } from '../theme';
 import { plural } from '../tree';
 import { useOffline } from '../useOffline';
 import { Dialog } from './Dialog';
 
 export default function Archive() {
   const ui = useUi();
+  const { text } = useTheme();
+  const styles = useStyles();
   const offline = useOffline();
   const [error, setError] = useState('');
   const [partial, setPartial] = useState(false);
@@ -111,11 +113,11 @@ export default function Archive() {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color, text }) => StyleSheet.create({
   body: { paddingHorizontal: 20, paddingBottom: 20, gap: 12 },
   section: { gap: 9, paddingTop: 14, borderTopWidth: 1, borderTopColor: color.hairline },
   heading: { fontFamily: font.semibold, color: color.text, fontSize: 16 },
   hint: { ...text.small, lineHeight: 19, fontSize: 13.5, color: color.textSoft },
-  error: { ...text.small, color: '#922e1e' },
+  error: { ...text.small, color: color.dangerText },
   button: { minHeight: 42 },
-});
+}));

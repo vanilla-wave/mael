@@ -1,6 +1,6 @@
 import type { Ui } from './context';
-import { head, pathLabel, revealNote } from './tree';
-import { children, isWithin, parentOf, type Snapshot } from '../core';
+import { head, pathLabel, revealNote, sidebarItems, type SidebarItem } from './tree';
+import { ancestors, children, isWithin, parentOf, type Snapshot } from '../core';
 
 export type DropPosition = 'before' | 'after' | 'inside';
 /** Arguments for Store.move: the new parent and the sibling to land before (end when absent). */
@@ -29,17 +29,81 @@ export function resolveDrop(s: Snapshot, dragId: string, targetId: string, posit
   return beforeId === undefined ? { parentId } : { parentId, beforeId };
 }
 
-/** Drop under the pointer at `y` px from the top of a `height` px row, or null when nothing would change. */
+/** Horizontal travel that changes the level by one; wide enough to ignore the drift of a vertical drag. */
+export const LEVEL_STEP = 24;
+
+export type DropPoint = {
+  /** Distance from the top of the row, and the row's height. */
+  y: number;
+  height: number;
+  /** Horizontal travel since the drag started. */
+  dx?: number;
+  /** The pointer is at the left edge of the tree: take the outermost level available. */
+  edge?: boolean;
+};
+/** `rowId` and `position` say where to draw the marker; `move` is null when the note is already there. */
+export type Drop = { rowId: string; position: DropPosition; move: DropMove | null };
+
+type TreeRow = Extract<SidebarItem, { kind: 'row' }>;
+
+// Sidebar rows are already a contiguous traversal. Index a visible tree once,
+// not once for every dragover event as the pointer crosses an expanded branch.
+const visibleTrees = new WeakMap<SidebarItem[], { rows: TreeRow[]; index: Map<string, number> }>();
+function visibleTree(snapshot: Snapshot) {
+  const items = sidebarItems(snapshot);
+  let tree = visibleTrees.get(items);
+  if (!tree) {
+    const rows = items.filter((item): item is TreeRow => item.kind === 'row' && item.key.startsWith('t:'));
+    tree = { rows, index: new Map(rows.map((row, i) => [row.id, i])) };
+    visibleTrees.set(items, tree);
+  }
+  return tree;
+}
+
+/**
+ * Drop for a pointer over the row of `targetId`, or null when it is not allowed (cycles, dead notes).
+ * The lower edge of a row and the upper edge of the next one are the same gap and give the same result.
+ * Below the last note of a branch a gap fits several levels: the dragged note keeps its own level where
+ * it can, and moving the pointer sideways picks another. Over its own row a note can only change level.
+ */
 export function dropAt(
-  s: Snapshot, dragId: string, targetId: string, y: number, height: number,
-): { position: DropPosition; move: DropMove } | null {
-  const position = zoneAt(y, height);
-  const move = resolveDrop(s, dragId, targetId, position);
-  return move ? { position, move } : null;
+  s: Snapshot, dragId: string, targetId: string, { y, height, dx = 0, edge = false }: DropPoint,
+): Drop | null {
+  const self = dragId === targetId;
+  if (!live(s, dragId) || !live(s, targetId) || (!self && isWithin(s, targetId, dragId))) return null;
+  const zone = zoneAt(y, height);
+  const at = (rowId: string, position: DropPosition): Drop =>
+    ({ rowId, position, move: resolveDrop(s, dragId, rowId, position) });
+  if (!self && zone === 'inside') return at(targetId, zone);
+
+  const { rows, index } = visibleTree(s);
+  const target = index.get(targetId);
+  if (target === undefined) return null;
+  const gap = target + (!self && zone === 'after' ? 1 : 0);
+  const own = index.get(dragId);
+  const end = own === undefined ? -1 : own + 1 + rows[own].span;
+  // Both ends of the lifted subtree form the same gap in the remaining tree.
+  const home = own !== undefined && (gap === own || gap === end);
+  const above = rows[(home ? own : gap) - 1];
+  const below = rows[home ? end : gap];
+  const min = below?.depth ?? 0;
+  const level = own === undefined ? ancestors(s, dragId).length : rows[own].depth;
+  // At home an only child has its parent above, one level up.
+  const max = Math.max(min, above?.depth ?? 0, home ? level : 0);
+  const wanted = level + Math.trunc(dx / LEVEL_STEP);
+  const depth = edge ? min : Math.min(max, Math.max(min, wanted));
+  if (home && depth === level) return { rowId: dragId, position: 'inside', move: null };
+  if (below && depth === below.depth) return at(below.id, 'before');
+  if (!above) return null;
+  let anchor = above.id;
+  for (let d = above.depth; d > depth; d--) anchor = parentOf(s, anchor)!;
+  return at(anchor, 'after');
 }
 
 /** Capture sibling references, not a stale note snapshot. Undo must not discard intervening edits. */
-export function moveWithUndo(ui: Pick<Ui, 'store' | 'attempt' | 'toast'>, id: string, { parentId, beforeId }: DropMove) {
+export function moveWithUndo(
+  ui: Pick<Ui, 'store' | 'attempt' | 'toast'> & { workspaceName?: string }, id: string, { parentId, beforeId }: DropMove,
+) {
   const { store } = ui;
   const previous = store.getSnapshot();
   const canPlace = (s: Snapshot, parent: string | null, before?: string) =>
@@ -58,7 +122,7 @@ export function moveWithUndo(ui: Pick<Ui, 'store' | 'attempt' | 'toast'>, id: st
     const after = store.getSnapshot();
     if (after === previous) return;
     revealNote(store, id);
-    const path = pathLabel(after, id, 'Без названия') || 'Верхний уровень';
+    const path = pathLabel(after, id, 'Без названия') || ui.workspaceName || 'Верхний уровень';
     const name = head(after.notes[id]).title || 'Без названия';
     ui.toast(`«${name}» → ${path}`, {
       label: 'Отменить',

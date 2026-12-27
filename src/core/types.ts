@@ -53,7 +53,8 @@ export type Store = {
   keepBoth(id: string): void;
   /** Only used before a WebView/tab closes, when asynchronous writes may be cut short. */
   prepareClose(): boolean;
-  select(id: string): void;
+  /** null opens the workspace root. */
+  select(id: string | null): void;
   /** Expands or collapses a note in the tree. */
   toggle(id: string): void;
   /** Moves a note under `parentId`, before sibling `beforeId` (end when absent). Refuses cycles. */

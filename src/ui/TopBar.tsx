@@ -1,12 +1,12 @@
 import { useOffline } from './useOffline';
 import { Fragment, memo, useMemo, useRef } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
-import { Check, ChevronLeft, ChevronRight, CloudOff, Ellipsis, LoaderCircle, Menu, PanelLeft, Star } from '../icons';
+import { StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Check, House, ChevronLeft, ChevronRight, CloudOff, Ellipsis, LoaderCircle, Menu, PanelLeft, Star } from '../icons';
 import { ancestors } from '../core';
 import PageIcon from '../PageIcon';
 import { useNavigationSnapshot, useSaveStatus, useUi } from './context';
 import { IconButton, Tap } from './primitives';
-import { color, font, metrics, untitled, web } from './theme';
+import { themed, useTheme, font, metrics, untitled, web } from './theme';
 import { head, isLive, type NoteHead } from './tree';
 
 type Props = {
@@ -22,8 +22,12 @@ type Props = {
 const NONE: NoteHead[] = [];
 
 export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, canForward, onBack, onForward, insetTop }: Props) {
+  const styles = useStyles();
+  const { color } = useTheme();
   const ui = useUi();
   const s = useNavigationSnapshot();
+  const { width } = useWindowDimensions();
+  const narrow = !ui.compact && width - (sidebarHidden ? 0 : metrics.sidebar) < 730;
   const crumbs = useMemo(() => {
     const id = s.selectedId;
     return isLive(s, id) ? [...ancestors(s, id), s.notes[id]].map(head) : NONE;
@@ -38,14 +42,17 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
     more.current.measureInWindow((x, y, width, height) => ui.noteMenu(current.id, { x, y, width, height }, 'page'));
   };
 
+  const root = () => ui.selectNote(null);
   const showPath = () => ui.open({
     type: 'menu', anchor: null,
-    items: crumbs.map((crumb, index) => ({
+    items: [{ label: ui.workspaceName, icon: House, run: root }, ...crumbs.map((crumb, index) => ({
       label: (index + 1) + '. ' + (crumb.title || untitled),
       run: () => ui.selectNote(crumb.id),
-    })),
+    }))],
   });
-  const visible = ui.compact ? crumbs.slice(-1) : crumbs.length > 4 ? [crumbs[0], null, ...crumbs.slice(-2)] : crumbs;
+  const visible = ui.compact ? crumbs.slice(-1)
+    : narrow && crumbs.length > 2 ? [null, ...crumbs.slice(-2)]
+    : crumbs.length > 4 ? [crumbs[0], null, ...crumbs.slice(-2)] : crumbs;
 
   return (
     <View style={[styles.bar, { paddingTop: insetTop, height: metrics.topBar + insetTop }]}>
@@ -68,11 +75,18 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
       )}
 
       <View style={styles.crumbs}>
+        {(!ui.compact || !current) && (
+          <Tap accessibilityRole="link" accessibilityLabel={'Пространство «' + ui.workspaceName + '»'}
+            onPress={root} style={({hovered}) => [styles.crumb, styles.rootCrumb, hovered && { backgroundColor: color.hoverMain }]}>
+            <House size={15} color={color.textMuted} strokeWidth={1.8} style={{flexShrink:0}} />
+            {(!narrow || !current) && <Text numberOfLines={1} style={[styles.crumbText, !current && styles.crumbLast]}>{ui.workspaceName}</Text>}
+          </Tap>
+        )}
         {visible.map((crumb, i) => (
           <Fragment key={crumb ? crumb.id : 'gap'}>
-            {i > 0 && <Text style={styles.slash}>/</Text>}
+            {(i > 0 || !ui.compact) && <Text style={styles.slash}>/</Text>}
             {crumb ? (
-              <Crumb crumb={crumb} last={crumb === current} onPress={crumb === current && crumbs.length > 1 ? showPath : () => ui.selectNote(crumb.id)} />
+              <Crumb crumb={crumb} last={crumb === current} onPress={crumb === current ? showPath : () => ui.selectNote(crumb.id)} />
             ) : (
               <Tap accessibilityRole="button" accessibilityLabel="Показать весь путь" onPress={showPath}>
                 <Text style={styles.gap}>…</Text>
@@ -82,6 +96,14 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
         ))}
       </View>
 
+      {!current && (
+        <View style={styles.right}>
+          <SaveState compact={ui.compact} />
+          <IconButton label="Настройки рабочего пространства" onPress={() => ui.open({type:'settings'})}>
+            <Ellipsis size={19} color={color.textSoft} strokeWidth={1.9} />
+          </IconButton>
+        </View>
+      )}
       {current && (
         <View style={styles.right}>
           <SaveState compact={ui.compact} />
@@ -99,6 +121,8 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
 });
 
 function Crumb({ crumb, last, onPress }: { crumb: NoteHead; last: boolean; onPress: () => void }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   return (
     <Tap
       accessibilityRole="link"
@@ -114,6 +138,8 @@ function Crumb({ crumb, last, onPress }: { crumb: NoteHead; last: boolean; onPre
 }
 
 function SaveState({ compact }: { compact: boolean }) {
+  const styles = useStyles();
+  const { color } = useTheme();
   const ui = useUi();
   const status = useSaveStatus();
   const offline = useOffline();
@@ -123,7 +149,7 @@ function SaveState({ compact }: { compact: boolean }) {
         accessibilityRole="button"
         accessibilityLabel="Не сохранено. Повторить"
         onPress={() => ui.store.retry()}
-        style={({ hovered }) => [styles.status, styles.statusError, hovered && { backgroundColor: '#fbdfdd' }]}
+        style={({ hovered }) => [styles.status, styles.statusError, hovered && { backgroundColor: color.dangerHover }]}
       >
         <CloudOff size={14} color={color.danger} strokeWidth={2} />
         <Text style={[styles.statusText, { color: color.danger }]}>{compact ? 'Повторить' : 'Не сохранено · Повторить'}</Text>
@@ -146,7 +172,7 @@ function SaveState({ compact }: { compact: boolean }) {
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = themed(({ color }) => StyleSheet.create({
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -157,6 +183,7 @@ const styles = StyleSheet.create({
   },
   crumbs: { flex: 1, flexDirection: 'row', alignItems: 'center', minWidth: 0, marginLeft: 6, overflow: 'hidden' },
   crumb: { flexDirection: 'row', alignItems: 'center', gap: 5, height: 26, paddingHorizontal: 6, borderRadius: 5, minWidth: 0 },
+  rootCrumb: { maxWidth: 168, minWidth: 28, flexShrink: 4 },
   crumbText: { fontFamily: font.regular, fontSize: 14, color: color.textSoft, flexShrink: 1 },
   crumbLast: { color: color.text, fontFamily: font.medium },
   slash: { fontFamily: font.regular, fontSize: 14, color: color.textFaint, marginHorizontal: 1 },
@@ -165,4 +192,4 @@ const styles = StyleSheet.create({
   status: { flexDirection: 'row', alignItems: 'center', gap: 5, height: 26, paddingHorizontal: 6, borderRadius: 6, marginRight: 2 },
   statusError: { backgroundColor: color.dangerSoft },
   statusText: { fontFamily: font.regular, fontSize: 13, color: color.textFaint },
-});
+}));

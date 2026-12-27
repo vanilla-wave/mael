@@ -33,8 +33,8 @@ export function parentIdOf(s: Snapshot, id: string): string | null {
 }
 
 // Reopening the current page may leave both selection and expansion unchanged.
-const revealListeners = new WeakMap<Store, () => void>();
-export function onReveal(store: Store, callback: () => void) {
+const revealListeners = new WeakMap<Store, (id: string) => void>();
+export function onReveal(store: Store, callback: (id: string) => void) {
   revealListeners.set(store, callback);
   return () => { if (revealListeners.get(store) === callback) revealListeners.delete(store); };
 }
@@ -47,7 +47,7 @@ export function revealNote(store: Store, id: string) {
   for (const parent of ancestors(s, id)) {
     if (!expanded.has(parent.id)) store.toggle(parent.id);
   }
-  if (id === s.selectedId) revealListeners.get(store)?.();
+  revealListeners.get(store)?.(id);
 }
 
 export function favoriteNotes(s: Snapshot): Note[] {
