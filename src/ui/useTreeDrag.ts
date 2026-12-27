@@ -49,7 +49,7 @@ export default function useTreeDrag(id: string, enabled: boolean, store: Store):
       setPosition(null);
       const from = dragging;
       const drop = ours(e) ? target(e) : null;
-      if (!drop || from === null) return;
+      if (!drop || from === null || e.dataTransfer?.getData(MIME) !== from) return;
       e.preventDefault();
       dragging = null;
       store.move(from, drop.move.parentId, drop.move.beforeId);
@@ -68,5 +68,5 @@ export default function useTreeDrag(id: string, enabled: boolean, store: Store):
   }, [node, id, enabled, store]);
 
   // On web the ref receives the row's DOM element.
-  return { ref: setNode as unknown as React.Ref<View>, position };
+  return { ref: enabled ? setNode as unknown as React.Ref<View> : null, position };
 }

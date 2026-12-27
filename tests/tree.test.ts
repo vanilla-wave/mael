@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Note, Snapshot } from '../src/core';
-import { liveDescendants, moveTargets, plural, sidebarItems, snippet, trashRoots } from '../src/ui/tree';
+import { liveDescendants, moveTargets, plural, revealNote, sidebarData, sidebarItems, snippet, trashRoots } from '../src/ui/tree';
 
 function note(id: string, parentId: string | null, order: number, extra: Partial<Note> = {}): Note {
   return {
@@ -76,5 +76,35 @@ test('typing leaves the tree intact, edits to its labels invalidate it', async (
   assert.equal(sidebarItems(store.getSnapshot()),original);
   store.update('a',{title:'Заголовок'});
   assert.notEqual(sidebarItems(store.getSnapshot()),original);
+  await store.flush();
+});
+
+test('sidebar cache follows selection, expansion, icon, favorites, moves, restore and purge', async () => {
+  const { openStoreWith, memoryBackend } = await import('../src/core');
+  const store = await openStoreWith(snap([note('a', null, 0), note('b', null, 1), note('c', 'a', 0)]), memoryBackend());
+  const data = () => sidebarData(store.getSnapshot());
+  const original = data();
+  store.update('a', { cover: 'forest' });
+  assert.equal(data(), original);
+  store.select('c');
+  revealNote(store, 'c');
+  store.update('c', { icon: 'Кофе', favorite: true });
+  assert.deepEqual(rows(store.getSnapshot()), ['header', 'f:c@0', 'header', 't:a@0', 't:c@1', 't:b@0']);
+  const both = data().rows.filter(row => row.kind === 'row' && row.id === 'c');
+  assert.ok(both.every(row => row.kind === 'row' && row.selected && row.icon === 'Кофе'));
+  store.toggle('a');
+  assert.deepEqual(rows(store.getSnapshot()), ['header', 'f:c@0', 'header', 't:a@0', 't:b@0']);
+  store.move('c', 'b');
+  assert.deepEqual(rows(store.getSnapshot()), ['header', 'f:c@0', 'header', 't:a@0', 't:b@0', 't:c@1']);
+  store.trash('b');
+  assert.equal(data().trashCount, 1);
+  assert.deepEqual(rows(store.getSnapshot()), ['header', 't:a@0']);
+  store.restore('b');
+  assert.equal(data().trashCount, 0);
+  assert.ok(rows(store.getSnapshot()).includes('t:c@1'));
+  store.trash('b');
+  store.purge('b');
+  assert.equal(data().trashCount, 0);
+  assert.deepEqual(rows(store.getSnapshot()), ['header', 't:a@0']);
   await store.flush();
 });

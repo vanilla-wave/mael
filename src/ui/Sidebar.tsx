@@ -3,7 +3,7 @@ import { FlatList, Platform, StyleSheet, Text, View, type ListRenderItem } from 
 import { ChevronDown, ChevronRight, ChevronsLeft, Ellipsis, Plus, Search, SquarePen, Trash } from '../icons';
 import PageIcon from '../PageIcon';
 import useTreeDrag from './useTreeDrag';
-import { useSnapshot, useUi } from './context';
+import { shallowEqual, useNavigationSnapshot, useUi } from './context';
 import { BrandMark, IconButton, Kbd, Tap } from './primitives';
 import { color, font, isWeb, metrics, modKey, text, untitled, web } from './theme';
 import { sidebarData, type SidebarItem } from './tree';
@@ -17,7 +17,7 @@ type SidebarProps = { width: number; onCollapse: () => void; insetTop?: number; 
 
 export default memo(function Sidebar({ width, onCollapse, insetTop = 0, insetBottom = 0 }: SidebarProps) {
   const ui = useUi();
-  const { rows: items, trashCount } = useSnapshot(sidebarData);
+  const { rows: items, trashCount } = sidebarData(useNavigationSnapshot(true));
   const rowHeight = ui.compact ? 40 : metrics.row;
 
   const offsets = useMemo(() => {
@@ -222,7 +222,7 @@ const Row = memo(function Row({ item, height, nested }: { item: RowItem; height:
       }}
     </Tap>
   );
-});
+}, (a, b) => a.height === b.height && a.nested === b.nested && shallowEqual(a.item, b.item));
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },

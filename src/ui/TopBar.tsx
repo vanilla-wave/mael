@@ -1,9 +1,9 @@
-import { Fragment, memo, useRef } from 'react';
+import { Fragment, memo, useMemo, useRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Check, ChevronLeft, ChevronRight, CloudOff, Ellipsis, LoaderCircle, Menu, PanelLeft, Star } from '../icons';
 import { ancestors } from '../core';
 import PageIcon from '../PageIcon';
-import { listEqual, useSaveStatus, useSnapshot, useUi } from './context';
+import { useNavigationSnapshot, useSaveStatus, useUi } from './context';
 import { IconButton, Tap } from './primitives';
 import { color, font, metrics, untitled, web } from './theme';
 import { head, isLive, type NoteHead } from './tree';
@@ -22,11 +22,12 @@ const NONE: NoteHead[] = [];
 
 export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, canForward, onBack, onForward, insetTop }: Props) {
   const ui = useUi();
-  const crumbs = useSnapshot((s) => {
+  const s = useNavigationSnapshot();
+  const crumbs = useMemo(() => {
     const id = s.selectedId;
     return isLive(s, id) ? [...ancestors(s, id), s.notes[id]].map(head) : NONE;
-  }, listEqual);
-  const favorite = useSnapshot((s) => isLive(s, s.selectedId) && s.notes[s.selectedId].favorite);
+  }, [s]);
+  const favorite = isLive(s, s.selectedId) && s.notes[s.selectedId].favorite;
   const more = useRef<View>(null);
   const current = crumbs.at(-1);
 

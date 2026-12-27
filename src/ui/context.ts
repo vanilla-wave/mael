@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore } from 'react';
-import type { Snapshot, Store } from '../core';
+import { navigationKey, type Snapshot, type Store } from '../core';
 
 export type Rect = { x: number; y: number; width: number; height: number };
 
@@ -73,6 +73,17 @@ export function useStoreSelector<T>(store: Store, selector: (snapshot: Snapshot)
 
 export function useSnapshot<T>(selector: (snapshot: Snapshot) => T, equal?: (a: T, b: T) => boolean): T {
   return useStoreSelector(useUi().store, selector, equal);
+}
+
+/**
+ * For navigation metadata only. Body edits can reuse the previous snapshot.
+ * Traverse the tree in render, once after a batch of ancestor toggles, instead
+ * of traversing it in the subscription on every individual store notification.
+ */
+export function useNavigationSnapshot(includeExpansion = false) {
+  return useSnapshot((s) => s, (a, b) =>
+    a.selectedId === b.selectedId && (!includeExpansion || a.expanded === b.expanded) &&
+    navigationKey(a.notes) === navigationKey(b.notes));
 }
 
 export function useSaveStatus() {

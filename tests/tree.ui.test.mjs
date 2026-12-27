@@ -82,3 +82,41 @@ test('trash filter stays editable when a restore reduces the number of rows', as
   await button('Открыть').click();
   await button('Восстановить').first().waitFor({ state: 'hidden' });
 });
+
+test('creating from a favorite and moving into a hidden branch reveal the new path', async t => {
+  const { page, title, button, menu } = await open(t);
+  const collapse = name => button(name).getByRole('button', { name: 'Свернуть' }).click();
+  await collapse('Путешествия');
+  assert.equal(await title.inputValue(), 'Поездка в Японию');
+  const favorite = button('Поездка в Японию');
+  await favorite.hover();
+  await favorite.getByRole('button', { name: 'Добавить вложенную заметку' }).click();
+  await title.fill('Из избранного');
+  await button('Из избранного').waitFor();
+  await collapse('Проекты');
+  await menu('Переместить в…');
+  await page.getByPlaceholder('Найти страницу…').fill('Фотоальбом');
+  await page.getByText('Фотоальбом', { exact: true }).click();
+  await button('Из избранного').waitFor();
+  await page.getByRole('link', { name: 'Фотоальбом' }).waitFor();
+  await collapse('Фотоальбом');
+  assert.equal(await button('Из избранного').count(), 0);
+  assert.equal(await title.inputValue(), 'Из избранного');
+});
+
+test('drag edges reorder, dropping on a descendant leaves the branch intact', async t => {
+  const { page, title, button } = await open(t);
+  const order = () => page.locator('[draggable=true]').evaluateAll(rows => rows.map(row => row.getAttribute('aria-label')));
+  const original = await order();
+  await button('Путешествия').dragTo(button('Список вещей'));
+  assert.deepEqual(await order(), original);
+  const source = button('Дневник');
+  const target = button('Идеи');
+  await source.dragTo(target, { targetPosition: { x: 65, y: 2 } });
+  const before = await order();
+  assert.equal(before[before.indexOf('Идеи') - 1], 'Дневник');
+  await source.dragTo(target, { targetPosition: { x: 65, y: 32 } });
+  const after = await order();
+  assert.equal(after[after.indexOf('Идеи') + 1], 'Дневник');
+  assert.equal(await title.inputValue(), 'Поездка в Японию');
+});

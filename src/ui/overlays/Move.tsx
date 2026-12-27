@@ -1,12 +1,12 @@
 import { useMemo, useState } from 'react';
 import { FlatList, StyleSheet, Text, TextInput, View } from 'react-native';
 import { ArrowLeft, Check, CornerDownRight, House } from '../../icons';
-import { children } from '../../core';
+import { children, isWithin } from '../../core';
 import PageIcon from '../../PageIcon';
 import { useUi } from '../context';
 import { IconButton, Tap } from '../primitives';
 import { color, font, untitled } from '../theme';
-import { liveDescendants, moveTargets, parentIdOf, type NoteHead } from '../tree';
+import { isLive, moveTargets, parentIdOf, revealNote, type NoteHead } from '../tree';
 import { Dialog, dialogStyles } from './Dialog';
 
 type Target = { id: string | null; title: string; icon: string; depth: number };
@@ -21,25 +21,30 @@ export default function Move({ id }: { id: string }) {
   const [query, setQuery] = useState('');
   const [parent, setParent] = useState<Target | null>(null);
 
+  const allTargets = useMemo(() => moveTargets(snapshot, id), [snapshot, id]);
   const targets = useMemo<Target[]>(() => {
-    const all = moveTargets(snapshot, id);
     const q = query.trim().toLowerCase();
-    if (!q) return [ROOT, ...all];
-    return all.filter((t) => (t.title || untitled).toLowerCase().includes(q)).map((t) => ({ ...t, depth: 0 }));
-  }, [snapshot, id, query]);
+    if (!q) return [ROOT, ...allTargets];
+    return allTargets.filter((t) => (t.title || untitled).toLowerCase().includes(q)).map((t) => ({ ...t, depth: 0 }));
+  }, [allTargets, query]);
 
   if (!note) return null;
   const name = note.title || untitled;
 
   const move = (parentId: string | null, beforeId?: string) => {
     ui.close();
-    if (parentId !== null && (parentId === id || liveDescendants(snapshot, id).has(parentId))) {
+    const latest = ui.store.getSnapshot();
+    if (!isLive(latest, id) || (parentId !== null && !isLive(latest, parentId))) {
+      ui.toast('Не удалось переместить заметку');
+      return;
+    }
+    if (parentId !== null && isWithin(latest, parentId, id)) {
       ui.toast('Нельзя переместить заметку внутрь самой себя');
       return;
     }
     ui.attempt(() => {
       ui.store.move(id, parentId, beforeId);
-      if (parentId && !ui.store.getSnapshot().expanded.includes(parentId)) ui.store.toggle(parentId);
+      revealNote(ui.store, id);
       ui.toast('Заметка перемещена');
     }, 'Не удалось переместить заметку');
   };
@@ -54,9 +59,9 @@ export default function Move({ id }: { id: string }) {
     const siblings = children(snapshot, parent.id).filter((n) => n.id !== id);
     const all = children(snapshot, parent.id);
     const at = all.findIndex((n) => n.id === id);
-    const currentBefore = at >= 0 ? all[at + 1]?.id ?? 'end' : null;
+    const currentBefore = at >= 0 ? all[at + 1]?.id : null;
     const places: { key: string; before?: string; label: string; head?: NoteHead }[] = [
-      ...siblings.map((n) => ({ key: n.id, before: n.id, label: 'Перед', head: { id: n.id, title: n.title, icon: n.icon } })),
+      ...siblings.map((n) => ({ key: 'before:' + n.id, before: n.id, label: 'Перед', head: { id: n.id, title: n.title, icon: n.icon } })),
       { key: 'end', label: 'В конец' },
     ];
     return (
@@ -84,7 +89,7 @@ export default function Move({ id }: { id: string }) {
                 <Text numberOfLines={1} style={dialogStyles.rowTitle}>{item.head.title || untitled}</Text>
               )}
               <View style={{ flex: 1 }} />
-              {(item.before ?? 'end') === currentBefore && <Text style={dialogStyles.rowMeta}>сейчас здесь</Text>}
+              {item.before === currentBefore && <Text style={dialogStyles.rowMeta}>сейчас здесь</Text>}
             </Tap>
           )}
         />
@@ -105,7 +110,7 @@ export default function Move({ id }: { id: string }) {
       />
       <FlatList
         data={targets}
-        keyExtractor={(t) => t.id ?? 'root'}
+        keyExtractor={(t) => t.id === null ? 'root' : 'note:' + t.id}
         style={styles.list}
         keyboardShouldPersistTaps="handled"
         initialNumToRender={30}

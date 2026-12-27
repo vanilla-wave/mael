@@ -1,4 +1,4 @@
-import { ancestors, children, navigationKey, trashed, parentOf, type Note, type Snapshot } from '../core';
+import { ancestors, children, navigationKey, trashed, parentOf, type Note, type Snapshot, type Store } from '../core';
 
 /** The few note fields navigation UI needs; cheap to compare so body edits do not re-render it. */
 export type NoteHead = { id: string; title: string; icon: string };
@@ -26,6 +26,16 @@ export function isLive(s: Snapshot, id: string | null | undefined): id is string
 
 export function parentIdOf(s: Snapshot, id: string): string | null {
   return parentOf(s, id);
+}
+
+/** Keep the whole path visible after opening, creating or moving a nested note. */
+export function revealNote(store: Store, id: string) {
+  const s = store.getSnapshot();
+  if (!isLive(s, id)) return;
+  const expanded = new Set(s.expanded);
+  for (const parent of ancestors(s, id)) {
+    if (!expanded.has(parent.id)) store.toggle(parent.id);
+  }
 }
 
 export function favoriteNotes(s: Snapshot): Note[] {
@@ -111,7 +121,7 @@ export function liveDescendants(s: Snapshot, id: string): Set<string> {
     const n = stack.pop()!;
     if (out.has(n.id) || n.id === id) continue;
     out.add(n.id);
-    stack.push(...children(s, n.id));
+    for (const child of children(s, n.id)) stack.push(child);
   }
   return out;
 }

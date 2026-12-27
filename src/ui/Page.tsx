@@ -6,7 +6,7 @@ import Editor from '../editor';
 import PageIcon from '../PageIcon';
 import { covers } from '../art';
 import ErrorBoundary from './ErrorBoundary';
-import { listEqual, useSnapshot, useUi } from './context';
+import { useNavigationSnapshot, useSnapshot, useUi } from './context';
 import { Button, Kbd, Tap } from './primitives';
 import { color, font, isWeb, metrics, modKey, text, untitled } from './theme';
 import { head } from './tree';
@@ -124,7 +124,7 @@ const Cover = memo(function Cover({ id, cover, height, hoverable }: { id: string
 
 const ChildLinks = memo(function ChildLinks({ id }: { id: string }) {
   const ui = useUi();
-  const kids = useSnapshot((s) => children(s, id).map(head), listEqual);
+  const kids = children(useNavigationSnapshot(), id).map(head);
   if (!kids.length) return null;
   return (
     <View style={styles.children}>

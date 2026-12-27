@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   ArrowDown, ArrowUp, CloudOff, FilePlus, FolderInput, ImageOff, ImagePlus, PanelLeft, Star, Sticker, Trash as TrashIcon,
 } from '../icons';
-import { ancestors, children, type Store } from '../core';
+import { children, type Store } from '../core';
 import { covers } from '../art';
 import { UiContext, useSaveStatus, useStoreSelector, useUi, type MenuItem, type Overlay, type Rect, type Ui } from './context';
 import { Confirm, Menu } from './overlays/Dialog';
@@ -19,7 +19,7 @@ import { Button } from './primitives';
 import Sidebar from './Sidebar';
 import { color, font, isWeb, metrics, modKey, untitled } from './theme';
 import TopBar from './TopBar';
-import { isLive, liveDescendants, parentIdOf, plural } from './tree';
+import { isLive, liveDescendants, parentIdOf, plural, revealNote } from './tree';
 
 type Toast = { key: number; message: string; action?: { label: string; run: () => void } };
 
@@ -54,22 +54,17 @@ export default function Workspace({ store }: { store: Store }) {
     };
     const closeDrawer = () => setDrawerOpen(false);
 
-    const expand = (ids: string[]) => {
-      const expanded = new Set(store.getSnapshot().expanded);
-      for (const id of ids) if (!expanded.has(id)) store.toggle(id);
-    };
-
     const selectNote = (id: string) =>
       attempt(() => {
         store.select(id);
-        expand(ancestors(store.getSnapshot(), id).map((n) => n.id));
+        revealNote(store, id);
         closeDrawer();
       }, 'Не удалось открыть заметку');
 
     const createNote = (parentId: string | null) =>
       attempt(() => {
         const id = store.create(parentId);
-        if (parentId) expand([parentId]);
+        revealNote(store, id);
         setFreshId(id);
         closeDrawer();
       }, 'Не удалось создать заметку');
