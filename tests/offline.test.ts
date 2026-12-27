@@ -54,6 +54,7 @@ async function loadWorker(store = new Map<string, Map<string, Response>>()) {
   const listeners: Record<string, (e: any) => void> = {};
   const net = { online: true, requests: [] as string[], override: new Map<string, string>() };
   const caches = {
+    has: async (name: string) => store.has(name),
     open: async (name: string) => {
       if (!store.has(name)) store.set(name, new Map());
       const m = store.get(name)!;
@@ -252,11 +253,12 @@ describe('service worker', () => {
     assert.ok(!keys.includes('listy-static-old'));
   });
 
-  it('keeps the active shell through a failed worker-only update and a retry', async (t) => {
+  it('keeps the active shell during worker-only updates and failed rollbacks', async (t) => {
     const active = await loadWorker();
     await active.lifecycle('install');
     await active.lifecycle('activate');
     active.net.online = false;
+    const rollback = await loadWorker(active.store);
 
     const updated = path.join(tmp, 'updated.mjs');
     const source = await readFile(script, 'utf8');
@@ -272,6 +274,12 @@ describe('service worker', () => {
     next.net.override.clear();
     await next.lifecycle('install');
     assert.equal(next.store.size, 2);
+
+    // A is still active while B waits. A rollback serves A again, then the connection drops.
+    rollback.net.online = false;
+    await assert.rejects(rollback.lifecycle('install'), /offline/);
+    assert.match(await (await active.request('/'))!.text(), /listy-offline/);
+
     await next.lifecycle('activate');
     assert.equal(next.store.size, 1);
     next.net.online = false;

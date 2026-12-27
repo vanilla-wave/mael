@@ -99,6 +99,8 @@ function hex(buf) {
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
+    // При откате эту версию ещё могут использовать открытые вкладки.
+    const existed = await caches.has(CACHE);
     const cache = await caches.open(CACHE);
     await Promise.all(Array.from(FILES, async ([url, sha]) => {
       const res = await fetch(new Request(new URL(url, self.location.origin), { cache: 'reload', credentials: 'same-origin' }));
@@ -110,11 +112,11 @@ self.addEventListener('install', (event) => {
       const headers = new Headers(res.headers);
       headers.delete('Vary');
       await cache.put(url, new Response(body, { status: 200, headers }));
-    }));
-  })().catch(async (e) => {
-    await caches.delete(CACHE);
-    throw e;
-  }));
+    })).catch(async (e) => {
+      if (!existed) await caches.delete(CACHE);
+      throw e;
+    });
+  })());
 });
 
 self.addEventListener('activate', (event) => {
