@@ -309,8 +309,15 @@ export default function Workspace({ store }: { store: Store }) {
           {overlays.map((overlay, i) => (
             <OverlayView key={i} overlay={overlay} />
           ))}
-          {toast && <ToastView toast={toast} bottom={insets.bottom + 18} onDone={() => setToast(null)} />}
         </View>
+        {toast && (
+          <ToastView
+            toast={toast}
+            bottom={insets.bottom}
+            docked={compact || overlays.length > 0}
+            onDone={() => setToast(null)}
+          />
+        )}
       </KeyboardAvoidingView>
     </UiContext.Provider>
   );
@@ -375,9 +382,13 @@ function SaveErrorBanner() {
   );
 }
 
-function ToastView({ toast, bottom, onDone }: { toast: Toast; bottom: number; onDone: () => void }) {
+// Reserve layout space on phones and in dialogs so notifications cannot
+// intercept taps on the drawer footer or a confirmation button.
+function ToastView({ toast, bottom, docked, onDone }: {
+  toast: Toast; bottom: number; docked: boolean; onDone: () => void;
+}) {
   return (
-    <View pointerEvents="box-none" style={[styles.toastLayer, { bottom }]}>
+    <View pointerEvents="box-none" style={[styles.toastLayer, docked ? { paddingBottom: bottom + 8 } : [styles.floating, { bottom: bottom + 18 }]]}>
       <View style={styles.toast} accessibilityLiveRegion="polite" accessibilityRole="alert">
         <Text style={styles.toastText} numberOfLines={2}>{toast.message}</Text>
         {toast.action && (
@@ -407,7 +418,8 @@ const styles = StyleSheet.create({
   },
   bannerText: { flex: 1, fontFamily: font.regular, fontSize: 13, color: '#8f2e27' },
   bannerButton: { height: 28 },
-  toastLayer: { position: 'absolute', left: 16, right: 16, alignItems: 'center', zIndex: 60 },
+  toastLayer: { paddingHorizontal: 16, alignItems: 'center', zIndex: 60 },
+  floating: { position: 'absolute', left: 0, right: 0 },
   toast: {
     flexDirection: 'row', alignItems: 'center', gap: 16, maxWidth: 520, paddingHorizontal: 16, paddingVertical: 11,
     borderRadius: 10, backgroundColor: '#2c2c2a',

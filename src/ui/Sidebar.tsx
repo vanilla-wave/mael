@@ -149,6 +149,7 @@ function EmptyTree() {
 const Row = memo(function Row({ item, height, nested }: { item: RowItem; height: number; nested: boolean }) {
   const ui = useUi();
   const more = useRef<View>(null);
+  const longPressed = useRef(false);
   const { id } = item;
   const drag = useTreeDrag(id, nested && isWeb && !ui.compact, ui.store);
 
@@ -166,7 +167,16 @@ const Row = memo(function Row({ item, height, nested }: { item: RowItem; height:
       aria-current={item.selected ? "page" : undefined}
       aria-expanded={item.hasChildren ? item.expanded : undefined}
       onPress={() => ui.selectNote(id)}
-      onLongPress={ui.compact || !isWeb ? openMenu : undefined}
+      onLongPress={ui.compact || !isWeb ? () => {
+        longPressed.current = true;
+        openMenu();
+      } : undefined}
+      onTouchStart={() => { longPressed.current = false; }}
+      onTouchEnd={(event) => {
+        // Mobile browsers can synthesize a click on the newly opened menu
+        // item under the finger, bypassing the row's long-press handling.
+        if (isWeb && longPressed.current) event.preventDefault();
+      }}
       delayLongPress={350}
       style={({ hovered, pressed }) => [
         styles.row,

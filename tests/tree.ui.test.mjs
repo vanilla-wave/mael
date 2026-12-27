@@ -120,3 +120,80 @@ test('drag edges reorder, dropping on a descendant leaves the branch intact', as
   assert.equal(after[after.indexOf('Идеи') + 1], 'Дневник');
   assert.equal(await title.inputValue(), 'Поездка в Японию');
 });
+
+test('removing the last branch stays empty across reload and can be undone from trash', async t => {
+  const { page, button, title, menu } = await open(t);
+  await page.getByText('Сохранено', { exact: true }).waitFor();
+  // Start with the existing three-note subtree in this test's isolated profile.
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open('listy');
+    open.onsuccess = () => {
+      const tx = open.result.transaction('notes', 'readwrite');
+      const cursor = tx.objectStore('notes').openCursor();
+      cursor.onsuccess = () => {
+        const row = cursor.result;
+        if (!row) return;
+        if (!['japan', 'places', 'packing'].includes(row.key)) row.delete();
+        row.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    };
+    open.onerror = () => reject(open.error);
+  }));
+  await page.reload();
+  await menu('Удалить');
+  await button('В корзину').click();
+  await page.getByText('Нет открытой заметки').waitFor();
+  await page.reload();
+  await button('Создать первую заметку').waitFor();
+  await button('Корзина').click();
+  await button('Восстановить').click();
+  await button('Открыть').click();
+  assert.equal(await title.inputValue(), 'Поездка в Японию');
+  await button('Список вещей').waitFor();
+});
+
+test('a write failure is visible until retry and the edit survives reload', async t => {
+  const { page, button, title } = await open(t, 390, 844);
+  const saved = page.locator('[aria-label="Сохранено"]');
+  await saved.waitFor();
+  await page.evaluate(() => {
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...args) {
+      if (args[1] === 'readwrite') throw new Error('Simulated storage failure');
+      return transaction.apply(this, args);
+    };
+    window.restoreWrites = () => { IDBDatabase.prototype.transaction = transaction; };
+  });
+  await title.fill('Заметка при сбое');
+  await button('Повторить').waitFor();
+  assert.equal(await saved.count(), 0);
+  await page.evaluate(() => window.restoreWrites());
+  await button('Повторить').tap();
+  await saved.waitFor();
+  await page.reload();
+  assert.equal(await title.inputValue(), 'Заметка при сбое');
+});
+
+test('lifting a long press never activates the action beneath the finger', async t => {
+  const { page, button, title } = await open(t, 320, 568);
+  await button('Показать боковую панель').tap();
+  const branch = button('Путешествия');
+  await branch.tap({ trial: true });
+  const row = await branch.boundingBox();
+  const session = await page.context().newCDPSession(page);
+  await session.send('Input.dispatchTouchEvent', {
+    type: 'touchStart', touchPoints: [{ x: row.x + 90, y: row.y + 15 }],
+  });
+  const removeCover = page.getByRole('menuitem', { name: 'Убрать обложку' });
+  await removeCover.waitFor();
+  await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await page.getByRole('menuitem', { name: 'Удалить' }).tap();
+  assert.equal(await title.inputValue(), 'Поездка в Японию');
+  await button('В корзину').tap();
+  await button('Корзина').tap();
+  await button('Удалить навсегда').tap();
+  await button('Удалить навсегда').last().tap();
+  await page.getByText('Корзина пуста').waitFor();
+});
