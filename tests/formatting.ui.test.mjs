@@ -71,6 +71,8 @@ test('a mouse selection opens Markdown above the words and preserves the range a
   await toolbar.waitFor();
   assert.equal(await selection(), 'утро');
   const bar = await toolbar.boundingBox();
+  const title = await page.getByRole('textbox', { name: 'Название' }).boundingBox();
+  assert.ok(bar.y >= title.y + title.height - 1, 'first-line formatting must leave the title visible');
   assert.ok(bar.y + bar.height <= box.y && bar.x < word.x && bar.x + bar.width > word.end);
   await button('Жирный').click();
   assert.equal(await field.inputValue(), 'Субботнее **утро** оставить свободным.');
@@ -235,4 +237,110 @@ test('Ctrl+/ and Escape stay at the selection in a many-line paragraph', async t
   await page.getByRole('toolbar').waitFor();
   assert.ok(await visible());
   assert.equal(await selection(), selected);
+});
+
+async function expectSelectionInView(field, popup = 'toolbar') {
+  const handle = await field.elementHandle();
+  await field.page().waitForFunction(([el, role]) => {
+    const popup = document.querySelector('[role="' + role + '"]');
+    const mirror = el.previousElementSibling?.firstChild;
+    if (!popup || !mirror || !el.selectionEnd) return false;
+    const selected = document.createRange();
+    selected.setStart(mirror, el.selectionStart);
+    selected.setEnd(mirror, el.selectionEnd);
+    const rect = selected.getBoundingClientRect();
+    const bounds = popup.getBoundingClientRect();
+    const top = Math.max(52, visualViewport.offsetTop);
+    const bottom = visualViewport.offsetTop + visualViewport.height;
+    return rect.top >= top && rect.bottom <= bottom + 1 &&
+      bounds.top >= top && bounds.bottom <= bottom && bounds.left >= 0 && bounds.right <= innerWidth &&
+      (bounds.bottom <= rect.top || bounds.top >= rect.bottom) &&
+      getComputedStyle(popup).visibility === 'visible';
+  }, [handle, popup], { timeout: 2500 });
+}
+
+test('inline controls are compact on desktop without shrinking phone tap targets', async t => {
+  for (const phone of [false, true]) {
+    const { field, toolbar, select, page, button, item, selection } = await open(t, phone);
+    await field.fill('Забрать заказ после работы.');
+    await select('после работы');
+    const box = await toolbar.boundingBox();
+    if (!phone) {
+      assert.ok(box.height <= 35 && box.width <= 224, JSON.stringify(box));
+      continue;
+    }
+    assert.ok(box.height <= 44 && box.width <= 268, JSON.stringify(box));
+    const sizes = await toolbar.getByRole('button').evaluateAll(controls =>
+      controls.map(el => [el.offsetWidth, el.offsetHeight]));
+    assert.equal(sizes.length, 6);
+    assert.ok(sizes.every(([w, h]) => w >= 40 && h >= 40), JSON.stringify(sizes));
+    await page.setViewportSize({ width: 320, height: 215 });
+    await expectSelectionInView(field);
+    await button('Жирный').tap();
+    await expectSelectionInView(field);
+    await button('Тип блока: Текст').tap();
+    await expectSelectionInView(field, 'menu');
+    const menu = await page.getByRole('menu').boundingBox();
+    const task = await item('Задача').boundingBox();
+    assert.ok(task.y + task.height <= menu.y + menu.height, 'the first row must fit above the keyboard');
+    await item('Задача').tap();
+    await expectSelectionInView(field);
+    assert.equal(await selection(), 'после работы');
+  }
+});
+
+test('mobile conversion keeps the selected word in view after wrapping and rotation', async t => {
+  const { page, field, button, item, toolbar, selection } = await open(t, true);
+  await page.setViewportSize({ width: 390, height: 440 });
+  await field.fill('Длинный абзац со словами для проверки. '.repeat(55) + 'Конец истории');
+  await field.press('Control+End');
+  await field.press('Control+Shift+ArrowLeft');
+  await toolbar.waitFor();
+  await expectSelectionInView(field);
+  await button('Тип блока: Текст').tap();
+  await expectSelectionInView(field, 'menu');
+  await item('Цитата').tap();
+  await expectSelectionInView(field);
+  assert.equal(await selection(), 'истории');
+  await page.setViewportSize({ width: 844, height: 250 });
+  await button('Показать боковую панель').waitFor();
+  await expectSelectionInView(field);
+  await page.setViewportSize({ width: 390, height: 340 });
+  await expectSelectionInView(field);
+  await page.keyboard.insertText('романа');
+  await toolbar.waitFor({ state: 'detached' });
+  assert.ok((await field.inputValue()).endsWith('Конец романа'));
+});
+
+test('a phone scroll can put the selected word at either edge without cropping the toolbar', async t => {
+  const { page, field, button, select, selection } = await open(t, true);
+  await page.setViewportSize({ width: 390, height: 440 });
+  await field.fill('Встреча с друзьями. '.repeat(22) + 'пятница ' + 'Список покупок. '.repeat(25));
+  await select('пятница');
+  await expectSelectionInView(field);
+  for (const top of [262, -65, 392, 72]) {
+    await field.evaluate((el, y) => {
+      const range = document.createRange();
+      range.setStart(el.previousElementSibling.firstChild, el.selectionStart);
+      range.setEnd(el.previousElementSibling.firstChild, el.selectionEnd);
+      let list = el.parentElement;
+      while (!/scroll|auto/.test(getComputedStyle(list).overflowY)) list = list.parentElement;
+      list.scrollTop += range.getBoundingClientRect().top - y;
+    }, top);
+    if (top < 0) {
+      await page.getByRole('toolbar').waitFor({ state: 'hidden' });
+      continue;
+    }
+    await expectSelectionInView(field);
+    const y = await field.evaluate(el => {
+      const r = document.createRange();
+      r.setStart(el.previousElementSibling.firstChild, el.selectionStart);
+      r.setEnd(el.previousElementSibling.firstChild, el.selectionEnd);
+      return r.getBoundingClientRect().top;
+    });
+    assert.ok(Math.abs(y - top) < 2, 'the toolbar must not undo scrolling');
+  }
+  await button('Жирный').tap();
+  assert.equal(await selection(), 'пятница');
+  await expectSelectionInView(field);
 });

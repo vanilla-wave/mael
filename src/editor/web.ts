@@ -91,46 +91,108 @@ export function positionMenu(popup: View, row: View, input?: TextInput, offset?:
   menu.style.top = Math.max(top, Math.min(y, bottom - menu.offsetHeight)) - anchor.getBoundingClientRect().top + 'px';
 }
 
+type Selection = { start: number; end: number };
+type Placement = { touch?: boolean; menu?: boolean; keepX?: boolean; reveal?: boolean };
+
+/** Track only the current selection. After a resize or reflow, reveal it again.
+ * A manual swipe only repositions the controls and must never pull the page back. */
+export function trackSelection(popup: View, input: TextInput, range: Selection, touch: boolean, keepX: boolean) {
+  const node = input as unknown as HTMLTextAreaElement;
+  const { scroller } = viewport(node);
+  let frame = 0;
+  let reveal = false;
+  const update = () => {
+    frame = 0;
+    positionSelection(popup, input, range, { touch, keepX: !reveal, reveal });
+    reveal = false;
+  };
+  const scroll = () => { if (!frame) frame = requestAnimationFrame(update); };
+  const resize = () => { reveal = true; scroll(); };
+  positionSelection(popup, input, range, { touch, keepX, reveal: true });
+
+  // Ignore the initial observer notification: a Markdown toggle should
+  // not recenter the buttons just because their effect subscribed again.
+  let width = node.offsetWidth;
+  let height = node.offsetHeight;
+  const observer = new ResizeObserver(() => {
+    if (node.offsetWidth === width && node.offsetHeight === height) return;
+    width = node.offsetWidth;
+    height = node.offsetHeight;
+    resize();
+  });
+  observer.observe(node);
+  scroller?.addEventListener('scroll', scroll, { passive: true });
+  window.addEventListener('resize', resize);
+  window.visualViewport?.addEventListener('resize', resize);
+  window.visualViewport?.addEventListener('scroll', scroll);
+  return () => {
+    cancelAnimationFrame(frame);
+    observer.disconnect();
+    scroller?.removeEventListener('scroll', scroll);
+    window.removeEventListener('resize', resize);
+    window.visualViewport?.removeEventListener('resize', resize);
+    window.visualViewport?.removeEventListener('scroll', scroll);
+  };
+}
+
 /** Match the selected words in GrowingInput's mirror without disturbing the real textarea. */
 export function positionSelection(
-  popup: View, input: TextInput, selection: { start: number; end: number }, touch: boolean, menu = false, keepX = false,
+  popup: View, input: TextInput, selection: Selection, { touch, menu, keepX, reveal }: Placement,
 ) {
   const bar = popup as unknown as HTMLElement;
   const node = input as unknown as HTMLTextAreaElement;
   const parent = bar.offsetParent;
   if (!parent || !node.isConnected) return;
   const { scroller, top, bottom } = viewport(node);
-  const gap = bottom - top < 200 ? 4 : touch ? 15 : 9;
+  const gap = bottom - top < 200 ? (touch ? 9 : 4) : touch ? 21 : 6;
   const lastIndex = Math.max(selection.start, selection.end - 1);
   let first = glyph(node, selection.start);
   let last = glyph(node, lastIndex);
   if (menu) bar.style.maxHeight = '';
   const height = bar.offsetHeight;
-  // If the software keyboard has just opened, expose the selection
-  // and at least one full result. Never scroll a long block to its start.
-  if (menu && scroller) {
-    const space = Math.min(height, 114, bottom - top - (last.bottom - first.top) - gap);
+  if (reveal && scroller) {
+    // A type change can move the last word by many screens. Scroll by the
+    // smallest amount needed for the text and one usable row of controls.
+    const space = Math.min(height, 156, bottom - top - (last.bottom - first.top) - gap);
     const above = first.top - gap - top;
     const below = bottom - last.bottom - gap;
-    if (space > 0 && (Math.max(above, below) < space || last.bottom > bottom || first.top < top)) {
-      const up = above > below;
-      const move = up ? Math.max(last.bottom - bottom, Math.min(0, above - space))
+    let move = 0;
+    if (space > 0) {
+      // Near the first paragraph there may be no more upward scroll.
+      // Prefer the side where the picker can actually fit a complete row.
+      const canUseTop = above + scroller.scrollTop >= space;
+      const canUseBottom = below + scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop >= space;
+      const useTop = canUseTop === canUseBottom ? above > below : canUseTop;
+      move = useTop ? Math.max(last.bottom - bottom, Math.min(0, above - space))
         : Math.min(first.top - top, Math.max(0, space - below));
+    } else if (first.top > bottom || last.bottom < top) {
+      move = last.bottom - bottom;
+    }
+    if (move) {
       scroller.scrollTop += move;
       first = glyph(node, selection.start);
       last = glyph(node, lastIndex);
     }
   }
+  if (!menu) {
+    const hidden = last.bottom < top - 8 || first.top > bottom + 8;
+    bar.style.visibility = hidden ? 'hidden' : 'visible';
+    if (hidden) return;
+  }
   const origin = parent.getBoundingClientRect();
   const page = scroller?.getBoundingClientRect();
-  const left = (page?.left ?? 0) + 8;
-  const right = (page?.right ?? window.innerWidth) - 8;
+  const visual = window.visualViewport;
+  const left = Math.max(visual?.offsetLeft ?? 0, page?.left ?? 0) + 8;
+  const right = Math.min((visual?.offsetLeft ?? 0) + (visual?.width ?? innerWidth), page?.right ?? innerWidth) - 8;
   const mid = Math.abs(first.top - last.top) < 2 ? (first.left + last.right) / 2 : first.left;
   const preferred = keepX ? bar.getBoundingClientRect().left : mid - bar.offsetWidth / 2;
   const x = Math.max(left, Math.min(right - bar.offsetWidth, preferred));
   const above = first.top - top - gap;
   const below = bottom - last.bottom - gap;
-  const up = above >= height ? !touch || below < height : below < height && above > below;
+  // In landscape or over a keyboard a wrapped word may need one extra
+  // line after formatting. Prefer the stable top edge in that case.
+  const preferTop = !touch || bottom - top < 200;
+  const up = above >= height ? preferTop || below < height : below < height && above > below;
   if (menu) bar.style.maxHeight = Math.max(70, up ? above : below) + 'px';
   const y = up ? first.top - gap - bar.offsetHeight : last.bottom + gap;
   bar.style.left = Math.round(x - origin.left) + 'px';

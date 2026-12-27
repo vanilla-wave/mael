@@ -72,7 +72,8 @@ export function getMetrics(compact: boolean) {
     body,
     title,
     typo: { text: body, bullet: body, number: body, todo: body, quote, h1, h2, divider: body } as Record<BlockType, Typo>,
-    titleGap: compact ? 12 : 18,
+    // Leave room for the desktop toolbar between the title and the first line.
+    titleGap: compact ? 12 : 32,
     /** Space above a block, keyed by its type. */
     spaceAbove: {
       text: 2,

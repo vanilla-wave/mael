@@ -1,5 +1,5 @@
 import { memo, useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { Image, Platform, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { Image, Keyboard, Platform, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { ImagePlus, Sticker, Trash } from '../icons';
 import { children, type Note, type Store } from '../core';
 import Editor from '../editor';
@@ -46,6 +46,7 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
     [ui, id],
   );
 
+  const [toolbar, setToolbar] = useState<React.ReactNode>(null);
   const scroll = useRef<ScrollView>(null);
   const [positions] = useState(() => {
     let map = readingPositions.get(ui.store);
@@ -75,7 +76,7 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
     ? note.icon ? -Math.round(iconSize * 0.56) : compact ? 22 : 44
     : note.icon ? (compact ? 16 : 72) : compact ? 20 : 88;
 
-  return (
+  const content = (
     <ScrollView
       ref={scroll}
       contentOffset={{ x: 0, y: savedY }}
@@ -121,13 +122,25 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
           </View>
           <View style={{ marginTop: note.icon ? (compact ? 14 : 18) : 0 }}>
             <ErrorBoundary title="Не удалось показать заметку">
-              <Editor reveal={target} note={note} onChange={onChange} compact={compact} autoFocus={autoFocus} />
+              <Editor reveal={target} note={note} onChange={onChange} compact={compact} autoFocus={autoFocus}
+                onNativeToolbar={isWeb ? undefined : setToolbar} />
             </ErrorBoundary>
           </View>
           <ChildLinks id={id} />
         </View>
       </View>
     </ScrollView>
+  );
+  if (isWeb) return content;
+  return (
+    <>
+      {content}
+      {toolbar && (
+        <View style={{ paddingBottom: Keyboard.isVisible() ? 0 : insetBottom }}>
+          {toolbar}
+        </View>
+      )}
+    </>
   );
 }
 

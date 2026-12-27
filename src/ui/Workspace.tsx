@@ -5,7 +5,7 @@ import { moveWithUndo } from './drop';
 import { usePageHistory } from './usePageHistory';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  Animated, AppState, BackHandler, Keyboard, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions,
+  Animated, AppState, BackHandler, Dimensions, Keyboard, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -28,7 +28,7 @@ import Trash from './overlays/Trash';
 import Page from './Page';
 import { Button } from './primitives';
 import Sidebar from './Sidebar';
-import { themed, useTheme, font, isWeb, metrics, modKey, untitled } from './theme';
+import { themed, useTheme, font, isTouchScreen, isWeb, metrics, modKey, untitled } from './theme';
 import TopBar from './TopBar';
 import UpdateBanner from './UpdateBanner';
 import { isLive, liveDescendants, parentIdOf, plural, revealNote } from './tree';
@@ -41,7 +41,11 @@ export default function Workspace({ store }: { store: Store }) {
   const { dark } = useTheme();
   const { workspaceName, setScheme } = usePreferences();
   const insets = useSafeAreaInsets();
-  const compact = width < metrics.compactBreakpoint;
+  // Use screen dimensions: opening the keyboard should not turn a tablet
+  // into a phone, and rotating a phone should not expand the sidebar.
+  const screen = Dimensions.get('screen');
+  const phone = isTouchScreen() && Math.min(screen.width, screen.height) < 600;
+  const compact = width < metrics.compactBreakpoint || phone;
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);

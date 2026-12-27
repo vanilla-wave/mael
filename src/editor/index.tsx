@@ -64,6 +64,7 @@ export type EditorProps = {
   reveal?: { id: string; start: number; end: number } | null;
   compact: boolean;
   autoFocus?: boolean;
+  onNativeToolbar?: (bar: React.ReactNode) => void;
 };
 
 const isWeb = Platform.OS === 'web';
@@ -131,7 +132,7 @@ function placeholderFor(block: Block, focused: boolean, onlyBlock: boolean): str
   }
 }
 
-export default function Editor({ note, onChange, compact, autoFocus, reveal }: EditorProps) {
+export default function Editor({ note, onChange, compact, autoFocus, reveal, onNativeToolbar }: EditorProps) {
   const { toast } = useUi();
   const { colors, styles } = useStyles();
   const metrics = useMemo(() => getMetrics(compact), [compact]);
@@ -170,7 +171,8 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   const [menu, setMenuState] = useState<BlockMenu | null>(null);
   const menuRef = useRef<BlockMenu | null>(null);
   const menuNode = useRef<View | null>(null);
-  const [sheetFor, setSheetFor] = useState<string | null>(null);
+  const [sheet, setSheet] = useState<{ id: string; range?: Selection } | null>(null);
+  const sheetFor = sheet?.id;
 
   const [drag, setDragState] = useState<{ id: string; gap: number; y: number } | null>(null);
   const dragRef = useRef<{ id: string; gap: number; y: number } | null>(null);
@@ -337,7 +339,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     history.clear();
     setSlash(null);
     setMenu(null);
-    setSheetFor(null);
+    setSheet(null);
     setSelection(null);
     setRange(null);
     const next = initialDoc(note);
@@ -429,7 +431,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   };
 
   const pick = (id: string, cmd: Command | CommandId, fromSlash: boolean) => {
-    const selected = menuRef.current?.range ?? menuRef.current?.cursor;
+    const selected = menuRef.current?.range ?? menuRef.current?.cursor ?? sheet?.range;
     const commandId = typeof cmd === 'string' ? cmd : cmd.id;
     let blocks = docRef.current.blocks;
     let caret: number | undefined;
@@ -476,7 +478,10 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
         result = removeBlock(blocks, id);
         break;
       default:
-        if (selected && commandId === block.type) return requestFocus({ id, caret: selected.start, end: selected.end });
+        if (selected && commandId === block.type) {
+          requestFocus({ id, caret: selected.start, end: selected.end }, isWeb ? 0 : 320);
+          return;
+        }
         result = setBlockType(blocks, id, commandId, caret) ?? keep(null);
         if (selected && result.focus?.id === id) result.focus = { id, caret: selected.start, end: selected.end };
     }
@@ -609,7 +614,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     if (!isWeb) {
       Keyboard.dismiss();
       setSlash(null);
-      setSheetFor(id);
+      setSheet({ id, range: cursor });
       return;
     }
     setSlash(null);
@@ -947,7 +952,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
     if (!id || !row || !popup) return;
     const field = inputs.current.get(id);
     const anchor = m?.range ?? m?.cursor;
-    if (anchor && field) positionSelection(popup, field, anchor, false, true);
+    if (anchor && field) positionSelection(popup, field, anchor, { menu: true, reveal: true });
     else positionMenu(popup, row, field, s ? s.start + s.query.length + 1 : undefined);
   };
 
@@ -1017,6 +1022,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   // ----- row api (stable) ---------------------------------------------------------
 
   const impl = {
+    format,
     changeText,
     keyPress,
     enter,
@@ -1124,6 +1130,33 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
   const sheetBlock = sheetFor ? doc.blocks.find((b) => b.id === sheetFor) : undefined;
   void focusTick;
 
+  // On phones a block can be taller than the display. The native controls
+  // belong next to the keyboard, outside the scrolling document.
+  const selectedBlock = !menu && !slash && !selection && !drag && !sheet && range?.id === focusedId
+    ? doc.blocks[focusIndex] : undefined;
+  const toolbar = useMemo(() => {
+    if (!selectedBlock || !range || !selectedBlock.text.slice(range.start, range.end).trim()) return null;
+    const { id, type, text } = selectedBlock;
+    return (
+      <FormatBar
+        type={type}
+        text={text}
+        range={range}
+        input={inputs.current.get(id)}
+        touch={!gutterMode}
+        onMark={mark => implRef.current.format(id, range, mark)}
+        onType={() => isWeb ? setMenu({ id, range, index: types.findIndex(c => c.id === type) })
+          : implRef.current.openMenu(id, range)}
+      />
+    );
+  }, [selectedBlock, range, gutterMode, setMenu]);
+
+  useLayoutEffect(() => {
+    if (!onNativeToolbar) return;
+    onNativeToolbar(toolbar);
+    return () => onNativeToolbar(null);
+  }, [onNativeToolbar, toolbar]);
+
   const popoverStyle = (block: Block, anchor: 'caret' | 'handle') => {
     const typo = metrics.typo[block.type];
     if (!isWeb) return styles.inlineMenu;
@@ -1191,20 +1224,8 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
                 style={popoverStyle(block, menu.range || menu.cursor ? 'caret' : 'handle')}
               />
             );
-          } else if (focused && range?.id === block.id && !menu && !slash && !selection &&
-              !drag && !sheetFor && block.text.slice(range.start, range.end).trim()) {
-            overlay = (
-              <FormatBar
-                type={block.type}
-                text={block.text}
-                range={range}
-                input={inputs.current.get(block.id)}
-                touch={!gutterMode}
-                onMark={mark => format(block.id, range, mark)}
-                onType={() => isWeb ? setMenu({ id: block.id, range, index: types.findIndex(c => c.id === block.type) })
-                  : openMenu(block.id)}
-              />
-            );
+          } else if (isWeb && selectedBlock === block) {
+            overlay = toolbar;
           }
           return (
             <BlockRow
@@ -1213,7 +1234,7 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
               number={numbers[i]}
               metrics={metrics}
               api={api}
-              focused={focused}
+              focused={focused || menu?.id === block.id || sheetFor === block.id}
               measure={focused || menu?.id === block.id || block.id === previous || block.id === following || block.id === reveal?.id}
               selected={!!selection?.has(block.id)}
               hovered={hoverId === block.id && !drag}
@@ -1243,18 +1264,21 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal }: E
           canRedo={history.canRedo}
           onPick={(id) => {
             const target = sheetFor;
-            setSheetFor(null);
+            setSheet(null);
             if (target) pick(target, id, false);
           }}
           onUndo={() => {
-            setSheetFor(null);
+            setSheet(null);
             undo();
           }}
           onRedo={() => {
-            setSheetFor(null);
+            setSheet(null);
             redo();
           }}
-          onClose={() => setSheetFor(null)}
+          onClose={() => {
+            setSheet(null);
+            if (sheet?.range) requestFocus({ id: sheet.id, caret: sheet.range.start, end: sheet.range.end }, 320);
+          }}
         />
       ) : null}
     </View>

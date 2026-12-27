@@ -11,7 +11,7 @@ import PageIcon from '../PageIcon';
 import useTreeDrag, { useRootDrop } from './useTreeDrag';
 import { shallowEqual, useNavigationSnapshot, useUi } from './context';
 import { BrandMark, IconButton, Kbd, Tap } from './primitives';
-import { themed, useTheme, font, isWeb, metrics, modKey, newNoteShortcut, untitled, web } from './theme';
+import { themed, useTheme, font, isTouchScreen, isWeb, metrics, modKey, newNoteShortcut, untitled, web } from './theme';
 import { onReveal, sidebarData, type SidebarItem } from './tree';
 
 type RowItem = Extract<SidebarItem, { kind: 'row' }>;
@@ -19,12 +19,6 @@ type RowItem = Extract<SidebarItem, { kind: 'row' }>;
 const HEADER = 40;
 const EMPTY = 72;
 const scrollPositions = new WeakMap<Store, number>();
-
-// Width and input method are independent on tablets and hybrid laptops.
-function isTouchScreen() {
-  return !isWeb || (typeof window !== 'undefined' &&
-    (navigator.maxTouchPoints > 0 || window.matchMedia?.('(any-pointer: coarse), (pointer: coarse)').matches));
-}
 
 type SidebarProps = { width: number; onCollapse: () => void; insetTop?: number; insetBottom?: number };
 

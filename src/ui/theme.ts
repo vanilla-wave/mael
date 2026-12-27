@@ -69,6 +69,12 @@ export const metrics = {
   compactBreakpoint: 768,
 } as const;
 
+// Width and input method are independent on tablets and hybrid laptops.
+export function isTouchScreen() {
+  return !isWeb || (typeof window !== 'undefined' &&
+    (navigator.maxTouchPoints > 0 || window.matchMedia?.('(any-pointer: coarse), (pointer: coarse)').matches));
+}
+
 export const isWeb = Platform.OS === 'web';
 export const isMac = isWeb && typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 export const modKey = isMac ? '⌘' : 'Ctrl';

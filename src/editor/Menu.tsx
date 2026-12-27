@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
-import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, useWindowDimensions, type StyleProp, type ViewStyle } from 'react-native';
 import {
   ArrowDown,
   ArrowUp,
@@ -75,6 +75,9 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
   const actions = commands.filter(c => c.kind === 'action');
   const types = commands.filter(c => c.kind === 'type');
   const tiles = touch && types.length === TYPE_COMMANDS.length;
+  const { width, height } = useWindowDimensions();
+  const short = touch && height < 310;
+  const singleRow = tiles && short && width >= 660;
 
   useEffect(() => {
     if (!isWeb) return;
@@ -113,6 +116,8 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
         style={({ pressed }) => [
           styles.item, isType ? styles.typeItem : styles.actionItem,
           tiles && isType ? styles.compactTile : { height: touch ? 42 : 31 },
+          tiles && isType && short && { height: 44, gap: 2 },
+          singleRow && isType && { width: '12.5%' },
           tiles && current && { backgroundColor: colors.tileSelected },
           (active || pressed) && { backgroundColor: pressed ? colors.pressed : colors.hover },
         ]}
@@ -136,10 +141,10 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
     );
   };
   return (
-    <View ref={menuRef} style={[styles.menu, shadow, touch && {width: 278}, style]} {...keepFocus}
+    <View ref={menuRef} style={[styles.menu, shadow, touch && {width: singleRow ? 540 : 278}, style]} {...keepFocus}
       accessibilityRole="menu" accessibilityLabel={heading ?? 'Блоки'}>
       {onQuery && (
-        <View style={styles.filter}>
+        <View style={[styles.filter, short && {height: 34}]}>
           <Search size={15} color={colors.icon} strokeWidth={1.8} />
           <TextInput ref={search} accessibilityLabel="Найти тип блока" value={query ?? ''}
             onChangeText={onQuery} placeholder={heading + '…'} placeholderTextColor={colors.muted}
@@ -147,8 +152,8 @@ export function CommandMenu({ commands, selected, onSelect, onPick, currentType,
             maxLength={60} returnKeyType="done" />
         </View>
       )}
-      <ScrollView ref={scroll} style={styles.menuScroll} contentContainerStyle={styles.menuContent}
-        keyboardShouldPersistTaps="always" nestedScrollEnabled showsVerticalScrollIndicator={false}>
+      <ScrollView ref={scroll} style={styles.menuScroll} contentContainerStyle={[styles.menuContent, short && {paddingVertical: 2}]}
+        keyboardShouldPersistTaps="always" nestedScrollEnabled showsVerticalScrollIndicator={short}>
         {!onQuery && <Text style={styles.caption}>Блоки</Text>}
         {commands.length === 0 ? <Text style={styles.empty}>Ничего не найдено</Text>
           : tiles ? <View style={styles.grid}>{types.map(item)}</View> : types.map(item)}
