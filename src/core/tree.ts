@@ -1,0 +1,170 @@
+import type { Note, Snapshot } from './types';
+
+type Notes = Record<string, Note>;
+
+/** Structure of a notes record: depends only on ids, parentId, order, createdAt and deletedAt. */
+type Index = {
+  /** Effective parent of every note: null when the stored parent is missing or part of a cycle. */
+  parent: Map<string, string | null>;
+  /** Live (not trashed) children per parent, in display order. */
+  kids: Map<string | null, string[]>;
+};
+
+const indexes = new WeakMap<Notes, Index>();
+const childCache = new WeakMap<Notes, Map<string | null, Note[]>>();
+const EMPTY: Note[] = [];
+
+export function compareNotes(a: Note, b: Note): number {
+  return a.order - b.order || a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function build(notes: Notes): Index {
+  const parent = new Map<string, string | null>();
+  const ids = Object.keys(notes);
+  // 0 = unvisited, 1 = on the current path, 2 = resolved.
+  const state = new Map<string, number>();
+  for (const start of ids) {
+    if (state.get(start) === 2) continue;
+    const path: string[] = [];
+    let cur: string | null = start;
+    let cycleAt: string | null = null;
+    while (cur !== null && state.get(cur) !== 2) {
+      if (state.get(cur) === 1) {
+        cycleAt = cur;
+        break;
+      }
+      state.set(cur, 1);
+      path.push(cur);
+      const p: string | null = notes[cur].parentId;
+      cur = p !== null && p !== cur && Object.prototype.hasOwnProperty.call(notes, p) ? p : null;
+    }
+    for (const id of path) {
+      const p = notes[id].parentId;
+      const ok = p !== null && p !== id && Object.prototype.hasOwnProperty.call(notes, p);
+      parent.set(id, ok ? p : null);
+      state.set(id, 2);
+    }
+    if (cycleAt !== null) {
+      // Break the cycle at the note where it closed: it becomes a root.
+      parent.set(cycleAt, null);
+    }
+  }
+  const kids = new Map<string | null, string[]>();
+  for (const id of ids) {
+    const note = notes[id];
+    if (note.deletedAt !== null) continue;
+    const p = parent.get(id) ?? null;
+    let list = kids.get(p);
+    if (!list) kids.set(p, (list = []));
+    list.push(id);
+  }
+  for (const list of kids.values()) list.sort((a, b) => compareNotes(notes[a], notes[b]));
+  return { parent, kids };
+}
+
+export function indexOf(notes: Notes): Index {
+  let index = indexes.get(notes);
+  if (!index) {
+    index = build(notes);
+    indexes.set(notes, index);
+  }
+  return index;
+}
+
+/**
+ * Lets a new notes record reuse the structure of the previous one. Only valid when no note was
+ * added or removed and no parentId, order, createdAt or deletedAt changed.
+ */
+export function carryIndex(from: Notes, to: Notes): void {
+  const index = indexes.get(from);
+  if (index) indexes.set(to, index);
+}
+
+/** The effective parent of a note (null for roots, orphans and broken cycles). */
+export function parentOf(snapshot: Snapshot, id: string): string | null {
+  return indexOf(snapshot.notes).parent.get(id) ?? null;
+}
+
+/** Live children of `parentId` (null for the root), in display order. */
+export function children(snapshot: Snapshot, parentId: string | null): Note[] {
+  const notes = snapshot.notes;
+  let cache = childCache.get(notes);
+  if (!cache) childCache.set(notes, (cache = new Map()));
+  let list = cache.get(parentId);
+  if (!list) {
+    const ids = indexOf(notes).kids.get(parentId);
+    list = ids ? ids.map((id) => notes[id]) : EMPTY;
+    cache.set(parentId, list);
+  }
+  return list;
+}
+
+/** Ancestors of a note, root first, excluding the note itself. */
+export function ancestors(snapshot: Snapshot, id: string): Note[] {
+  const { notes } = snapshot;
+  const { parent } = indexOf(notes);
+  const out: Note[] = [];
+  let cur = parent.get(id) ?? null;
+  while (cur !== null) {
+    out.push(notes[cur]);
+    cur = parent.get(cur) ?? null;
+  }
+  return out.reverse();
+}
+
+/** True when `id` is `ancestorId` or lies under it. */
+export function isWithin(snapshot: Snapshot, id: string, ancestorId: string): boolean {
+  const { parent } = indexOf(snapshot.notes);
+  let cur: string | null = id;
+  while (cur !== null) {
+    if (cur === ancestorId) return true;
+    cur = parent.get(cur) ?? null;
+  }
+  return false;
+}
+
+/** Ids of every note under `id` (any state), depth first, excluding `id`. */
+export function descendantIds(snapshot: Snapshot, id: string): string[] {
+  const { parent } = indexOf(snapshot.notes);
+  const all = new Map<string, string[]>();
+  for (const [child, p] of parent) {
+    if (p === null) continue;
+    let list = all.get(p);
+    if (!list) all.set(p, (list = []));
+    list.push(child);
+  }
+  const out: string[] = [];
+  const stack = [...(all.get(id) ?? [])];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    out.push(cur);
+    const next = all.get(cur);
+    if (next) stack.push(...next);
+  }
+  return out;
+}
+
+/** Top-level trashed notes (those whose parent is not trashed too), most recently trashed first. */
+export function trashed(snapshot: Snapshot): Note[] {
+  const { notes } = snapshot;
+  const { parent } = indexOf(notes);
+  const out: Note[] = [];
+  for (const id in notes) {
+    const note = notes[id];
+    if (note.deletedAt === null) continue;
+    const p = parent.get(id) ?? null;
+    if (p !== null && notes[p].deletedAt !== null) continue;
+    out.push(note);
+  }
+  return out.sort((a, b) => (b.deletedAt as number) - (a.deletedAt as number) || compareNotes(a, b));
+}
+
+/** Live favorite notes in display order of the tree. */
+export function favorites(snapshot: Snapshot): Note[] {
+  const out: Note[] = [];
+  for (const id in snapshot.notes) {
+    const note = snapshot.notes[id];
+    if (note.favorite && note.deletedAt === null) out.push(note);
+  }
+  return out.sort(compareNotes);
+}
