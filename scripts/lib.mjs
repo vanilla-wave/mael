@@ -23,8 +23,11 @@ export function run(cmd, args, opts = {}) {
   });
 }
 
-// Статический экспорт веб-версии в dist/ (тот же, что npm run build:web).
+// Статический экспорт веб-версии в dist/ для десктопа. В отличие от npm run build:web
+// без PWA-обвязки (service worker): Electron и так отдаёт файлы локально.
 export function buildWeb() {
   console.log('› Сборка веб-версии (expo export) в dist/ …');
-  return run(bin('expo'), ['export', '--platform', 'web', '--output-dir', 'dist'], { env: { CI: '1' } });
+  return run(bin('expo'), ['export', '--platform', 'web', '--output-dir', 'dist', '--max-workers', '3'], {
+    env: { CI: '1' },
+  });
 }

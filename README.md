@@ -33,12 +33,15 @@ npm 11 запускает install-скрипты только у разрешё�
 | `npm run web` | Веб-версия в режиме разработки: http://localhost:8081 |
 | `npm start` | Dev-сервер Expo (QR-код для Expo Go / dev build) |
 | `npm run ios` / `npm run android` | Запуск в симуляторе/эмуляторе или на устройстве |
-| `npm run build:web` | Статический экспорт веб-версии в `dist/` |
+| `npm run build:web` | Статический экспорт веб-версии в `dist/` + офлайн-PWA (`scripts/offline.mjs`) |
+| `npm run serve` | Отдать собранный `dist/` на http://localhost:4173 |
+| `npm run build:mobile` | Проверочный экспорт JS-бандлов iOS/Android в `build/mobile` |
 | `npm run desktop` | Собрать `dist/` и открыть его в нативном окне Electron |
 | `npm run desktop -- --no-build` | Открыть уже собранный `dist/` без пересборки |
 | `npm run desktop:pack` | Упаковать десктоп-приложение (по умолчанию — распакованная сборка Linux) |
 | `npm run typecheck` | Проверка типов TypeScript |
 | `npm test` | Тесты (`tsx --test tests/*.test.ts`) |
+| `npm run test:ui` | UI-проверки веб-версии на Playwright |
 | `npm run icons` | Перегенерировать все иконки из `scripts/generate-icons.mjs` |
 
 ## Десктоп
@@ -49,6 +52,7 @@ origin, поэтому заметки в IndexedDB сохраняются меж
 Данные лежат в папке пользователя `Listy` (Linux: `~/.config/Listy`,
 Windows: `%APPDATA%\Listy`, macOS: `~/Library/Application Support/Listy`).
 
+Десктоп собирает `dist/` сам (`expo export`, без service worker — он здесь не нужен).
 Окно изолировано: `contextIsolation`, `sandbox`, без Node.js в странице, строгий CSP,
 любые сетевые запросы блокируются, внешние ссылки открываются в системном браузере.
 
