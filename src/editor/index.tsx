@@ -64,6 +64,7 @@ export type EditorProps = {
   reveal?: { id: string; start: number; end: number } | null;
   compact: boolean;
   autoFocus?: boolean;
+  titleActions?: React.ReactNode;
   onNativeToolbar?: (bar: React.ReactNode) => void;
 };
 
@@ -132,7 +133,23 @@ function placeholderFor(block: Block, focused: boolean, onlyBlock: boolean): str
   }
 }
 
-export default function Editor({ note, onChange, compact, autoFocus, reveal, onNativeToolbar }: EditorProps) {
+function TitleField({ actions, ...input }: React.ComponentProps<typeof GrowingInput> & { actions?: React.ReactNode }) {
+  const [hovered, setHovered] = useState(false);
+  if (!isWeb) return <GrowingInput {...input} />;
+  return (
+    <View
+      onPointerEnter={actions ? e => {
+        if (e.nativeEvent.pointerType !== 'touch' && !e.nativeEvent.buttons) setHovered(true);
+      } : undefined}
+      onPointerLeave={() => setHovered(false)}
+    >
+      <GrowingInput {...input} />
+      {hovered && actions}
+    </View>
+  );
+}
+
+export default function Editor({ note, onChange, compact, autoFocus, reveal, titleActions, onNativeToolbar }: EditorProps) {
   const { toast } = useUi();
   const { colors, styles } = useStyles();
   const metrics = useMemo(() => getMetrics(compact), [compact]);
@@ -1167,7 +1184,8 @@ export default function Editor({ note, onChange, compact, autoFocus, reveal, onN
 
   return (
     <View ref={rootRef} style={styles.root}>
-      <GrowingInput
+      <TitleField
+        actions={titleActions}
         inputRef={titleRef}
         value={!doc.title.trim() && focusedId !== TITLE ? '' : doc.title}
         onChangeText={changeTitle}

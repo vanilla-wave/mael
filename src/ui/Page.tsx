@@ -39,7 +39,6 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
   const ui = useUi();
   const note = useSnapshot((s) => s.notes[id]);
   const { width, height } = useWindowDimensions();
-  const [hovered, setHovered] = useState(false);
   const onChange = useCallback(
     (patch: Partial<Pick<Note, 'title' | 'blocks'>>, base?: Pick<Note, 'title' | 'blocks'>) =>
       ui.attempt(() => ui.store.update(id, patch, base), 'Не удалось применить изменение'),
@@ -76,6 +75,26 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
     ? note.icon ? -Math.round(iconSize * 0.56) : compact ? 22 : 44
     : note.icon ? (compact ? 16 : 72) : compact ? 20 : 88;
 
+  const iconGap = note.icon ? (compact ? 14 : 18) : 0;
+  // Only mount the gap after entering the title. It keeps the buttons reachable
+  // while crossing the whitespace without turning it into a hover trigger.
+  const titleActions = isWeb && !compact && (!note.icon || !hasCover) && (
+    <View style={[styles.actionGap, { height: iconGap || 8 }]}>
+      <View style={[styles.controls, !!note.icon && { left: iconSize + 20, paddingBottom: 4 }]}>
+        {!note.icon && (
+          <SoftButton label="Добавить иконку" onPress={() => ui.open({ type: 'icon', id })}>
+            <Sticker size={15} color={color.textMuted} strokeWidth={1.8} />
+          </SoftButton>
+        )}
+        {!hasCover && (
+          <SoftButton label="Добавить обложку" onPress={() => ui.open({ type: 'cover', id })}>
+            <ImagePlus size={15} color={color.textMuted} strokeWidth={1.8} />
+          </SoftButton>
+        )}
+      </View>
+    </View>
+  );
+
   const content = (
     <ScrollView
       ref={scroll}
@@ -89,11 +108,7 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
     >
       {hasCover && <Cover id={id} cover={note.cover} height={coverHeight} hoverable={!compact} />}
       <View style={{ paddingHorizontal: gutter }}>
-        <View
-          style={styles.column}
-          onPointerEnter={isWeb && !compact ? () => setHovered(true) : undefined}
-          onPointerLeave={isWeb && !compact ? () => setHovered(false) : undefined}
-        >
+        <View style={styles.column}>
           <View style={{ marginTop: hasCover && note.icon ? top : 0, paddingTop: hasCover && note.icon ? 0 : top }}>
             {!!note.icon && (
               <Tap
@@ -105,25 +120,11 @@ function Document({ id, autoFocus, insetBottom, target }: { target: Target | nul
                 <PageIcon icon={note.icon} size={iconSize} />
               </Tap>
             )}
-            {hovered && (!note.icon || !hasCover) && (
-              <View style={[styles.controls, note.icon ? { left: iconSize + 20, bottom: 4 } : { bottom: 8 }]}>
-                {!note.icon && (
-                  <SoftButton label="Добавить иконку" onPress={() => ui.open({ type: 'icon', id })}>
-                    <Sticker size={15} color={color.textMuted} strokeWidth={1.8} />
-                  </SoftButton>
-                )}
-                {!hasCover && (
-                  <SoftButton label="Добавить обложку" onPress={() => ui.open({ type: 'cover', id })}>
-                    <ImagePlus size={15} color={color.textMuted} strokeWidth={1.8} />
-                  </SoftButton>
-                )}
-              </View>
-            )}
           </View>
-          <View style={{ marginTop: note.icon ? (compact ? 14 : 18) : 0 }}>
+          <View style={{ marginTop: iconGap }}>
             <ErrorBoundary title="Не удалось показать заметку">
               <Editor reveal={target} note={note} onChange={onChange} compact={compact} autoFocus={autoFocus}
-                onNativeToolbar={isWeb ? undefined : setToolbar} />
+                titleActions={titleActions} onNativeToolbar={isWeb ? undefined : setToolbar} />
             </ErrorBoundary>
           </View>
           <ChildLinks id={id} />
@@ -250,7 +251,8 @@ const useStyles = themed(({ color }) => StyleSheet.create({
   flex: { flex: 1 },
   column: { width: '100%', maxWidth: metrics.column, alignSelf: 'center' },
   icon: { marginLeft: -4, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
-  controls: { position: 'absolute', left: -6, flexDirection: 'row', gap: 2 },
+  actionGap: { position: 'absolute', left: 0, right: 0, bottom: '100%' },
+  controls: { position: 'absolute', left: -6, right: 0, bottom: '100%', flexDirection: 'row', gap: 2 },
   soft: { flexDirection: 'row', alignItems: 'center', gap: 6, height: 28, paddingHorizontal: 8, borderRadius: 6 },
   softText: { fontFamily: font.regular, fontSize: 14, color: color.textMuted },
   cover: { width: '100%', overflow: 'hidden', backgroundColor: color.hoverMain },

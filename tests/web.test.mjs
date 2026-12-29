@@ -141,6 +141,51 @@ test('move to another branch from the menu, set an icon, change the cover and pi
   assert.equal(await title.inputValue(),'Лиссабон');
 });
 
+test('only hovering the title reveals page actions and the pointer can reach them across the gap', async t => {
+  const { page, button, title } = await workspace(t);
+  await button('Новая заметка').first().click();
+  await title.fill('Прогулка в лесу');
+  await title.press('Enter');
+  const body = page.getByRole('textbox').nth(1);
+  await body.fill('Взять термос');
+  const icon = button('Добавить иконку');
+  const cover = button('Добавить обложку');
+  const hidden = async () => {
+    assert.equal(await icon.isVisible(), false);
+    assert.equal(await cover.isVisible(), false);
+  };
+  await body.hover();
+  await hidden();
+  const box = await title.boundingBox();
+  for (const y of [box.y - 52, box.y - 4, box.y + box.height + 6]) {
+    await page.mouse.move(box.x + 80, y);
+    await hidden();
+  }
+  await title.hover();
+  await icon.waitFor();
+  await cover.waitFor();
+  await body.hover();
+  await icon.waitFor({ state: 'hidden' });
+  await hidden();
+
+  const clickFromTitle = async action => {
+    await title.hover();
+    const target = await action.boundingBox();
+    await page.mouse.move(target.x + target.width / 2, target.y + target.height / 2, { steps: 16 });
+    await page.mouse.down();
+    await page.mouse.up();
+  };
+  await clickFromTitle(icon);
+  await button('Кофе').click();
+  await button('Сменить иконку').waitFor();
+  await body.hover();
+  await hidden();
+  await clickFromTitle(cover);
+  await button('Обложка «Лес»').click();
+  await title.hover();
+  await hidden();
+});
+
 test('immediate reload preserves the last keystroke', async t => {
   const {page,title,saved} = await workspace(t);
   await saved();
