@@ -20,7 +20,7 @@ export function retryAfterSeconds(header: string | null, now: number): number | 
 
 function kindOf(status: number, reasons: string[], paged: boolean): CloudError['kind'] {
   if (status === 401) return 'auth';
-  if (status === 429) return 'rate';
+  if (status === 429 || status === 408) return 'rate';
   // Rate limits and refusals share 403; only the reason tells them apart.
   if (status === 403) {
     if (reasons.some((r) => RATE.has(r))) return 'rate';

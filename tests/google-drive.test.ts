@@ -107,7 +107,9 @@ test('a trashed folder is not written into: the next file goes to a new folder',
     const file = drive.files.get(b.id)!;
     assert.notEqual(file.parents[0], old.id);
     assert.equal(drive.trashed(file), false);
-    assert.deepEqual(names((await drain(p, null)).files), ['b']);
+    // Trash is not removal: a stays listed until Drive deletes it, and so does the first try
+    // at b that landed in the trashed folder, a duplicate the contract allows.
+    assert.deepEqual([...new Set(names((await drain(p, null)).files))], ['a', 'b']);
   }));
 
 test('a permanently deleted folder is replaced', () =>
@@ -119,7 +121,7 @@ test('a permanently deleted folder is replaced', () =>
     assert.deepEqual(names((await drain(p, null)).files), ['b']);
   }));
 
-test('trashed and deleted files come back as removed', () =>
+test('deleted files and lost access come back as removed; trashed files are still there', () =>
   withDrive(async (drive, p) => {
     const a = await p.create('a', bytes('1'));
     const b = await p.create('b', bytes('2'));
@@ -129,9 +131,10 @@ test('trashed and deleted files come back as removed', () =>
     drive.destroy(b.id);
     drive.update(c.id, { app: false });
     const later = await drain(p, cursor);
-    assert.deepEqual(later.removed.sort(), [a.id, b.id, c.id].sort());
-    assert.deepEqual(later.files, []);
-    assert.deepEqual(names((await drain(p, null)).files), []);
+    assert.deepEqual(later.removed.sort(), [b.id, c.id].sort());
+    assert.deepEqual(names(later.files), ['a']);
+    assert.deepEqual(names((await drain(p, null)).files), ['a']);
+    assert.deepEqual(await p.read(a.id), bytes('1'));
   }));
 
 test('files that are not ours are never reported', () =>
@@ -148,23 +151,29 @@ test('files that are not ours are never reported', () =>
     assert.deepEqual((await drain(p, null)).files, []);
   }));
 
-test('a sync folder trashed and restored makes the feed ask for a new listing', () =>
+test('trashing and restoring the folder, or a folder above it, removes nothing', () =>
   withDrive(async (drive, p) => {
     const one = googleDriveProvider({ fetch: drive.fetch });
     await one.create('a', bytes('1'));
-    const { cursor } = await drain(p, null);
-    const b = await one.create('b', bytes('2'));
+    let { cursor } = await drain(p, null);
+    await one.create('b', bytes('2'));
     const [folder] = drive.tagged('sync-folder');
-    // Read after the trash, the create of b shows b as trashed: reported removed.
+    // Read after the trash, the create of b still shows b.
     drive.update(folder.id, { explicitlyTrashed: true });
-    await assert.rejects(drain(p, cursor), isKind('cursor'));
-    const trashed = await drain(p, null);
-    assert.deepEqual(trashed.files, []);
-    // Restoring changes only the folder; its files come back without a change of their own.
+    let later = await drain(p, cursor);
+    assert.deepEqual([names(later.files), later.removed], [['b'], []]);
     drive.update(folder.id, { explicitlyTrashed: false });
-    await assert.rejects(drain(p, trashed.cursor), isKind('cursor'));
+    later = await drain(p, later.cursor);
+    assert.deepEqual(later.removed, []);
+    // A folder of the user's own, which this app cannot see, trashed with ours inside.
+    const above = drive.add({ name: 'Archive', mimeType: FOLDER_MIME, app: false });
+    drive.update(folder.id, { parents: [above.id] });
+    cursor = (await drain(p, later.cursor)).cursor;
+    drive.update(above.id, { explicitlyTrashed: true });
+    assert.deepEqual((await drain(p, cursor)).removed, []);
     assert.deepEqual(names((await drain(p, null)).files), ['a', 'b']);
-    assert.ok(b.id);
+    drive.update(above.id, { explicitlyTrashed: false });
+    assert.deepEqual(names((await drain(p, null)).files), ['a', 'b']);
   }));
 
 const listingAcross = (drive: FakeDrive, p: CloudProvider, between: Array<(served: CloudFile[]) => void | Promise<void>>, count = 6) => async () => {
@@ -205,6 +214,33 @@ test('files made at one moment are all listed, through Drive tokens where times 
     const { made, listed } = await listingAcross(drive, p, [], 5)();
     assert.deepEqual([...listed].sort(), made.map((f) => f.name).sort());
   }, 2));
+
+test('one file per page with a removal between pages hides nothing', () =>
+  withDrive(async (drive, p) => {
+    let gone = '';
+    const { made, listed } = await listingAcross(drive, p, [(served) => p.remove((gone = served[0].id))], 4)();
+    for (const f of made.filter((f) => f.id !== gone)) assert.ok(listed.has(f.name), f.name);
+  }, 1));
+
+test('several files a second, pages ending inside a second, and removals between them', () =>
+  withDrive(async (drive, p) => {
+    drive.tick = 300;
+    const steps = [0, 1, 2].map(() => async (served: CloudFile[]) => {
+      const keep = served.filter((f) => drive.files.has(f.id));
+      if (keep.length) await p.remove(keep[keep.length - 1].id);
+    });
+    const { made, listed } = await listingAcross(drive, p, steps, 9)();
+    for (const f of made.filter((f) => drive.files.has(f.id))) assert.ok(listed.has(f.name), f.name);
+  }, 2));
+
+test('the listing moves by modification time, never by orderBy=createdTime', () =>
+  withDrive(async (drive, p) => {
+    await p.create('a', bytes('1'));
+    await drain(p, null);
+    const lists = drive.requests.filter((r) => r.method === 'GET' && r.path === '/drive/v3/files');
+    assert.ok(lists.length >= 2);
+    for (const r of lists) assert.notEqual(r.query.get('orderBy'), 'createdTime');
+  }));
 
 test('new files are created without the domain default visibility', () =>
   withDrive(async (drive, p) => {
@@ -341,6 +377,7 @@ test('errors map to kinds, and 403 is told apart by reason', () =>
       [403, 'not json', {}, 'other', undefined],
       [429, body(429, 'rateLimitExceeded', 'usageLimits'), { 'Retry-After': new Date(Date.now() + 30_000).toUTCString() }, 'rate', 30],
       [404, body(404, 'notFound'), {}, 'cursor', undefined],
+      [408, {}, {}, 'rate', undefined],
       [410, body(410, 'deleted'), {}, 'cursor', undefined],
       [500, {}, {}, 'rate', undefined],
       [503, {}, { 'Retry-After': '2' }, 'rate', 2],
@@ -420,10 +457,12 @@ test('an already aborted call sends nothing', () =>
 
 test('a folder lookup nobody waits for any more is stopped, and the next create starts afresh', () =>
   withDrive(async (drive, p) => {
-    drive.stall((r) => r.method === 'GET' && r.path === '/drive/v3/files');
+    const lookup = (r: { method: string; path: string }) => r.method === 'GET' && r.path === '/drive/v3/files';
+    drive.stall(lookup);
     const controller = new AbortController();
     const first = p.create('a', bytes('1'), controller.signal);
-    setTimeout(() => controller.abort(), 20);
+    while (!drive.requests.some(lookup)) await new Promise((resolve) => setTimeout(resolve, 2));
+    controller.abort();
     await assert.rejects(first, (e) => e instanceof Error && e.name === 'AbortError');
     const late = new Promise((_, reject) => setTimeout(() => reject(new Error('still waiting on the stalled lookup')), 2000).unref());
     await Promise.race([p.create('b', bytes('2')), late]);
@@ -433,8 +472,9 @@ test('a folder lookup nobody waits for any more is stopped, and the next create 
 test('a rejected page token is "cursor"', () =>
   withDrive(async (_drive, p) => {
     await assert.rejects(p.changes(JSON.stringify(['feed', '424242'])), isKind('cursor'));
-    await assert.rejects(p.changes(JSON.stringify(['list', '1', '', 'garbage'])), isKind('cursor'));
-    await assert.rejects(p.changes(JSON.stringify(['list', '1', "x' or name contains 'y", ''])), isKind('cursor'));
+    await assert.rejects(p.changes(JSON.stringify(['list', '1', '', 'from', 'garbage'])), isKind('cursor'));
+    await assert.rejects(p.changes(JSON.stringify(['list', '1', "x' or name contains 'y", 'from', ''])), isKind('cursor'));
+    await assert.rejects(p.changes(JSON.stringify(['list', '1', '', 'within', ''])), isKind('cursor'));
   }));
 
 test('abort stops a request in flight', () =>

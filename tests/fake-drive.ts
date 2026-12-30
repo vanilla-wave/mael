@@ -20,7 +20,9 @@ export type FakeFile = {
   /** drive.file: the app sees only files it created or was given. */
   app: boolean;
   data: Uint8Array;
+  /** Write counters: creation, and the last change of any kind. */
   created: number;
+  modified: number;
 };
 
 type Request = { method: string; path: string; query: URLSearchParams };
@@ -151,6 +153,7 @@ export class FakeDrive {
       ...file,
       id,
       created: ++this.created,
+      modified: this.created,
     };
     this.files.set(id, full);
     this.used.add(id);
@@ -158,7 +161,8 @@ export class FakeDrive {
     return full;
   }
   update(id: string, change: Partial<Pick<FakeFile, 'name' | 'parents' | 'explicitlyTrashed' | 'app'>>) {
-    Object.assign(this.files.get(id)!, change);
+    // Undocumented which changes move modifiedTime; the fake moves it on every one.
+    Object.assign(this.files.get(id)!, change, { modified: ++this.created });
     this.touch(id);
   }
   /** Permanent delete, as from the Drive UI: descendants owned by the user go too. */
@@ -198,11 +202,11 @@ export class FakeDrive {
     });
   }
 
-  /** Creation time in ms; files made at one moment share it. */
-  createdTime(file: FakeFile): number {
-    return Date.UTC(2026, 0, 1) + file.created * this.tick;
+  /** The time of a write, in ms. */
+  time(write: number): number {
+    return Date.UTC(2026, 0, 1) + write * this.tick;
   }
-  /** Milliseconds between creations; 0 makes every file share one moment. */
+  /** Milliseconds between writes; 0 makes every write share one moment. */
   tick = 1000;
 
   /** What the user, through this app, can see. */
@@ -222,7 +226,8 @@ export class FakeDrive {
       explicitlyTrashed: file.explicitlyTrashed,
       ownedByMe: file.owner === 'me',
       owners: [{ me: file.owner === 'me', kind: 'drive#user' }],
-      createdTime: new Date(this.createdTime(file)).toISOString(),
+      createdTime: new Date(this.time(file.created)).toISOString(),
+      modifiedTime: new Date(this.time(file.modified)).toISOString(),
       // size is an int64 string; folders have none.
       ...(file.mimeType === FOLDER_MIME ? {} : { size: String(file.data.length) }),
     };
@@ -367,7 +372,8 @@ export class FakeDrive {
       [/^appProperties has \{ key='([^']*)' and value='([^']*)' \}/, (m) => (f) => f.appProperties[m[1]] === m[2]],
       [/^trashed = (true|false)/, (m) => (f) => this.trashed(f) === (m[1] === 'true')],
       [/^mimeType = '([^']*)'/, (m) => (f) => f.mimeType === m[1]],
-      [/^createdTime >= '([^']*)'/, (m) => (f) => this.createdTime(f) >= Date.parse(m[1])],
+      [/^modifiedTime >= '([^']*)'/, (m) => (f) => this.time(f.modified) >= Date.parse(m[1])],
+      [/^modifiedTime < '([^']*)'/, (m) => (f) => this.time(f.modified) < Date.parse(m[1])],
       [/^'me' in owners/, () => (f) => f.owner === 'me'],
       [/^'([^']*)' in parents/, (m) => (f) => f.parents.includes(m[1])],
     ];
@@ -379,11 +385,12 @@ export class FakeDrive {
       rest = rest.slice(m[0].length).replace(/^ and /, '').trim();
     }
     const orderBy = query.get('orderBy');
-    if (orderBy !== null && orderBy !== 'createdTime') return error(400, 'invalid', 'Invalid Value', { locationType: 'parameter', location: 'orderBy' });
+    const keys: Record<string, (f: FakeFile) => number> = { createdTime: (f) => f.created, modifiedTime: (f) => f.modified };
+    if (orderBy !== null && !keys[orderBy]) return error(400, 'invalid', 'Invalid Value', { locationType: 'parameter', location: 'orderBy' });
     // Without orderBy the documented order is arbitrary: the fake returns newest first.
     const sorted = [...this.files.values()]
       .filter((f) => this.visible(f) && tests.every((t) => t(f)))
-      .sort((a, b) => (orderBy ? a.created - b.created : b.created - a.created));
+      .sort((a, b) => (orderBy ? keys[orderBy](a) - keys[orderBy](b) : b.created - a.created));
     const pageSize = Math.min(1000, Number(query.get('pageSize') ?? 100));
     let from = 0;
     const token = query.get('pageToken');
