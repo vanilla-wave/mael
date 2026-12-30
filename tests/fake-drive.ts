@@ -85,8 +85,11 @@ export class FakeDrive {
   requests: Request[] = [];
   private rules: Rule[] = [];
   private created = 0;
+  /** The account about.get reports. */
+  user = { permissionId: '04812345678901234567', emailAddress: 'reader@example.com' };
   private server: Server | null = null;
-  private origin = '';
+  /** Where the server listens, standing in for https://www.googleapis.com. */
+  origin = '';
 
   /** The fetch a sign-in layer would hand to the provider: real HTTP, token added here. */
   fetch: AuthorizedFetch = (url, init) => this.fetchAs(this.token)(url, init);
@@ -261,6 +264,12 @@ export class FakeDrive {
 
     if (method === 'GET' && path === '/drive/v3/changes/startPageToken') {
       return { status: 200, body: { kind: 'drive#startPageToken', startPageToken: String(this.log.length + 1) } };
+    }
+    if (method === 'GET' && path === '/drive/v3/about') {
+      // about.get answers only the fields asked for, and asking is required.
+      if (!fields) return error(400, 'required', "The 'fields' parameter is required for this method.");
+      const about = { kind: 'drive#about', user: { kind: 'drive#user', displayName: 'Reader', me: true, ...this.user } };
+      return { status: 200, body: project(about, parseFields(fields)) };
     }
     if (method === 'GET' && path === '/drive/v3/changes') return this.changes(query);
     if (method === 'GET' && path === '/drive/v3/files') return this.list(query);
