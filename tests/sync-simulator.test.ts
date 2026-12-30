@@ -336,12 +336,14 @@ async function run(seed: number) {
       if (!original || original.deletedAt !== null || copy.deletedAt !== null) continue;
       assert.ok(!same(copy.title, original.title) || !same(copy.blocks, original.blocks), `${copy.id} repeats ${original.id}`);
     }
-    // Live copies the merge made of one page, and not touched since, each keep something the others do not.
-    const made = Object.values(notes).filter((n) => n.conflictOf && n.id.startsWith(n.conflictOf + '~') &&
-      n.deletedAt === null && !touched.has(n.id));
+    // Copies never multiply: of one page, the merge keeps at most one untouched copy per device for
+    // each text field it lost and one for a restore.
+    const made = Object.values(notes).filter((n) => n.conflictOf && n.id.startsWith(n.conflictOf + '~') && !touched.has(n.id));
+    const perDevice = new Map<string, number>();
     for (const copy of made) {
-      const twin = made.find((n) => n !== copy && n.conflictOf === copy.conflictOf && same(n.title, copy.title) && same(n.blocks, copy.blocks));
-      assert.ok(!twin, `${copy.id} repeats ${twin?.id}`);
+      const key = copy.conflictOf + ' ' + copy.id.slice(copy.conflictOf!.length + 1).split('.')[0];
+      perDevice.set(key, (perDevice.get(key) ?? 0) + 1);
+      assert.ok(perDevice.get(key)! <= 3, `too many copies of ${copy.conflictOf} from one device: ${copy.id}`);
     }
     // Every live copy the merge made holds text someone typed, or a page someone restored.
     const typed = { title: new Set<string>(), blocks: new Set<string>() };
@@ -376,7 +378,8 @@ async function run(seed: number) {
           // A copy changed while the original still showed the same text discarded nothing.
           if (later((c, by) => (c.id === change.id || !by.safe.has(`${c.id}:${g}`)) &&
             ('purged' in c || !!by.typed.get(c.id)?.has(g)))) continue;
-          const trashed = change.note.deletedAt !== null || later((c) => !('purged' in c) && c.note.deletedAt !== null);
+          const trashed = change.note.deletedAt !== null || later((c, by) => (c.id === change.id || !by.safe.has(`${c.id}:${g}`)) &&
+            !('purged' in c) && c.note.deletedAt !== null);
           assert.ok(trashed && values.some((n) => same(n[g as 'title'], text)),
             `${g} of ${change.id} from ${sent.packet.device}.${sent.packet.seq} was lost`);
         }

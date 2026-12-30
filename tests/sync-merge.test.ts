@@ -263,19 +263,38 @@ test('equal results are not a conflict', () => {
   assert.equal(a.copies('n').length + b.copies('n').length, 0);
 });
 
-test('equal texts against another leave one copy', () => {
-  const [a, b, c] = devices(['a', 'b', 'c'], page('n'));
-  a.edit('n', { title: 'X' });
-  const pa = a.send();
-  b.edit('n', { title: 'X' });
-  const pb = b.send();
-  c.edit('n', { title: 'Y' });
-  const pc = c.send();
-  a.get(pb, pc);
-  b.get(pc, pa);
-  c.get(pa, pb);
-  for (const d of [b, c]) assert.deepEqual(d.notes, a.notes);
-  assert.deepEqual([a.notes.n, ...a.copies('n')].map((n) => n.title).sort(), ['X', 'Y']);
+test('equal texts written independently keep their own copies, so deleting one brings none back', () => {
+  const run = (star: boolean) => {
+    const [a, b, c] = devices(['a', 'b', 'c'], page('n'));
+    a.edit('n', { title: 'то же' });
+    const pa = a.send();
+    b.edit('n', { title: 'то же' });
+    const pb = b.send();
+    // b edits once more on top of its own text, before it hears from anyone.
+    b.edit('n', { title: 'новое' });
+    const later = b.send();
+    c.edit('n', { title: 'победа' });
+    const pc = c.send();
+    c.get(pa);
+    const sent = [pa, pb, pc];
+    if (star) {
+      // A change to another field keeps the copy c saw; it does not change which copies there are.
+      c.edit('n', { favorite: true });
+      sent.push(c.send());
+    }
+    c.get(pb);
+    return { a, b, c, sent, later };
+  };
+  const plain = run(false);
+  assert.deepEqual(run(true).c.copies('n').map((n) => [n.id, n.title]), plain.c.copies('n').map((n) => [n.id, n.title]));
+  // c deletes every copy it sees. Nothing it deleted comes back when b's next edit arrives.
+  const { a, b, c, sent, later } = plain;
+  assert.deepEqual(c.copies('n').map((n) => n.title), ['то же', 'то же']);
+  for (const copy of c.copies('n')) c.purge(copy.id);
+  const gone = c.send();
+  for (const d of [a, b, c]) d.get(...sent, gone, later);
+  for (const d of [a, b]) assert.deepEqual(d.notes, c.notes);
+  assert.deepEqual(Object.values(c.notes).map((n) => n.title).sort(), ['новое', 'победа']);
 });
 
 test('a change to another field never takes back a newer title', () => {
@@ -528,7 +547,7 @@ test('a device that edited and then deleted the page for good leaves no copy whe
   assert.deepEqual(z.notes, {});
 });
 
-test('an offline device that edited twice against a deletion gets one restored copy with its latest text', () => {
+test('an offline device that edited twice against a deletion keeps both edits, each on the copy of the version that wrote it', () => {
   const [d, e] = devices(['d', 'e'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
   d.edit('n', { title: 'Новая тема' });
   const d1 = d.send();
@@ -540,7 +559,8 @@ test('an offline device that edited twice against a deletion gets one restored c
   e.get(d1, d2);
   assert.deepEqual(d.notes, e.notes);
   assert.equal(d.notes.n.deletedAt, 3);
-  assert.deepEqual(d.copies('n').map((n) => [n.title, n.blocks[0].text, n.deletedAt]), [['Новая тема', 'стало', null]]);
+  assert.deepEqual(d.copies('n').map((n) => [n.title, n.blocks[0].text, n.deletedAt]),
+    [['Новая тема', 'было', null], ['Новая тема', 'стало', null]]);
 });
 
 test('a restore and an edit on it against a permanent delete leave one copy, with the edit', () => {
@@ -579,6 +599,39 @@ test('a page deleted for good keeps no text in its record or in snapshots, only 
   assert.deepEqual(a.notes, b.notes);
   assert.deepEqual(joined.materialize(), a.notes);
   assert.deepEqual(a.copies('n').map((n) => n.blocks[0].text), ['дописал офлайн']);
+});
+
+test('an edit its own device moved to the trash merges into the trashed page against another trash', () => {
+  const [a, z] = devices(['a', 'z'], page('n', { title: 'Тема' }));
+  a.edit('n', { title: 'передумал' });
+  const a1 = a.send();
+  a.edit('n', { deletedAt: 5 });
+  const a2 = a.send();
+  z.edit('n', { deletedAt: 6 });
+  const z1 = z.send();
+  a.get(z1);
+  z.get(a1, a2);
+  assert.deepEqual(a.notes, z.notes);
+  assert.notEqual(a.notes.n.deletedAt, null);
+  assert.equal(a.notes.n.title, 'передумал');
+  assert.deepEqual(a.copies('n'), []);
+});
+
+test('an edit its own device moved to the trash stays in the trash against a permanent delete', () => {
+  const [a, b] = devices(['a', 'b'], page('n', { title: 'Тема' }));
+  a.edit('n', { title: 'передумал' });
+  const a1 = a.send();
+  a.edit('n', { deletedAt: 5 });
+  const a2 = a.send();
+  b.edit('n', { deletedAt: 6 });
+  const b1 = b.send();
+  b.purge('n');
+  const b2 = b.send();
+  a.get(b1, b2);
+  b.get(a1, a2);
+  assert.deepEqual(a.notes, b.notes);
+  assert.equal(a.notes.n, undefined);
+  assert.deepEqual(a.copies('n').map((n) => [n.title, n.deletedAt]), [['передумал', 5]]);
 });
 
 // ---- input ---------------------------------------------------------------------------------
@@ -636,10 +689,12 @@ test('malformed and newer data is reported as such and never read as deleting no
   assert.deepEqual(parseSnapshot(snapshot.replace('"title":"n"', '"title":null')), { ok: false, error: 'malformed' });
   assert.deepEqual(parseSnapshot(snapshot.replace('"clock":{"a":1}', '"clock":{}')), { ok: false, error: 'malformed' });
   assert.throws(() => Replica.fromSnapshot('b', JSON.parse(snapshot.replace('"title":"n"', '"title":null'))));
-  // A version without a note that names fields is damage, never read as a deletion.
+  // A version without a note that names fields, or one missing its note, is damage, never read as a deletion.
   const stored = a.replica.snapshot();
   const damaged = { ...stored, pages: stored.pages.map(([id, vs]) => [id, vs.map((v) => ({ ...v, note: null }))]) };
   assert.throws(() => Replica.fromSnapshot('b', damaged as typeof stored));
+  const missing = { ...stored, pages: stored.pages.map(([id, vs]) => [id, vs.map(({ note: _, ...v }) => ({ ...v, fields: [] }))]) };
+  assert.throws(() => Replica.fromSnapshot('b', missing as unknown as typeof stored));
   // Versions that were each made on the other, or on part of the other's history, cannot exist.
   const version = (device: string, seq: number, base: Record<string, number>) => ({ device, seq, base, fields: ['title'], note: page('n') });
   for (const versions of [
@@ -793,6 +848,82 @@ test('text a copy was edited away from while the original still had it survives 
   assert.ok(Object.values(k.notes).some((n) => n.blocks[0]?.text === 'ОБЗОР'));
 });
 
+test('a copy keeps text its version carried from an earlier packet, and keeps it after it was stored', () => {
+  for (const stored of [false, true]) {
+    const [a, b, c] = devices(['a', 'b', 'c'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
+    a.edit('n', { blocks: [text('1', 'своё')] });
+    const a1 = a.send();
+    a.edit('n', { title: 'A' });
+    const a2 = a.send();
+    b.edit('n', { title: 'B' });
+    const pb = b.send();
+    c.edit('n', { blocks: [text('1', 'от C')] });
+    const pc = c.send();
+    a.get(pb);
+    const extra: ReturnType<Device['send']>[] = [];
+    if (stored) {
+      // a settles the title on the original, which stores the copy it saw.
+      a.edit('n', { title: 'B2' });
+      extra.push(a.send());
+    }
+    const [copy] = a.copies('n');
+    assert.equal(a.notes.n.blocks[0].text, 'своё');
+    a.edit(copy.id, { blocks: [text('1', 'в копии')] });
+    extra.push(a.send());
+    for (const d of [a, b, c]) d.get(a1, a2, pb, pc, ...extra);
+    for (const d of [b, c]) assert.deepEqual(d.notes, a.notes);
+    assert.ok(Object.values(a.notes).some((n) => n.blocks[0]?.text === 'своё'), `stored: ${stored}`);
+    assert.deepEqual(Replica.fromSnapshot('late', a.replica.snapshot()).materialize(), a.notes);
+  }
+});
+
+test('copies belong to the versions that wrote their text: settling the original brings back nothing deleted', () => {
+  const [a, z, m] = devices(['a', 'z', 'm'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
+  a.edit('n', { blocks: [text('1', 'текст A')] });
+  const a1 = a.send();
+  a.edit('n', { title: 'заголовок A' });
+  const a2 = a.send();
+  z.edit('n', { title: 'заголовок Z', blocks: [text('1', 'текст Z')] });
+  const pz = z.send();
+  m.get(a1, a2, pz);
+  const seen = m.copies('n').map((n) => n.id);
+  // m deletes every copy it sees, then settles the title on the original.
+  for (const id of seen) m.purge(id);
+  const gone = m.send();
+  m.edit('n', { title: 'итог' });
+  const settled = m.send();
+  assert.deepEqual(m.copies('n'), []);
+  for (const d of [a, z]) d.get(a1, a2, pz, gone, settled);
+  for (const d of [a, z]) assert.deepEqual(d.notes, m.notes);
+});
+
+test('a copy changed, trashed or deleted while the original showed its text keeps that text alive when the original loses it', () => {
+  const run = (act: (d: Device, id: string) => void) => {
+    const [a, b, c] = devices(['a', 'b', 'c'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
+    a.edit('n', { title: 'A' });
+    const a1 = a.send();
+    a.edit('n', { blocks: [text('1', 'текст A')] });
+    const a2 = a.send();
+    c.edit('n', { blocks: [text('1', 'текст C')] });
+    const pc = c.send();
+    b.edit('n', { title: 'B' });
+    const pb = b.send();
+    // m-like device a sees the body conflict: the original keeps a's title, the copy has a's body.
+    a.get(pc);
+    const copy = a.copies('n').find((n) => n.blocks[0].text === 'текст A')!;
+    assert.equal(a.notes.n.title, 'A');
+    act(a, copy.id);
+    const change = a.send();
+    // b's concurrent title wins over a's: 'A' must stay somewhere live.
+    for (const d of [a, b, c]) d.get(a1, a2, pc, pb, change);
+    for (const d of [b, c]) assert.deepEqual(d.notes, a.notes);
+    assert.ok(Object.values(a.notes).some((n) => n.title === 'A' && n.deletedAt === null));
+  };
+  run((d, id) => d.purge(id));
+  run((d, id) => d.edit(id, { title: 'другое' }));
+  run((d, id) => d.edit(id, { deletedAt: 7 }));
+});
+
 test('example pages on a second device are not duplicated, and an edited example is no conflict', () => {
   const seed = seedNotes(0);
   const a = new Device('a', seedNotes(1000));
@@ -813,16 +944,55 @@ test('example pages on a second device are not duplicated, and an edited example
 });
 
 test('a page that is not a valid note is left out of the commit and reported, the rest is sent', () => {
-  const [a] = devices(['a'], page('n'), page('m', { order: 1 }));
+  const [a] = devices(['a'], page('n'), page('m', { order: 1 }), page('k', { order: 2 }));
   a.put({ ...a.notes.n, parentId: '' });
+  a.put({ ...a.notes.k, constructor: 'чужое поле' } as Note);
   a.edit('m', { title: 'Дошло' });
-  const changes = { n: a.notes.n, m: a.notes.m };
+  const changes = { n: a.notes.n, m: a.notes.m, k: a.notes.k };
   const { packet, delta, rejected } = a.replica.commit(changes);
-  assert.deepEqual(rejected, ['n']);
+  assert.deepEqual(rejected, ['k', 'n']);
   assert.deepEqual(packet?.pages.map((c) => c.id), ['m']);
+  assert.ok(parsePacket(encodePacket(packet!)).ok);
+  assert.ok(parseSnapshot(encodeSnapshot(a.replica.snapshot())).ok);
   // Storage keeps its own note n; only m's merged time could come back.
   assert.ok(delta.put.every((n) => n.id === 'm'));
   assert.equal(a.replica.note('n')?.parentId, null);
+});
+
+test('records are the same in every arrival order when several devices created a page and one deleted it', () => {
+  const seed = seedNotes(0);
+  // a runs a newer app whose example page has one more field; b runs this one.
+  const newer = { ...seed, weekly: { ...seed.weekly, extra: 'новое поле' } as Note };
+  const a = new Device('a', { weekly: { ...seedNotes(1000).weekly, extra: 'новое поле' } as Note });
+  const b = new Device('b', { weekly: seedNotes(2000).weekly });
+  const a1 = a.send(newer);
+  a.edit('weekly', { title: 'Неделя' });
+  const a2 = a.send(newer);
+  const b1 = b.send(seed);
+  b.purge('weekly');
+  const b2 = b.send(seed);
+  b.put({ ...seedNotes(3000).weekly, id: 'weekly' });
+  const b3 = b.send(seed);
+  const first = Replica.create('r1');
+  first.receive([b1, b2, b3]);
+  first.receive([a1, a2]);
+  const second = Replica.create('r2');
+  second.receive([a1, a2]);
+  second.receive([b1, b2, b3]);
+  assert.deepEqual(first.snapshot().pages, second.snapshot().pages);
+  assert.deepEqual(first.materialize(), second.materialize());
+});
+
+test('a packet whose base skips part of the history still leaves a replica that saves and restores', () => {
+  const [m, a] = devices(['m', 'a'], page('n'));
+  a.edit('n', { title: 'от a' });
+  m.get(a.send());
+  // Hand-made: q builds on a's change but does not name m's, which that change was made on.
+  const odd: Packet = { format: FORMAT, kind: 'packet', device: 'q', seq: 1,
+    pages: [{ id: 'n', base: { a: 1 }, fields: ['favorite'], note: { ...m.notes.n, favorite: true } }] };
+  m.get(odd);
+  const back = Replica.restore(JSON.parse(JSON.stringify(m.replica.save())));
+  assert.deepEqual(back.materialize(), m.replica.materialize());
 });
 
 test('a commit stores the merged note back when only the time changed', () => {

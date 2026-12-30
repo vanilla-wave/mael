@@ -57,7 +57,9 @@ function readFields(x: unknown): string[] | null {
 
 /** Strict: a page that is not exactly a note is malformed, never repaired or read as missing. Unknown keys stay. */
 export function readPage(x: unknown, id: string): Note | null {
-  if (!record(x) || x.id !== id || !isId(id) || Object.hasOwn(x, '__proto__')) return null;
+  // Keys named like Object.prototype members could never travel as fields, so no note carries one.
+  if (!record(x) || x.id !== id || !isId(id) || Object.keys(x).some((k) => Object.hasOwn(Object.prototype, k)) ||
+      Object.hasOwn(x, '__proto__')) return null;
   if (x.parentId !== null && (!isId(x.parentId) || x.parentId === id)) return null;
   if (x.conflictOf !== undefined && !isId(x.conflictOf)) return null;
   if (typeof x.title !== 'string' || typeof x.icon !== 'string' || typeof x.cover !== 'string' ||
@@ -89,6 +91,11 @@ function readChange(x: unknown): Change | null {
   const fields = readFields(x.fields);
   const note = readPage(x.note, x.id);
   return fields && note && x.purged === undefined ? { id: x.id, base, fields, note, ...extra } : null;
+}
+
+/** True when a change reads back as itself: nothing leaves a device that a reader would reject. */
+export function readable(change: PageChange): boolean {
+  return readChange(JSON.parse(JSON.stringify(change))) !== null;
 }
 
 /** The page change as it travels. */
@@ -135,7 +142,7 @@ export function encodePacket(packet: Packet): string {
 
 /** A version as written. A deletion that names fields is not one, and stays malformed for the reader. */
 export function wireVersion(v: Version): unknown {
-  if (v.note || v.fields.length) return v;
+  if (v.note !== null || v.fields.length) return v;
   return { device: v.device, seq: v.seq, base: v.base, purged: true, ...(v.kept ? { kept: v.kept } : {}) };
 }
 
@@ -174,13 +181,15 @@ export function readSnapshot(raw: unknown): Parsed<SyncSnapshot> {
       keys.add(ver.device + '.' + ver.seq);
       versions.push(ver);
     }
-    // A version holds everything it was made on: a base that skips part of its history, or a loop, is damage.
-    for (const v of versions) {
-      for (const w of versions) {
-        if (w !== v && (v.base[w.device] ?? 0) >= w.seq &&
-            Object.entries(w.base).some(([d, s]) => (v.base[d] ?? 0) < s)) return { ok: false, error: 'malformed' };
-      }
+    // No version can be made on itself: a loop of bases is damage. (Packets cannot form one, since each
+    // waits for its bases, so a snapshot accepts whatever applying packets could have produced.)
+    const after = (w: Version, v: Version) => w !== v && (v.base[w.device] ?? 0) >= w.seq;
+    const reach = new Map(versions.map((v) => [v, new Set(versions.filter((w) => after(v, w)))]));
+    for (let grown = true; grown;) {
+      grown = false;
+      for (const set of reach.values()) for (const w of [...set]) for (const x of reach.get(w)!) if (!set.has(x)) grown = !!set.add(x);
     }
+    if (versions.some((v) => reach.get(v)!.has(v))) return { ok: false, error: 'malformed' };
     pages.push([id, versions]);
   }
   return { ok: true, value: { format: raw.format as number, kind: 'snapshot', clock, pages } };
