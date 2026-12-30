@@ -198,6 +198,13 @@ export class FakeDrive {
     });
   }
 
+  /** Creation time in ms; files made at one moment share it. */
+  createdTime(file: FakeFile): number {
+    return Date.UTC(2026, 0, 1) + file.created * this.tick;
+  }
+  /** Milliseconds between creations; 0 makes every file share one moment. */
+  tick = 1000;
+
   /** What the user, through this app, can see. */
   private visible(file: FakeFile | undefined): file is FakeFile {
     return !!file && file.app;
@@ -215,7 +222,7 @@ export class FakeDrive {
       explicitlyTrashed: file.explicitlyTrashed,
       ownedByMe: file.owner === 'me',
       owners: [{ me: file.owner === 'me', kind: 'drive#user' }],
-      createdTime: new Date(Date.UTC(2026, 0, 1, 0, 0, file.created)).toISOString(),
+      createdTime: new Date(this.createdTime(file)).toISOString(),
       // size is an int64 string; folders have none.
       ...(file.mimeType === FOLDER_MIME ? {} : { size: String(file.data.length) }),
     };
@@ -360,6 +367,7 @@ export class FakeDrive {
       [/^appProperties has \{ key='([^']*)' and value='([^']*)' \}/, (m) => (f) => f.appProperties[m[1]] === m[2]],
       [/^trashed = (true|false)/, (m) => (f) => this.trashed(f) === (m[1] === 'true')],
       [/^mimeType = '([^']*)'/, (m) => (f) => f.mimeType === m[1]],
+      [/^createdTime >= '([^']*)'/, (m) => (f) => this.createdTime(f) >= Date.parse(m[1])],
       [/^'me' in owners/, () => (f) => f.owner === 'me'],
       [/^'([^']*)' in parents/, (m) => (f) => f.parents.includes(m[1])],
     ];

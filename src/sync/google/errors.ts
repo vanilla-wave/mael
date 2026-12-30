@@ -20,7 +20,6 @@ export function retryAfterSeconds(header: string | null, now: number): number | 
 
 function kindOf(status: number, reasons: string[], paged: boolean): CloudError['kind'] {
   if (status === 401) return 'auth';
-  if (status === 404) return 'missing';
   if (status === 429) return 'rate';
   // Rate limits and refusals share 403; only the reason tells them apart.
   if (status === 403) {
@@ -31,7 +30,8 @@ function kindOf(status: number, reasons: string[], paged: boolean): CloudError['
   }
   // How Drive rejects a page token is not documented, only that a rejected one is discarded
   // and the listing starts over; the token is the only part of a paged request that varies.
-  if (status === 400 && paged) return 'cursor';
+  if (paged && status >= 400 && status < 500) return 'cursor';
+  if (status === 404) return 'missing';
   // The guide asks to retry 5xx with exponential backoff, the same as rate limits.
   if (status >= 500) return 'rate';
   return 'other';
