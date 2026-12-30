@@ -1,34 +1,72 @@
 // Native storage (iOS, Android): expo-sqlite. Metro picks this file over storage.ts on native.
 import * as SQLite from 'expo-sqlite';
-import { StaleWrite, type Backend, type Loaded, type WriteBatch } from './backend';
+import {
+  StaleWrite, changesNotes, listeners, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
+} from './backend';
 
 const DB_FILE = 'listy.db';
-const SCHEMA_VERSION = 1;
+// 2: pending marks and sync records. Version 1 code refuses it as newer.
+const SCHEMA_VERSION = 2;
 const UI_KEY = 'ui';
 const INIT_KEY = 'initialized';
 const REVISION_KEY = 'revision';
+const SYNC_REVISION_KEY = 'syncRevision';
 
 type Row = { id: string; data: string };
 type MetaRow = { key: string; value: string };
+type Transaction = SQLite.SQLiteDatabase;
 
-export function sqliteBackend(file: string = DB_FILE): Backend {
+async function meta(tx: Transaction, key: string): Promise<string> {
+  return (await tx.getFirstAsync<MetaRow>('SELECT value FROM meta WHERE key = ?', key))?.value ?? '';
+}
+
+async function each(tx: Transaction, sql: string, rows: SQLite.SQLiteBindValue[][]): Promise<void> {
+  if (!rows.length) return;
+  const statement = await tx.prepareAsync(sql);
+  try {
+    for (const row of rows) await statement.executeAsync(...row);
+  } finally {
+    await statement.finalizeAsync();
+  }
+}
+
+async function version(d: Transaction): Promise<number> {
+  const row = await d.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  const found = row?.user_version ?? 0;
+  // Written by a newer app version: never touch it.
+  if (found > SCHEMA_VERSION) throw new Error(`Database schema ${found} is newer than ${SCHEMA_VERSION}`);
+  return found;
+}
+
+// Per file, so a commit through any backend on a database reaches every store on it.
+const watching = new Map<string, ReturnType<typeof listeners>>();
+
+export function sqliteBackend(file: string = DB_FILE): SyncBackend {
   let db: Promise<SQLite.SQLiteDatabase> | null = null;
+  const watchers = watching.get(file) ?? watching.set(file, listeners()).get(file)!;
 
   async function setup(): Promise<SQLite.SQLiteDatabase> {
     const d = await SQLite.openDatabaseAsync(file);
-    const row = await d.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-    const version = row?.user_version ?? 0;
-    if (version > SCHEMA_VERSION) {
-      // Written by a newer app version: never touch it.
+    try {
+      await version(d);
+      await d.execAsync('PRAGMA journal_mode = WAL');
+      // One transaction: an interrupted upgrade leaves version 1 as it was.
+      await d.withExclusiveTransactionAsync(async (tx) => {
+        if ((await version(tx)) === SCHEMA_VERSION) return;
+        for (const sql of [
+          'CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL)',
+          'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)',
+          'CREATE TABLE IF NOT EXISTS sync (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)',
+          'CREATE TABLE IF NOT EXISTS pending (id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID',
+          // Nothing written before marks existed was ever sent, unreadable records included.
+          'INSERT OR IGNORE INTO pending (id) SELECT id FROM notes',
+          `PRAGMA user_version = ${SCHEMA_VERSION}`,
+        ]) await tx.execAsync(sql);
+      });
+    } catch (e) {
       await d.closeAsync().catch(() => {});
-      throw new Error(`Database schema ${version} is newer than ${SCHEMA_VERSION}`);
+      throw e;
     }
-    await d.execAsync(
-      `PRAGMA journal_mode = WAL;
-       CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL);
-       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
-       PRAGMA user_version = ${SCHEMA_VERSION};`,
-    );
     return d;
   }
 
@@ -63,20 +101,12 @@ export function sqliteBackend(file: string = DB_FILE): Backend {
       const d = await open();
       await d.withExclusiveTransactionAsync(async (tx) => {
         if (batch.nextRevision) {
-          const row = await tx.getFirstAsync<MetaRow>('SELECT value FROM meta WHERE key = ?', REVISION_KEY);
-          const revision = row?.value ?? '';
-          if (batch.revision !== undefined && batch.revision !== revision) throw new StaleWrite();
+          if (batch.revision !== undefined && batch.revision !== (await meta(tx, REVISION_KEY))) throw new StaleWrite();
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', REVISION_KEY, batch.nextRevision);
         }
-        if (batch.put.length) {
-          const put = await tx.prepareAsync('INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)');
-          try {
-            for (const [id, json] of batch.put) await put.executeAsync(id, json);
-          } finally {
-            await put.finalizeAsync();
-          }
-        }
-        for (const id of batch.remove) await tx.runAsync('DELETE FROM notes WHERE id = ?', id);
+        await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', batch.put);
+        await each(tx, 'DELETE FROM notes WHERE id = ?', batch.remove.map((id) => [id]));
+        await each(tx, 'INSERT OR IGNORE INTO pending (id) VALUES (?)', touched(batch).map((id) => [id]));
         if (batch.ui !== undefined) {
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', UI_KEY, batch.ui);
         }
@@ -85,9 +115,46 @@ export function sqliteBackend(file: string = DB_FILE): Backend {
         }
       });
     },
+
+    async readSync(ids = []): Promise<SyncRead> {
+      const d = await open();
+      const read: SyncRead = { revision: '', syncRevision: '', pending: [], notes: [], records: [] };
+      await d.withExclusiveTransactionAsync(async (tx) => {
+        read.revision = await meta(tx, REVISION_KEY);
+        read.syncRevision = await meta(tx, SYNC_REVISION_KEY);
+        read.pending = (await tx.getAllAsync<{ id: string }>('SELECT id FROM pending')).map((r) => r.id);
+        const rows = ids === 'all'
+          ? await tx.getAllAsync<Row>('SELECT id, data FROM notes')
+          : await tx.getAllAsync<Row>(
+            'SELECT id, data FROM notes WHERE id IN (SELECT id FROM pending UNION SELECT value FROM json_each(?))',
+            JSON.stringify(ids),
+          );
+        read.notes = rows.map((r) => [r.id, r.data]);
+        read.records = (await tx.getAllAsync<MetaRow>('SELECT key, value FROM sync')).map((r) => [r.key, r.value]);
+      });
+      return read;
+    },
+
+    async commitSync(commit): Promise<void> {
+      const d = await open();
+      await d.withExclusiveTransactionAsync(async (tx) => {
+        if (commit.revision !== (await meta(tx, REVISION_KEY)) ||
+          commit.syncRevision !== (await meta(tx, SYNC_REVISION_KEY))) throw new StaleWrite();
+        await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', commit.put ?? []);
+        await each(tx, 'DELETE FROM notes WHERE id = ?', (commit.remove ?? []).map((id) => [id]));
+        await each(tx, 'INSERT OR REPLACE INTO sync (key, value) VALUES (?, ?)', commit.putRecords ?? []);
+        await each(tx, 'DELETE FROM sync WHERE key = ?', (commit.removeRecords ?? []).map((key) => [key]));
+        await each(tx, 'DELETE FROM pending WHERE id = ?', (commit.clear ?? []).map((id) => [id]));
+        const revisions = changesNotes(commit) ? [SYNC_REVISION_KEY, REVISION_KEY] : [SYNC_REVISION_KEY];
+        await each(tx, 'INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', revisions.map((key) => [key, commit.nextRevision]));
+      });
+      if (changesNotes(commit)) watchers.notify();
+    },
+
+    watch: watchers.add,
   };
 }
 
-export function createBackend(): Backend {
+export function createBackend(): SyncBackend {
   return sqliteBackend();
 }

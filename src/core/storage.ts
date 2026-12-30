@@ -1,14 +1,20 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
 import { recoverEdits } from './recovery';
-import { StaleWrite, type Backend, type Loaded, type WriteBatch } from './backend';
+import {
+  StaleWrite, changesNotes, listeners, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
+} from './backend';
 
 const DB_NAME = 'listy';
-const DB_VERSION = 1;
+// 2: pending marks and sync records. Version 1 code refuses it with VersionError.
+const DB_VERSION = 2;
 const NOTES = 'notes';
 const META = 'meta';
+const PENDING = 'pending';
+const SYNC = 'sync';
 const UI_KEY = 'ui';
 const INIT_KEY = 'initialized';
 const REVISION_KEY = 'revision';
+const SYNC_REVISION_KEY = 'syncRevision';
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -25,7 +31,7 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): Backend {
+export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): SyncBackend {
   let db: Promise<IDBDatabase> | null = null;
 
   function open(): Promise<IDBDatabase> {
@@ -36,10 +42,20 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       let settled = false;
       // A database written by a newer app version fails with VersionError and is left untouched.
       const req = idb.open(name, DB_VERSION);
+      // Runs in one versionchange transaction: an interrupted upgrade leaves version 1 as it was.
       req.onupgradeneeded = () => {
         const d = req.result;
         if (!d.objectStoreNames.contains(NOTES)) d.createObjectStore(NOTES);
         if (!d.objectStoreNames.contains(META)) d.createObjectStore(META);
+        if (!d.objectStoreNames.contains(SYNC)) d.createObjectStore(SYNC);
+        if (!d.objectStoreNames.contains(PENDING)) {
+          // Nothing written before marks existed was ever sent, unreadable records included.
+          const pending = d.createObjectStore(PENDING);
+          const keys = req.transaction!.objectStore(NOTES).getAllKeys();
+          keys.onsuccess = () => {
+            for (const id of keys.result) pending.put(true, id);
+          };
+        }
       };
       req.onsuccess = () => {
         const d = req.result;
@@ -151,9 +167,10 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
 
   async function write(batch: WriteBatch, replayKey?: string): Promise<void> {
     const d = await open();
-    const tx = d.transaction([NOTES, META], 'readwrite');
+    const tx = d.transaction([NOTES, META, PENDING], 'readwrite');
     const notes = tx.objectStore(NOTES);
     const meta = tx.objectStore(META);
+    const pending = tx.objectStore(PENDING);
     let stale = false;
     const check = meta.get(REVISION_KEY);
     check.onsuccess = () => {
@@ -164,6 +181,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       }
       for (const [id, json] of batch.put) notes.put(json, id);
       for (const id of batch.remove) notes.delete(id);
+      for (const id of touched(batch)) pending.put(true, id);
       if (batch.ui !== undefined) meta.put(batch.ui, UI_KEY);
       if (batch.initialize) meta.put(true, INIT_KEY);
       if (batch.nextRevision) {
@@ -195,9 +213,97 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     return { revision: revision ?? '', initialized: init === true, notes, ui: ui ?? null };
   }
 
+  async function readSync(ids: readonly string[] | 'all' = []): Promise<SyncRead> {
+    const d = await open();
+    const tx = d.transaction([NOTES, META, PENDING, SYNC], 'readonly');
+    const notesStore = tx.objectStore(NOTES);
+    const meta = tx.objectStore(META);
+    const revision = meta.get(REVISION_KEY);
+    const syncRevision = meta.get(SYNC_REVISION_KEY);
+    const recordKeys = tx.objectStore(SYNC).getAllKeys();
+    const recordValues = tx.objectStore(SYNC).getAll();
+    const pending = tx.objectStore(PENDING).getAllKeys();
+    const all = ids === 'all' ? [notesStore.getAllKeys(), notesStore.getAll()] as const : null;
+    const some: Array<[string, IDBRequest]> = [];
+    // Request notes from inside the transaction, as soon as the marks are known.
+    pending.onsuccess = () => {
+      if (all) return;
+      for (const id of new Set([...pending.result.map(String), ...ids])) some.push([id, notesStore.get(id)]);
+    };
+    await done(tx);
+    const notes: Array<[string, unknown]> = all
+      ? all[0].result.map((key, i) => [String(key), all[1].result[i]])
+      : some.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]);
+    return {
+      revision: revision.result ?? '',
+      syncRevision: syncRevision.result ?? '',
+      pending: pending.result.map(String),
+      notes,
+      records: recordKeys.result.map((key, i) => [String(key), recordValues.result[i]]),
+    };
+  }
+
+  // Other tabs learn about sync commits here. Their own note writes reach a tab as StaleWrite.
+  const watchers = listeners();
+  let channel: BroadcastChannel | null = null;
+  function watch(changed: () => void): () => void {
+    if (!channel && typeof BroadcastChannel === 'function') {
+      channel = new BroadcastChannel(name + ':sync');
+      channel.onmessage = () => watchers.notify();
+      (channel as { unref?: () => void }).unref?.();
+    }
+    const stop = watchers.add(changed);
+    return () => {
+      stop();
+      if (!watchers.size) {
+        channel?.close();
+        channel = null;
+      }
+    };
+  }
+
+  const commitSync: SyncBackend['commitSync'] = async (commit) => {
+    const d = await open();
+    const tx = d.transaction([NOTES, META, PENDING, SYNC], 'readwrite');
+    const notes = tx.objectStore(NOTES);
+    const meta = tx.objectStore(META);
+    const pending = tx.objectStore(PENDING);
+    const sync = tx.objectStore(SYNC);
+    let stale = false;
+    const revision = meta.get(REVISION_KEY);
+    const syncRevision = meta.get(SYNC_REVISION_KEY);
+    syncRevision.onsuccess = () => {
+      if (commit.revision !== (revision.result ?? '') || commit.syncRevision !== (syncRevision.result ?? '')) {
+        stale = true;
+        return;
+      }
+      for (const [id, json] of commit.put ?? []) notes.put(json, id);
+      for (const id of commit.remove ?? []) notes.delete(id);
+      for (const [key, value] of commit.putRecords ?? []) sync.put(value, key);
+      for (const key of commit.removeRecords ?? []) sync.delete(key);
+      for (const id of commit.clear ?? []) pending.delete(id);
+      meta.put(commit.nextRevision, SYNC_REVISION_KEY);
+      if (changesNotes(commit)) meta.put(commit.nextRevision, REVISION_KEY);
+    };
+    await done(tx);
+    if (stale) throw new StaleWrite();
+    if (!changesNotes(commit)) return;
+    watchers.notify();
+    try {
+      const sender = channel ?? new BroadcastChannel(name + ':sync');
+      sender.postMessage(commit.nextRevision);
+      if (sender !== channel) sender.close();
+    } catch {
+      // Without BroadcastChannel other tabs still reload on their next StaleWrite.
+    }
+  };
+
   return {
     checkpoint,
     write,
+    readSync,
+    commitSync,
+    watch,
     async load() {
       // A failed read must leave storage untouched, even when a journal exists.
       const data = await read();
@@ -206,6 +312,6 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
   };
 }
 
-export function createBackend(): Backend {
+export function createBackend(): SyncBackend {
   return indexedDbBackend();
 }

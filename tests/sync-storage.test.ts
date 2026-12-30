@@ -1,0 +1,435 @@
+// One contract for every backend: memory, IndexedDB (fake-indexeddb) and SQLite (Node's engine).
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { IDBObjectStore, indexedDB } from 'fake-indexeddb';
+import { StaleWrite, memoryBackend, type SyncBackend, type WriteBatch } from '../src/core/backend';
+import { exportArchive } from '../src/core/archive';
+import { newId, openStoreWith, type Note, type Snapshot, type Store } from '../src/core/index';
+import { indexedDbBackend } from '../src/core/storage';
+
+const shim = path.join(__dirname, 'support', 'expo-sqlite.mjs');
+registerHooks({
+  resolve: (specifier, context, next) =>
+    specifier === 'expo-sqlite' ? { url: pathToFileURL(shim).href, shortCircuit: true } : next(specifier, context),
+});
+
+type Sqlite = typeof import('../src/core/storage.native');
+type Control = { directory: string; failAfter: number };
+let sqliteBackend: Sqlite['sqliteBackend'];
+let control: Control;
+const directory = mkdtempSync(path.join(tmpdir(), 'mael-sqlite-'));
+before(async () => {
+  ({ sqliteBackend } = await import('../src/core/storage.native'));
+  ({ control } = await import(shim));
+  control.directory = directory;
+});
+after(() => rmSync(directory, { recursive: true, force: true }));
+
+// Fail the n-th object store write from now, inside its transaction, like a crash would.
+let idbFailAfter = Infinity;
+for (const method of ['put', 'delete'] as const) {
+  const original = IDBObjectStore.prototype[method] as (...args: unknown[]) => IDBRequest;
+  (IDBObjectStore.prototype as unknown as Record<string, unknown>)[method] = function (this: IDBObjectStore, ...args: unknown[]) {
+    if (idbFailAfter-- <= 0) {
+      idbFailAfter = Infinity;
+      throw new Error('Simulated crash');
+    }
+    return original.apply(this, args);
+  };
+}
+
+const page = (id: string, parentId: string | null, order: number, title = id): Note => ({
+  id, parentId, title, icon: '', cover: '', blocks: [{ id: 'x', type: 'text', text: 'Текст ' + id }],
+  favorite: false, deletedAt: null, createdAt: 1, updatedAt: 1, order,
+});
+const seed = (): Snapshot => ({
+  notes: { a: page('a', null, 0), c: page('c', 'a', 0), b: page('b', null, 1) },
+  selectedId: 'a',
+  expanded: [],
+});
+const options = { saveDelay: 60000, retryDelay: 60000 };
+const sorted = (ids: Iterable<string>) => [...ids].sort();
+const json = (note: Note) => JSON.stringify(note);
+
+async function until(condition: () => boolean) {
+  for (let i = 0; !condition(); i++) {
+    if (i > 500) throw new Error('Timed out');
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+/** Plays the engine: takes every mark, optionally with more changes. */
+async function commit(backend: SyncBackend, extra: Partial<Parameters<SyncBackend['commitSync']>[0]> = {}) {
+  const read = await backend.readSync();
+  await backend.commitSync({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(), clear: read.pending, ...extra });
+}
+const pending = async (backend: SyncBackend) => sorted((await backend.readSync()).pending);
+
+type Kit = { make(db: string): SyncBackend; crash?(n: number): void };
+let run = 0;
+const kits: Record<string, Kit> = {
+  memory: (() => {
+    const made = new Map<string, SyncBackend>();
+    return {
+      make: (db) => made.get(db) ?? made.set(db, memoryBackend()).get(db)!,
+    };
+  })(),
+  IndexedDB: {
+    make: (db) => indexedDbBackend(`contract-${run}-${db}`, indexedDB),
+    crash: (n) => (idbFailAfter = n),
+  },
+  SQLite: {
+    make: (db) => sqliteBackend(`contract-${run}-${db}.db`),
+    crash: (n) => (control.failAfter = n),
+  },
+};
+
+for (const [name, kit] of Object.entries(kits)) {
+  describe(name, () => {
+    before(() => void run++);
+
+    test('every note write marks its pages, deletions included, and selection marks nothing', async () => {
+      const backend = kit.make('marks');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      assert.deepEqual(await pending(backend), ['a', 'b', 'c'], 'first-launch seed');
+      await commit(backend);
+      store.select('b');
+      store.toggle('a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), [], 'selection and expanded branches');
+
+      store.update('a', { title: 'Правка' });
+      const id = store.create(null);
+      store.trash('a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), sorted(['a', 'c', id]));
+      await commit(backend);
+      store.purge('a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), ['a', 'c'], 'permanent deletion');
+      assert.deepEqual((await backend.readSync(['a', 'c'])).notes, []);
+      await commit(backend);
+
+      const archive = exportArchive({ notes: { z: page('z', null, 0) }, selectedId: 'z', expanded: [] });
+      store.importArchive(archive);
+      await store.flush();
+      const imported = Object.keys(store.getSnapshot().notes).filter((x) => x !== id && x !== 'b');
+      assert.deepEqual(await pending(backend), imported);
+    });
+
+    test('a sync commit writes notes, records and cleared marks together without marking its own notes', async () => {
+      const backend = kit.make('commit');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      const before = await backend.readSync();
+      await commit(backend, {
+        put: [['remote', json(page('remote', null, 5))], ['a', json(page('a', null, 0, 'Из облака'))]],
+        remove: ['b'],
+        putRecords: [['cursor', '1'], ['device', 'd1']],
+        clear: ['a', 'b'],
+      });
+      const read = await backend.readSync(['remote', 'a', 'b']);
+      assert.deepEqual(read.pending, ['c']);
+      assert.notEqual(read.revision, before.revision);
+      assert.deepEqual(sorted(read.notes.map(([id]) => id)), ['a', 'c', 'remote']);
+      assert.deepEqual(new Map(read.records), new Map([['cursor', '1'], ['device', 'd1']]));
+      assert.equal((await backend.readSync('all')).notes.length, 3);
+
+      // Records alone leave the notebook revision, and so every open store, alone.
+      await commit(backend, { putRecords: [['device', 'd2']], removeRecords: ['cursor'], clear: [] });
+      const records = await backend.readSync();
+      assert.equal(records.revision, read.revision);
+      assert.deepEqual(records.records, [['device', 'd2']]);
+      assert.deepEqual(records.pending, ['c']);
+    });
+
+    test('a commit on an outdated read is refused whole and cannot swallow a later edit', async () => {
+      const backend = kit.make('stale');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const read = await backend.readSync();
+      store.update('a', { title: 'После чтения' });
+      await store.flush();
+      const attempt = {
+        revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(),
+        put: [['x', json(page('x', null, 9))]] as Array<[string, string]>, putRecords: [['k', 'v']] as Array<[string, string]>,
+        clear: ['a'],
+      };
+      await assert.rejects(backend.commitSync(attempt), StaleWrite);
+      const after = await backend.readSync(['x']);
+      assert.deepEqual(after.pending, ['a']);
+      assert.deepEqual(after.notes.map(([id]) => id), ['a']);
+      assert.deepEqual(after.records, []);
+
+      // Two engines on the same read: only the first one commits, even without notes.
+      const shared = await backend.readSync();
+      const records = (value: string) => ({
+        revision: shared.revision, syncRevision: shared.syncRevision, nextRevision: newId(), putRecords: [['seq', value]] as Array<[string, string]>,
+      });
+      await backend.commitSync(records('1'));
+      await assert.rejects(backend.commitSync(records('2')), StaleWrite);
+      assert.deepEqual((await backend.readSync()).records, [['seq', '1']]);
+    });
+
+    test('the open store shows a sync commit, keeps what is being typed and remounts nothing', async () => {
+      const backend = kit.make('open');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const c = store.getSnapshot().notes.c;
+      const key = store.editorKey('a');
+      store.update('a', { title: 'Набираю' });
+      await commit(backend, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+      await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+      const snap = store.getSnapshot();
+      assert.equal(snap.notes.a.title, 'Набираю');
+      assert.equal(snap.notes.c, c, 'an unaffected page keeps its object');
+      assert.equal(store.editorKey('a'), key);
+      assert.equal(snap.selectedId, 'a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), ['a']);
+      const reopened = (await openStoreWith(seed(), kit.make('open'), options)).getSnapshot();
+      assert.equal(reopened.notes.a.title, 'Набираю');
+      assert.equal(reopened.notes.b.title, 'Из облака');
+    });
+
+    test('a page changed on both sides keeps both versions and the editor of the local one', async () => {
+      const backend = kit.make('both');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const key = store.editorKey('a');
+      store.update('a', { title: 'Моя версия' });
+      await commit(backend, { put: [['a', json(page('a', null, 0, 'Чужая версия'))]] });
+      await until(() => store.getSnapshot().notes.a.title === 'Чужая версия');
+      const snap = store.getSnapshot();
+      const copy = snap.notes[snap.selectedId!];
+      assert.equal(copy.title, 'Моя версия');
+      assert.equal(copy.conflictOf, 'a');
+      assert.equal(store.editorKey(copy.id), key, 'the editor being typed in is not remounted');
+      await store.flush();
+      assert.deepEqual(await pending(backend), [copy.id]);
+    });
+
+    if (kit.crash) {
+      test('a crash at any point of a write or a sync commit applies all of it or nothing', async () => {
+        for (let n = 0, crashed = true; crashed; n++) {
+          crashed = false;
+          const backend = kit.make('crash-' + n);
+          const store = await openStoreWith(seed(), backend, options);
+          await store.flush();
+          await commit(backend);
+          const read = await backend.readSync('all');
+          const batch: WriteBatch = {
+            revision: read.revision, nextRevision: newId(),
+            put: [['a', json(page('a', null, 0, 'Новое'))], ['n', json(page('n', null, 3))]], remove: ['b'],
+          };
+          kit.crash!(n);
+          await backend.write(batch).catch(() => (crashed = true));
+          kit.crash!(Infinity);
+          const written = await backend.readSync('all');
+          if (crashed) assert.deepEqual(written, read, `write crashed after ${n} steps`);
+          else assert.deepEqual(sorted(written.pending), ['a', 'b', 'n']);
+
+          kit.crash!(n);
+          await commit(backend, {
+            put: [['r', json(page('r', null, 4))]], remove: ['c'], putRecords: [['seq', String(n)]],
+          }).catch(() => (crashed = true));
+          kit.crash!(Infinity);
+          const committed = await backend.readSync('all');
+          if (committed.syncRevision === written.syncRevision) {
+            assert.ok(crashed);
+            assert.deepEqual(committed, written, `sync commit crashed after ${n} steps`);
+          } else {
+            assert.deepEqual(committed.pending, []);
+            assert.deepEqual(committed.records, [['seq', String(n)]]);
+            const expected = written.notes.map(([id]) => id).filter((id) => id !== 'c').concat('r');
+            assert.deepEqual(sorted(committed.notes.map(([id]) => id)), sorted(expected));
+          }
+        }
+      });
+    }
+  });
+}
+
+test('a sync commit through another SQLite connection reaches the open store', async () => {
+  const store = await openStoreWith(seed(), sqliteBackend('connections.db'), options);
+  await store.flush();
+  await commit(sqliteBackend('connections.db'), { put: [['b', json(page('b', null, 1, 'Через другое соединение'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Через другое соединение');
+});
+
+test('other tabs show a sync commit made in one of them', async () => {
+  const store = await openStoreWith(seed(), indexedDbBackend('tabs', indexedDB), options);
+  await store.flush();
+  const engineTab = indexedDbBackend('tabs', indexedDB);
+  await commit(engineTab, { put: [['b', json(page('b', null, 1, 'Из другой вкладки'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Из другой вкладки');
+});
+
+test('replaying a closed tab\'s journal marks what it writes, also after a sync commit', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('journal-marks', indexedDB);
+  const engine = make();
+  // No other store stays open: it would reload on the sync commit and replay the journal first.
+  await engine.write({ revision: '', nextRevision: newId(), put: Object.values(seed().notes).map((n) => [n.id, json(n)]), remove: [], initialize: true });
+  await commit(engine);
+  const closing = await openStoreWith(seed(), { ...make(), write: () => new Promise<void>(() => {}) }, options);
+  closing.update('a', { title: 'Перед закрытием' });
+  closing.update('b', { title: 'Тоже перед закрытием' });
+  void closing.flush();
+  assert.ok(closing.prepareClose());
+  await commit(engine, { put: [['a', json(page('a', null, 0, 'Из облака'))]] });
+
+  const restored = (await openStoreWith(seed(), make(), options)).getSnapshot();
+  const copy = Object.values(restored.notes).find((n) => n.conflictOf === 'a')!;
+  assert.equal(copy.title, 'Перед закрытием');
+  assert.equal(restored.notes.a.title, 'Из облака');
+  assert.equal(restored.notes.b.title, 'Тоже перед закрытием');
+  assert.deepEqual(await pending(engine), sorted(['b', copy.id]));
+});
+
+// ---- upgrades ----------------------------------------------------------------------------
+
+const v1Notes: Array<[string, string]> = [['a', json(page('a', null, 0))], ['broken', '{'], ['c', json(page('c', 'a', 0))]];
+
+function openIdb(name: string, version?: number): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = version ? indexedDB.open(name, version) : indexedDB.open(name);
+    req.onupgradeneeded = () => {
+      // Exactly what version 1 creates.
+      req.result.createObjectStore('notes');
+      req.result.createObjectStore('meta');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbVersion1(name: string): Promise<IDBDatabase> {
+  const db = await openIdb(name, 1);
+  const tx = db.transaction(['notes', 'meta'], 'readwrite');
+  for (const [id, value] of v1Notes) tx.objectStore('notes').put(value, id);
+  tx.objectStore('meta').put('r1', 'revision');
+  tx.objectStore('meta').put(true, 'initialized');
+  tx.objectStore('meta').put('{"selectedId":"c","expanded":["a"]}', 'ui');
+  await new Promise((resolve) => (tx.oncomplete = resolve));
+  return db;
+}
+
+test('IndexedDB 1 upgrades with every record kept and marked, while an old tab closes in time', async () => {
+  const old = await idbVersion1('upgrade');
+  let notified = false;
+  // What version 1 does when a newer tab upgrades.
+  old.onversionchange = () => {
+    notified = true;
+    old.close();
+  };
+  const backend = indexedDbBackend('upgrade', indexedDB);
+  const store = await openStoreWith(seed(), backend, options);
+  assert.ok(notified);
+  assert.equal(store.unreadableCount(), 1);
+  assert.equal(store.getSnapshot().selectedId, 'c');
+  assert.deepEqual(sorted(Object.keys(store.getSnapshot().notes)), ['a', 'c']);
+  assert.deepEqual(await pending(backend), ['a', 'broken', 'c']);
+  assert.deepEqual((await backend.readSync(['broken'])).notes.find(([id]) => id === 'broken'), ['broken', '{']);
+  await assert.rejects(openIdb('upgrade', 1), { name: 'VersionError' }, 'version 1 code refuses it');
+});
+
+test('an interrupted IndexedDB upgrade leaves version 1 as it was', async () => {
+  (await idbVersion1('interrupted')).close();
+  idbFailAfter = 1;
+  await assert.rejects(indexedDbBackend('interrupted', indexedDB).load());
+  idbFailAfter = Infinity;
+  const db = await openIdb('interrupted');
+  assert.equal(db.version, 1);
+  assert.deepEqual(Array.from(db.objectStoreNames).sort(), ['meta', 'notes']);
+  db.close();
+  const backend = indexedDbBackend('interrupted', indexedDB);
+  assert.equal((await backend.load()).notes.length, 3);
+  assert.deepEqual(await pending(backend), ['a', 'broken', 'c']);
+});
+
+function sqliteVersion1(file: string) {
+  const db = new DatabaseSync(path.join(directory, file));
+  // Exactly what version 1 creates.
+  db.exec(`PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+    PRAGMA user_version = 1;`);
+  for (const [id, value] of v1Notes) db.prepare('INSERT INTO notes (id, data) VALUES (?, ?)').run(id, value);
+  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('revision', 'r1');
+  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('initialized', 'true');
+  db.close();
+}
+const sqliteSchema = (file: string) => {
+  const db = new DatabaseSync(path.join(directory, file));
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map((r) => r.name);
+    return { version: (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, tables };
+  } finally {
+    db.close();
+  }
+};
+
+test('SQLite 1 upgrades with every record kept and marked; a crash during the upgrade leaves it as it was', async () => {
+  sqliteVersion1('upgrade.db');
+  let n = 0;
+  for (; ; n++) {
+    control.failAfter = n;
+    const failed = await sqliteBackend('upgrade.db').load().then(() => false, () => true);
+    control.failAfter = Infinity;
+    if (sqliteSchema('upgrade.db').version === 2) break;
+    assert.ok(failed);
+    assert.deepEqual(sqliteSchema('upgrade.db'), { version: 1, tables: ['meta', 'notes'] }, `crash after ${n} steps`);
+  }
+  assert.ok(n >= 9, 'each step of the upgrade was interrupted once');
+  assert.deepEqual(sqliteSchema('upgrade.db'), { version: 2, tables: ['meta', 'notes', 'pending', 'sync'] });
+  const backend = sqliteBackend('upgrade.db');
+  const store = await openStoreWith(seed(), backend, options);
+  assert.equal(store.unreadableCount(), 1);
+  assert.deepEqual(sorted(Object.keys(store.getSnapshot().notes)), ['a', 'c']);
+  assert.deepEqual(await pending(backend), ['a', 'broken', 'c']);
+});
+
+test('a newer database is refused without being touched', async () => {
+  const file = path.join(directory, 'future.db');
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL); PRAGMA user_version = 3;');
+  db.close();
+  const bytes = readFileSync(file);
+  const files = readdirSync(directory).sort();
+  const backend = sqliteBackend('future.db');
+  await assert.rejects(backend.load(), /newer/);
+  await assert.rejects(backend.readSync(), /newer/);
+  assert.deepEqual(readFileSync(file), bytes);
+  assert.deepEqual(readdirSync(directory).sort(), files);
+
+  const idb = await openIdb('future', 3);
+  idb.close();
+  await assert.rejects(indexedDbBackend('future', indexedDB).readSync(), { name: 'VersionError' });
+});
+
+test('a store keeps its own unsaved state across a sync commit that only changes records', async () => {
+  let loads = 0;
+  const backend = memoryBackend();
+  const store: Store = await openStoreWith(seed(), { ...backend, load: () => (loads++, backend.load()) }, options);
+  await store.flush();
+  await commit(backend, { putRecords: [['device', 'd']] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(loads, 1, 'no reload without note changes');
+});

@@ -161,6 +161,7 @@ class LocalStore implements Store {
     }
     for (const n of Object.values(notes)) this.lastTrashTime = Math.max(this.lastTrashTime, n.deletedAt ?? 0);
     this.snap = this.withUi(notes, seed?.selectedId ?? null, seed?.expanded ?? []);
+    backend.watch?.(this.refresh);
   }
 
   private withUi(notes: Record<string, Note>, selectedId: string | null, expanded: readonly string[]): Snapshot {
@@ -265,6 +266,19 @@ class LocalStore implements Store {
     this.schedule();
     this.changed(true);
   }
+
+  private outdated = false;
+  /** A sync commit changed notes: reload them, merging unsaved edits as after StaleWrite. */
+  private refresh = () => {
+    if (this.outdated) return;
+    this.outdated = true;
+    void (async () => {
+      // Let a running write settle first, so it cannot restore an older base afterwards.
+      while (this.flushing || this.loading) await (this.flushing ?? this.loading);
+      this.outdated = false;
+      await this.load();
+    })();
+  };
 
   private retryCleanup() {
     if (this.retryTimer !== null) {
