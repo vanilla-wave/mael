@@ -63,7 +63,7 @@ export default function WorkspaceSettings() {
             ))}
           </View>
           <View style={styles.about}>
-            <Text style={text.small}>Листы {config.expo.version}</Text>
+            <Text style={text.small}>{config.expo.name} {config.expo.version}</Text>
             {isWeb && !ui.compact && <Text style={text.small}>Сменить тему · {modKey} + Shift + L</Text>}
           </View>
         </View>

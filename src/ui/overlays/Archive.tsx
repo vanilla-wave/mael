@@ -31,7 +31,7 @@ export default function Archive() {
       }
       const json = exportArchive(ui.store.getSnapshot());
       parseArchive(json);
-      const name = (allowPartial ? 'Listy-partial-' : 'Listy-') + new Date().toISOString().replace(/[.:]/g, '-') + '.json';
+      const name = (allowPartial ? 'mael-partial-' : 'mael-') + new Date().toISOString().replace(/[.:]/g, '-') + '.json';
       await saveBackup(name, json);
       ui.close();
     } catch {
@@ -49,7 +49,7 @@ export default function Archive() {
       if (!notes.length) return setError('В архиве нет записей.');
       setPreview({ json, count: notes.length, trashed: notes.filter(n => n.deletedAt !== null).length });
     } catch {
-      setError('Не удалось прочитать файл. Выберите архив JSON, сохранённый в «Листах».');
+      setError('Не удалось прочитать файл. Выберите архив JSON, сохранённый в «mael».');
     }
   };
   const restore = () => {
@@ -94,7 +94,7 @@ export default function Archive() {
             {!!ui.store.unreadableCount() && <>
               <Text style={styles.error}>В архив не войдут нечитаемые записи. Сохраните их отдельно для ручного восстановления.</Text>
               <Button label="Сохранить исходные данные" onPress={() => {
-                void saveBackup('Listy-recovery.json', ui.store.unreadableData()).catch(() => setError('Не удалось сохранить файл.'));
+                void saveBackup('mael-recovery.json', ui.store.unreadableData()).catch(() => setError('Не удалось сохранить файл.'));
               }} />
             </>}
             {ui.store.storageState() === 'recovery' && <Text style={styles.error}>Невосстановленные черновики не войдут в копию.</Text>}

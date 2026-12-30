@@ -21,7 +21,7 @@ const HTML = `<!DOCTYPE html>
 <html lang="ru">
   <head>
     <meta charset="utf-8" />
-    <title>Листы</title>
+    <title>mael</title>
     <link rel="icon" href="/favicon.ico" />
   </head>
   <body>
@@ -111,8 +111,8 @@ before(async () => {
     config,
     JSON.stringify({
       expo: {
-        name: 'Листы',
-        web: { shortName: 'Листы', lang: 'ru', description: 'Заметки', themeColor: '#376AC6', backgroundColor: '#FFFFFF' },
+        name: 'mael',
+        web: { shortName: 'mael', lang: 'ru', description: 'Заметки', themeColor: '#376AC6', backgroundColor: '#FFFFFF' },
       },
     }),
   );
@@ -138,7 +138,7 @@ after(async () => {
 describe('offline build', () => {
   it('writes manifest and registration with bundled icons and patches index.html', async () => {
     const manifest = JSON.parse(await readFile(path.join(dist, 'manifest.webmanifest'), 'utf8'));
-    assert.equal(manifest.name, 'Листы');
+    assert.equal(manifest.name, 'mael');
     assert.equal(manifest.start_url, '/');
     assert.equal(manifest.display, 'standalone');
     assert.deepEqual(
@@ -193,7 +193,7 @@ describe('offline build', () => {
       '</head>',
       '<link rel="apple-touch-icon" href="/icon-180.png" /><link rel="manifest" href="/old.json" /><meta name="theme-color" content="#000" /></head>',
     );
-    const out = offline.patchHtml(html, { themeColor: '#376AC6', shortName: 'Листы' });
+    const out = offline.patchHtml(html, { themeColor: '#376AC6', shortName: 'mael' });
     assert.equal(out.match(/apple-touch-icon/g).length, 1);
     assert.equal(out.match(/rel="manifest"/g).length, 1);
     assert.doesNotMatch(out, /old\.json|#000/);
@@ -241,7 +241,7 @@ describe('service worker', () => {
     assert.equal(sw.store.size, 0);
   });
 
-  it('removes only older Листы caches on activate', async () => {
+  it('removes only older caches for this app on activate', async () => {
     const sw = await loadWorker();
     sw.store.set('listy-static-old', new Map());
     sw.store.set('other-app', new Map());

@@ -1,4 +1,4 @@
-// Десктопная оболочка «Листов»: Electron открывает локальный статический экспорт веб-версии.
+// Десктопная оболочка «mael»: Electron открывает локальный статический экспорт веб-версии.
 // Без сервера и без сети: файлы отдаются через собственный протокол listy://app,
 // это стабильный безопасный origin, поэтому IndexedDB/localStorage не теряются между запусками.
 'use strict';
@@ -8,10 +8,11 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { app, BrowserWindow, Menu, protocol, session, shell } = require('electron');
 
+// Keep the original origin and profile so existing IndexedDB notes remain accessible.
 const SCHEME = 'listy';
 const HOST = 'app';
 const ORIGIN = `${SCHEME}://${HOST}`;
-const APP_TITLE = 'Листы';
+const APP_TITLE = 'mael';
 
 // Где лежит веб-сборка: в упакованном приложении — resources/web, в разработке — dist/ в корне проекта.
 function resolveWebRoot() {
@@ -133,13 +134,13 @@ function buildMenu(isDev) {
           {
             label: APP_TITLE,
             submenu: [
-              { role: 'about', label: 'О программе «Листы»' },
+              { role: 'about', label: `О программе «${APP_TITLE}»` },
               { type: 'separator' },
-              { role: 'hide', label: 'Скрыть «Листы»' },
+              { role: 'hide', label: `Скрыть «${APP_TITLE}»` },
               { role: 'hideOthers', label: 'Скрыть остальные' },
               { role: 'unhide', label: 'Показать все' },
               { type: 'separator' },
-              { role: 'quit', label: 'Завершить «Листы»' },
+              { role: 'quit', label: `Завершить «${APP_TITLE}»` },
             ],
           },
         ]

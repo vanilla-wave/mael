@@ -38,6 +38,19 @@ async function open(t, mobile = false) {
   return {context,page,title,button,saved,theme};
 }
 
+test('the browser, installable app and settings show the mael name', async t => {
+  const {page,button} = await open(t);
+  assert.equal(await page.title(), 'mael');
+  const manifest = await page.evaluate(async () => {
+    const link = document.querySelector('link[rel="manifest"]');
+    return (await fetch(link.href)).json();
+  });
+  assert.equal(manifest.name, 'mael');
+  assert.equal(manifest.short_name, 'mael');
+  await button('Настройки пространства').click();
+  await page.getByText(/^mael \d+\.\d+\.\d+$/).waitFor();
+});
+
 test('a theme change preserves the editing session and follows the system only when requested',async t=>{
   const {context,page,title,button,saved,theme} = await open(t);
   const titleColor = () => title.evaluate(el=>getComputedStyle(el).color);

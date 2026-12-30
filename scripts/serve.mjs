@@ -20,6 +20,6 @@ export function webServer() {
 if (import.meta.main) {
   const port = 4173;
   webServer().listen(port, '127.0.0.1', () => {
-    console.log(`Листы открываются по адресу http://localhost:${port}`);
+    console.log(`mael открывается по адресу http://localhost:${port}`);
   });
 }

@@ -1,8 +1,8 @@
 {
   "expo": {
-    "name": "Листы",
-    "slug": "listy",
-    "scheme": "listy",
+    "name": "mael",
+    "slug": "mael",
+    "scheme": ["mael", "listy"],
     "version": "1.3.2",
     "orientation": "default",
     "icon": "./assets/icon.png",
@@ -34,14 +34,14 @@
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon-adaptive.png",
         "monochromeImage": "./assets/icon-monochrome.png",
-        "backgroundColor": "#376AC6"
+        "backgroundColor": "#061C41"
       }
     },
     "web": {
       "bundler": "metro",
       "output": "single",
-      "name": "Листы",
-      "shortName": "Листы",
+      "name": "mael",
+      "shortName": "mael",
       "lang": "ru",
       "description": "Личные заметки с вложенными страницами",
       "themeColor": "#376AC6",
@@ -57,7 +57,7 @@
           "image": "./assets/icon-splash.png",
           "imageWidth": 160,
           "resizeMode": "contain",
-          "backgroundColor": "#376AC6",
+          "backgroundColor": "#061C41",
           "dark": { "backgroundColor": "#191919" }
         }
       ]

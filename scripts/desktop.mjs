@@ -13,7 +13,7 @@ const electronArgs = args.filter((a) => a !== '--no-build');
 if (!skipBuild || !existsSync(path.join(root, 'dist', 'index.html'))) await buildWeb();
 
 const electron = createRequire(import.meta.url)('electron');
-console.log('› Запуск окна «Листы» …');
+console.log('› Запуск окна «mael» …');
 await run(electron, [path.join(root, 'desktop', 'main.cjs'), ...electronArgs], {
   ELECTRON_RUN_AS_NODE: undefined,
 });

@@ -121,6 +121,7 @@ test('archive file round trip and whole note copy work through the actual menus'
   const download = page.waitForEvent('download');
   await btn('Сохранить архив').click();
   const file = await download;
+  assert.match(file.suggestedFilename(), /^mael-.*\.json$/);
   const buffer = await readFile(await file.path());
   const count = JSON.parse(buffer.toString()).notes.length;
   assert.ok(count >= 6);

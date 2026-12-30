@@ -1,4 +1,4 @@
-// Конфигурация electron-builder для «Листов». Запускается из scripts/desktop-pack.mjs
+// Конфигурация electron-builder для «mael». Запускается из scripts/desktop-pack.mjs
 // с --projectDir build/desktop-app (main.cjs + icon.png + package.json), поэтому
 // зависимости проекта (react-native и пр.) не попадают в пакет; пути ниже — от build/desktop-app.
 const { existsSync } = require('node:fs');
@@ -11,8 +11,8 @@ const electronVersion = require('electron/package.json').version;
 /** @type {import('electron-builder').Configuration} */
 module.exports = {
   appId: 'app.listy.notes',
-  productName: 'Листы',
-  copyright: 'Листы',
+  productName: 'mael',
+  copyright: 'mael',
   electronVersion,
   // При первой упаковке бинарника ещё может не быть. Тогда его скачает electron-builder.
   electronDist: process.env.LISTY_ELECTRON_DIST || (({ platformName, arch }) => {
@@ -39,30 +39,30 @@ module.exports = {
   icon: path.join(root, 'assets', 'icon-rounded.png'),
   publish: null,
   linux: {
-    executableName: 'listy',
-    artifactName: 'Listy-${version}-${arch}.${ext}',
+    executableName: 'mael',
+    artifactName: 'mael-${version}-${arch}.${ext}',
     category: 'Office',
     synopsis: 'Личные заметки с вложенными страницами',
     target: ['dir', 'AppImage'],
-    desktop: { entry: { Name: 'Листы', StartupWMClass: 'Листы' } },
+    desktop: { entry: { Name: 'mael', StartupWMClass: 'mael' } },
   },
   win: {
-    executableName: 'Listy',
-    artifactName: 'Listy-${version}-${arch}.${ext}',
+    executableName: 'mael',
+    artifactName: 'mael-${version}-${arch}.${ext}',
     target: ['nsis', 'portable'],
   },
   nsis: {
     oneClick: false,
     perMachine: false,
     allowToChangeInstallationDirectory: true,
-    shortcutName: 'Листы',
-    artifactName: 'Listy-Setup-${version}.${ext}',
+    shortcutName: 'mael',
+    artifactName: 'mael-Setup-${version}.${ext}',
   },
-  portable: { artifactName: 'Listy-Portable-${version}.${ext}' },
+  portable: { artifactName: 'mael-Portable-${version}.${ext}' },
   mac: {
     category: 'public.app-category.productivity',
-    artifactName: 'Listy-${version}-${arch}.${ext}',
+    artifactName: 'mael-${version}-${arch}.${ext}',
     target: ['dmg', 'zip'],
-    extendInfo: { CFBundleDisplayName: 'Листы', CFBundleDevelopmentRegion: 'ru' },
+    extendInfo: { CFBundleDisplayName: 'mael', CFBundleDevelopmentRegion: 'ru' },
   },
 };

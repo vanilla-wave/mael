@@ -1,5 +1,5 @@
 import { forwardRef, useState, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
+import { Image, Pressable, StyleSheet, Text, View, type PressableProps, type StyleProp, type ViewStyle } from 'react-native';
 import { font, themed, useTheme, web } from './theme';
 
 export type TapState = { pressed: boolean; hovered: boolean };
@@ -100,35 +100,14 @@ const useTones = themed(({ color }) => ({
   ghost: { bg: 'transparent', hover: color.hoverMain, border: 'transparent', fg: color.textSoft },
 }));
 
-/** Blue rounded square with two overlapping white pages. */
 export function BrandMark({ size = 24 }: { size?: number }) {
-  const { color } = useTheme();
-  const u = size / 24;
   return (
-    <View style={{ width: size, height: size, borderRadius: 6.5 * u, backgroundColor: color.primary, overflow: 'hidden' }}>
-      <View
-        style={{
-          position: 'absolute', left: 8.5 * u, top: 4.5 * u, width: 10 * u, height: 13 * u,
-          borderRadius: 2 * u, backgroundColor: color.onPrimary, opacity: 0.55,
-        }}
-      />
-      <View
-        style={{
-          position: 'absolute', left: 5 * u, top: 7 * u, width: 10.5 * u, height: 13 * u,
-          borderRadius: 2 * u, backgroundColor: color.onPrimary,
-        }}
-      >
-        {[3.2, 5.6, 8].map((top, i) => (
-          <View
-            key={top}
-            style={{
-              position: 'absolute', left: 2.2 * u, top: top * u, height: 1.1 * u,
-              width: (i === 2 ? 3.6 : 6) * u, borderRadius: u, backgroundColor: color.primary, opacity: 0.45,
-            }}
-          />
-        ))}
-      </View>
-    </View>
+    <Image
+      source={require('../../assets/icon-favicon.png')}
+      style={{ width: size, height: size }}
+      fadeDuration={0}
+      accessible={false}
+    />
   );
 }
 

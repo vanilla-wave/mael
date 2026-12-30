@@ -101,8 +101,8 @@ function UpdatePrompt({ worker, onDismiss }: { worker: ServiceWorker; onDismiss(
       await store.flush();
       if (store.status() !== 'saved') return setHint('');
       const result = await activate(worker);
-      if (result === 'tabs') return setHint('Закройте другие вкладки «Листов» и попробуйте снова.');
-      if (result !== 'ready') return setHint('Не удалось обновить. Закройте все вкладки «Листов» и откройте заново.');
+      if (result === 'tabs') return setHint('Закройте другие вкладки «mael» и попробуйте снова.');
+      if (result !== 'ready') return setHint('Не удалось обновить. Закройте все вкладки «mael» и откройте заново.');
       // The user could have continued typing while the worker was starting.
       if (store.status() !== 'saved') return setHint('Версия готова. Нажмите «Обновить» после сохранения.');
       window.location.reload();

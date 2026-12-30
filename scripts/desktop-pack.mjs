@@ -30,11 +30,11 @@ await writeFile(
   path.join(stage, 'package.json'),
   JSON.stringify(
     {
-      name: 'listy',
-      productName: 'Листы',
+      name: pkg.name,
+      productName: pkg.name,
       version: pkg.version,
-      description: 'Листы — личные заметки с вложенными страницами',
-      author: 'Listy',
+      description: 'mael — личные заметки с вложенными страницами',
+      author: pkg.author,
       license: 'UNLICENSED',
       private: true,
       main: 'main.cjs',

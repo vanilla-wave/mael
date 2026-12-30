@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Делает статический web-экспорт «Листов» устанавливаемым PWA, работающим офлайн.
+// Делает статический web-экспорт «mael» устанавливаемым PWA, работающим офлайн.
 // Запуск после `expo export --platform web`: node scripts/offline.mjs [--dist dist] [--config app.json]
 // Пишет в dist: manifest.webmanifest, register-sw.js, sw.js и патчит index.html.
 // Service worker предкэширует только файлы экспорта (версия — хэш содержимого) и не трогает данные
@@ -69,7 +69,7 @@ export function patchHtml(html, app) {
   return out.replace(/\s*<\/head>/i, `\n${block}</head>`);
 }
 
-const REGISTER = `// Регистрация офлайн-кэша «Листов» (только web-экспорт, не Electron и не dev).
+const REGISTER = `// Регистрация офлайн-кэша «mael» (только web-экспорт, не Electron и не dev).
 (function () {
   function status(value) {
     window.listyOffline = value;
@@ -93,7 +93,7 @@ const REGISTER = `// Регистрация офлайн-кэша «Листов
       navigator.serviceWorker.ready.then(function () { status('ready'); });
     }).catch(function (e) {
       status(navigator.serviceWorker.controller ? 'ready' : 'unavailable');
-      console.warn('Листы: офлайн-режим недоступен', e);
+      console.warn('mael: офлайн-режим недоступен', e);
     });
   }
   window.addEventListener('load', register);
@@ -218,7 +218,7 @@ export async function buildOffline({ distDir, app }) {
 export async function loadAppConfig(configPath) {
   const expo = JSON.parse(await readFile(configPath, 'utf8')).expo ?? {};
   const web = expo.web ?? {};
-  const name = web.name ?? expo.name ?? 'Листы';
+  const name = web.name ?? expo.name ?? 'mael';
   return {
     name,
     shortName: web.shortName ?? name,

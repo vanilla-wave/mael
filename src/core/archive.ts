@@ -12,7 +12,7 @@ export function exportArchive({ notes, selectedId, expanded }: Snapshot): string
 }
 
 function invalid(): never {
-  throw new Error('Архив повреждён или создан в другой версии «Листов».');
+  throw new Error('Архив повреждён или создан в другой версии «mael».');
 }
 
 function record(x: unknown): x is Record<string, unknown> {
