@@ -264,12 +264,11 @@ class LocalStore implements Store {
       this.snap = this.withUi(notes, selectedId, ui.expanded.map(mapId));
       if (remap.size) this.uiDirty = true;
     }
+    this.loaded = !this.recoveryFailed;
     // The close journal follows the merge. Its old revision may already be stored by a tab that
     // replayed it, so it is never reused: a rewritten journal reserves a new one.
     this.pendingRevision = undefined;
-    if (!this.hasPending()) this.clearJournal();
-    else if (this.journaled) this.prepareClose();
-    this.loaded = !this.recoveryFailed;
+    if (this.journaled) this.prepareClose();
     if (this.recoveryFailed) this.scheduleRetry();
     else this.retryCleanup();
     this.writeFailed = false;
@@ -469,7 +468,11 @@ class LocalStore implements Store {
   // Close handlers cannot await IndexedDB. Include per-record preimages so a
   // changed notebook revision alone cannot invalidate an unrelated edit.
   prepareClose = (): boolean => {
-    if (!this.dirty.size && !this.removed.size && !this.inFlight?.nextRevision && !this.needInit) return true;
+    if (!this.dirty.size && !this.removed.size && !this.inFlight?.nextRevision && !this.needInit) {
+      // No note change left to protect: a journal left from earlier must not be replayed.
+      if (this.journaled) this.clearJournal();
+      return true;
+    }
     if (!this.backend.checkpoint || (!this.loaded && !this.base)) return false;
     const batches: WriteBatch[] = [];
     const earlier = new Map<string, string | null>();

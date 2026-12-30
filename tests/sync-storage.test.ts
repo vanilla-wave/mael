@@ -840,3 +840,21 @@ test('a journal skipped while another tab held its lock is replayed once the loc
   die();
   await until(() => store.getSnapshot().notes.a.title === 'Черновик');
 });
+
+test('a reload that leaves only the selection unsaved drops the close journal of a purged page', async () => {
+  const { inner, state, backend } = journaling();
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  state.failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  const id = store.create(null);
+  await store.flush();
+  assert.ok(state.journal.some((batch) => batch.put.some(([put]) => put === id)), 'the new page is journaled');
+  store.trash(id);
+  store.purge(id);
+  state.failing = false;
+  store.retry();
+  await until(() => store.status() !== 'error' && store.getSnapshot().notes.b.title === 'Из облака');
+  assert.deepEqual(state.journal, [], 'nothing of the purged page is left to replay');
+});
