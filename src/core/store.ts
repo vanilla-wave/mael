@@ -116,7 +116,10 @@ class LocalStore implements Store {
   private loaded = false;
   private firstLaunch = false;
   private recoveryFailed = false;
+  /** Revision reserved for the pending batch; the next write uses it, so the close journal's receipt matches. */
   private pendingRevision?: string;
+  /** A close journal of this tab may exist. */
+  private journaled = false;
   private loading: Promise<void> | null = null;
   private writeFailed = false;
   private failures = 0;
@@ -161,6 +164,7 @@ class LocalStore implements Store {
     }
     for (const n of Object.values(notes)) this.lastTrashTime = Math.max(this.lastTrashTime, n.deletedAt ?? 0);
     this.snap = this.withUi(notes, seed?.selectedId ?? null, seed?.expanded ?? []);
+    backend.watch?.(this.refresh);
   }
 
   private withUi(notes: Record<string, Note>, selectedId: string | null, expanded: readonly string[]): Snapshot {
@@ -188,7 +192,9 @@ class LocalStore implements Store {
       this.readFailed = false;
     } catch {
       this.readFailed = true;
-      // Keep working in memory; nothing is written until a load succeeds.
+      // Keep working in memory; nothing is written until a load succeeds. Also after a sync commit:
+      // a store that could not read the newer notes is not loaded, so it shows an error and retries the read.
+      this.loaded = false;
       this.scheduleRetry();
       return;
     }
@@ -259,12 +265,29 @@ class LocalStore implements Store {
       if (remap.size) this.uiDirty = true;
     }
     this.loaded = !this.recoveryFailed;
+    // The close journal follows the merge. Its old revision may already be stored by a tab that
+    // replayed it, so it is never reused: a rewritten journal reserves a new one.
+    this.pendingRevision = undefined;
+    if (this.journaled) this.prepareClose();
     if (this.recoveryFailed) this.scheduleRetry();
     else this.retryCleanup();
     this.writeFailed = false;
     this.schedule();
     this.changed(true);
   }
+
+  private outdated = false;
+  /** A sync commit changed notes: reload them, merging unsaved edits as after StaleWrite. */
+  private refresh = () => {
+    if (this.outdated) return;
+    this.outdated = true;
+    void (async () => {
+      // Let a running write settle first, so it cannot restore an older base afterwards.
+      while (this.flushing || this.loading) await (this.flushing ?? this.loading);
+      this.outdated = false;
+      await this.load();
+    })();
+  };
 
   private retryCleanup() {
     if (this.retryTimer !== null) {
@@ -382,6 +405,8 @@ class LocalStore implements Store {
   /** Writes pending changes until none are left or a write fails. */
   private write(): Promise<void> {
     if (this.flushing) return this.flushing;
+    // A reload replaces the snapshot a write takes its edits from: write after it.
+    if (this.loading) return this.loading.then(() => this.write());
     if (!this.loaded || !this.hasPending()) return Promise.resolve();
     const run = (async () => {
       while (this.loaded && this.hasPending()) {
@@ -427,7 +452,7 @@ class LocalStore implements Store {
     this.changed(false);
     return run.finally(() => {
       this.flushing = null;
-      if (this.status() === 'saved') this.backend.checkpoint?.([]);
+      if (this.status() === 'saved') this.clearJournal();
       this.changed(false);
       this.schedule();
     });
@@ -443,7 +468,11 @@ class LocalStore implements Store {
   // Close handlers cannot await IndexedDB. Include per-record preimages so a
   // changed notebook revision alone cannot invalidate an unrelated edit.
   prepareClose = (): boolean => {
-    if (!this.dirty.size && !this.removed.size && !this.inFlight?.nextRevision && !this.needInit) return true;
+    if (!this.dirty.size && !this.removed.size && !this.inFlight?.nextRevision && !this.needInit) {
+      // No note change left to protect: a journal left from earlier must not be replayed.
+      if (this.journaled) this.clearJournal();
+      return true;
+    }
     if (!this.backend.checkpoint || (!this.loaded && !this.base)) return false;
     const batches: WriteBatch[] = [];
     const earlier = new Map<string, string | null>();
@@ -459,11 +488,25 @@ class LocalStore implements Store {
       for (const id of batch.remove) earlier.set(id, null);
     };
     if (this.inFlight) capture(this.inFlight);
-    if (this.hasPending()) capture(this.pendingBatch(this.inFlight?.nextRevision));
-    return this.backend.checkpoint(batches) === true;
+    if (this.hasPending()) {
+      // Every journal gets a revision of its own: a receipt for an earlier one never covers newer edits.
+      this.pendingRevision = newId();
+      capture(this.pendingBatch(this.inFlight?.nextRevision));
+    }
+    const saved = this.backend.checkpoint(batches) === true;
+    if (saved) this.journaled = batches.length > 0;
+    return saved;
   };
 
+  private clearJournal() {
+    this.backend.checkpoint?.([]);
+    this.journaled = false;
+  }
+
   flush = async (): Promise<void> => {
+    // A closing page may be gone at the first await, for instance during a reload after a sync commit:
+    // back up first, synchronously.
+    this.prepareClose();
     if (!this.loaded && this.hasPending()) await this.load();
     else if (this.loading) await this.loading;
     this.prepareClose();
