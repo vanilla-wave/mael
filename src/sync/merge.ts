@@ -1,6 +1,6 @@
 import type { Note } from '../core';
 import {
-  FORMAT, encodePacket, isDevice, parsePacket, readPage, readSnapshot, readable, wireVersion,
+  FORMAT, encodePacket, isDevice, parsePacket, readPage, readSnapshot, readable, rootFields, wireVersion,
   type Clock, type PageChange, type Packet, type SyncSnapshot, type Version,
 } from './merge-format';
 
@@ -10,13 +10,26 @@ export * from './merge-format';
  * Every page change is a version (device, seq) that names the versions of the page it was made on.
  * Merging is per field group: for each group, the writers that no later version of the page has
  * overwritten form its frontier. One writer: its value. Several, all equal: that value. Several,
- * different: a deterministic winner by an order that extends causality (never by clock); for title and
- * blocks every other value stays on a conflict copy whose id is derived from the page and the version
- * that wrote it. A deletion beats a concurrent restore or edit, and those survive as restored copies,
- * unless their own line deleted the page as hard; a copy whose line trashed it is in the trash.
- * A copy changed or deleted while its original still showed its text leaves that text to the
- * original; if the original loses it later, it returns as a copy of the copy.
- * The visible notes are thus a function of the set of applied versions alone.
+ * different: a deterministic winner by an order that extends causality (never by clock). A deletion
+ * beats a concurrent restore or edit, unless the edit's own line deleted the page as hard.
+ *
+ * Text that did not make it becomes an ordinary page. After a batch of packets, the device creates,
+ * in a packet of its own, a page for every losing version that has none yet, live or deleted: `n~v`
+ * when the body of version v lost (with or without its title), `n~v~title` when only its title lost
+ * and `n~v` does not exist. The page is v's note with `conflictOf`, as a root: every device derives
+ * the same one, and an edit, trash or deletion of it always wins over a late duplicate. From then on
+ * the copy and its original never touch each other. Whoever overwrites a losing text has seen it, so
+ * its copy came first; whoever saw only the conflict creates the copy itself.
+ *
+ * Accepted limits, both of a copy changed while its original showed the same text again:
+ * - The body of v loses first; someone retitles or deletes `n~v` while the original still shows v's
+ *   title; the original then loses that title too. The title is gone.
+ * - A trash meets an edit v, so `n~v` exists; a restore that never saw v loses to v, so the original
+ *   shows v's body again; someone changes the body of `n~v`; a later deletion that never saw v wins
+ *   again. That body is gone.
+ *
+ * Once devices have exchanged every packet, the copies they made included, their notes are identical
+ * and none of them makes another packet.
  */
 
 export type Delta = {
@@ -37,11 +50,17 @@ const keysOf = (group: string) => (group === 'parentId' ? ['parentId', 'order'] 
 const versionKey = (v: { device: string; seq: number }) => v.device + '.' + v.seq;
 
 /**
- * Total order on versions, the same on every device: their page clocks (base plus the version itself)
- * compared from the highest device id down. It extends causality, so whatever a version lost to, it
- * also loses to everything built on that.
+ * Total order on versions, the same on every device: roots first, by their note; then page clocks
+ * (base plus the version itself) compared from the highest device id down. It extends causality, so
+ * whatever a version lost to, it also loses to everything built on that.
  */
 function rank(a: Version, b: Version): number {
+  if (a.root || b.root) {
+    if (!a.root || !b.root) return a.root ? -1 : 1;
+    const x = JSON.stringify(a.note);
+    const y = JSON.stringify(b.note);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
   const x: Clock = { ...a.base, [a.device]: a.seq };
   const y: Clock = { ...b.base, [b.device]: b.seq };
   for (const d of [...new Set([...Object.keys(x), ...Object.keys(y)])].sort().reverse()) {
@@ -51,16 +70,12 @@ function rank(a: Version, b: Version): number {
 }
 const best = (list: Version[]) => list.reduce((a, b) => (rank(a, b) >= 0 ? a : b));
 
-/** True when `b` was made on a page state that already contained `a`. */
-const before = (a: Version, b: Version) => a !== b && (b.base[a.device] ?? 0) >= a.seq;
+/** True when `b` was made on a page state that already contained `a`. A root comes before everything else. */
+const before = (a: Version, b: Version) => a !== b && !b.root && (!!a.root || (b.base[a.device] ?? 0) >= a.seq);
 const concurrent = (a: Version, b: Version) => a !== b && !before(a, b) && !before(b, a);
 const writes = (v: Version, group: string) =>
   v.note === null ? group === 'deletedAt' : v.fields.some((f) => groupOf(f) === group);
-/**
- * An edit that met a deletion wanted the page alive: it is restored, even with the same text.
- * Text written by a device that also deleted the page merges into the deleted page, unless the page
- * is gone for good; then it stays as a copy in the trash.
- */
+/** An edit that met a deletion wanted the page alive; one that also deleted it merges into the deleted page. */
 const savedFrom = (v: Version, deleted: Version) =>
   concurrent(v, deleted) && (v.note?.deletedAt === null || deleted.note === null);
 /** Purge beats trash beats restore. */
@@ -79,56 +94,25 @@ export function same(a: unknown, b: unknown): boolean {
   return kx.length === ky.length && kx.every((k) => Object.hasOwn(y, k) && same(x[k], y[k]));
 }
 
-/** Id of the copy that keeps `loser`'s version of `page`. Every device derives the same one. */
-export function copyId(page: string, loser: { device: string; seq: number }): string {
-  return page + '~' + versionKey(loser);
+/** Id of the page that keeps `loser`'s text of `page`: its body, or its title alone. Every device derives the same one. */
+export function copyId(page: string, loser: { device: string; seq: number }, only?: 'title'): string {
+  return page + '~' + versionKey(loser) + (only ? '~' + only : '');
 }
 
-function copyOrigin(id: string): { page: string; key: string } | null {
-  const at = id.lastIndexOf('~');
-  if (at <= 0 || !/^[A-Za-z0-9_-]+\.[1-9][0-9]*$/.test(id.slice(at + 1))) return null;
-  return { page: id.slice(0, at), key: id.slice(at + 1) };
-}
-
-function copyNote(page: string, loser: Version): Note {
-  return { ...(loser.note as Note), id: copyId(page, loser), conflictOf: page };
-}
-
-/** Text a copy keeps: field group and value. */
-type Kept = Array<[string, unknown]>;
+/** A page to create for text that did not make it, unless it or, for a title alone, `whole` exists. */
+type Copy = { id: string; whole: string; note: Note };
 
 type View = {
   /** The page itself; null when deleted permanently. */
   note: Note | null;
-  /** Versions whose content stays on a conflict copy, in rank order. */
-  losers: Version[];
-  /** Per loser, the lost text its copy keeps. */
-  keeps: Map<Version, Kept>;
-  /** Losers whose own line moved the page to the trash after them: their copies are in the trash. */
-  trashed: Map<Version, number>;
-  /** Text groups the page shows from its deletion rather than from the versions that wrote them. */
-  held: string[];
+  copies: Copy[];
   /** Frontier of every field group, and the latest versions overall. */
   frontier: Map<string, Version[]>;
   heads: Version[];
-  root: Version | undefined;
   roots: Version[];
 };
 
 const views = new WeakMap<Version[], View>();
-
-/**
- * Which versions get a copy, and the text each keeps: every version whose text did not make it, for
- * the fields it lost, and every restore that met a deletion unless an edit built on it keeps the page
- * alive. A copy belongs to the version that wrote its text, so which copies exist never depends on
- * what else arrived, and deleting one is final.
- */
-function holders(restores: Version[], lost: Map<Version, string[]>): Map<Version, Kept> {
-  const out = new Map<Version, Kept>();
-  for (const r of restores) if (![...lost.keys()].some((w) => before(r, w) && w.note?.deletedAt === null)) out.set(r, []);
-  for (const [v, groups] of lost) out.set(v, groups.map((g) => [g, (v.note as Note)[g as 'title']]));
-  return new Map([...out].sort(([a], [b]) => rank(a, b)));
-}
 
 function maximal(list: Version[]): Version[] {
   return list.filter((v) => !list.some((w) => before(v, w)));
@@ -146,36 +130,34 @@ function view(id: string, versions: Version[]): View {
   }
   const frontier = new Map<string, Version[]>();
   for (const g of [...groups].sort()) frontier.set(g, maximal(versions.filter((v) => writes(v, g))));
-  const roots = versions.filter((v) => Object.keys(v.base).length === 0);
-  const root = roots.length ? best(roots) : undefined;
+  const roots = versions.filter((v) => v.root);
 
   const deleters = frontier.get('deletedAt') ?? [];
   const top = deleters.length
     ? deleters.reduce((a, b) => ((deletion(a) - deletion(b) || rank(a, b)) >= 0 ? a : b))
     : undefined;
   const deleted = top && deletion(top) > 0 ? top : undefined;
-  // The strongest deletion someone who had the version applied: a version keeps that fate. It is saved
-  // from the deletion that decides the page only when its own fate is weaker.
+  // The strongest deletion someone who had the version applied: its own fate. It is saved from the
+  // deletion that decides the page only when that fate is weaker.
   const fate = (v: Version) => deleters.filter((d) => deletion(d) > 0 && before(v, d))
     .reduce<Version | undefined>((a, d) => (a && (deletion(a) - deletion(d) || rank(a, d)) >= 0 ? a : d), undefined);
   const saved = (v: Version) => {
     const own = fate(v);
     return !!deleted && savedFrom(v, deleted) && !(own && deletion(own) >= deletion(deleted));
   };
-  // A restore that meets a deletion is kept like an edit.
-  const restores = deleted ? deleters.filter((v) => deletion(v) === 0) : [];
-  const lost = new Map<Version, string[]>();
-  const lose = (v: Version, g: string) => lost.set(v, [...(lost.get(v) ?? []), g]);
-  const held: string[] = [];
+  // Per losing version, the text groups it lost. A restore that met a deletion wanted the whole page.
+  const lost = new Map<Version, Set<string>>();
+  const lose = (v: Version, g: string) => lost.set(v, (lost.get(v) ?? new Set()).add(g));
+  if (deleted) for (const v of deleters) if (deletion(v) === 0) lose(v, 'blocks');
 
   const withNote = heads.filter((v) => v.note);
-  const fallback = (root?.note ?? (withNote.length ? best(withNote).note : null)) as Note | null;
+  const fallback = ((roots.length ? best(roots) : undefined)?.note ?? (withNote.length ? best(withNote).note : null)) as Note | null;
   let note: Note | null = null;
   if (deleted?.note === null || !fallback) {
     for (const g of TEXT) for (const v of frontier.get(g) ?? []) if (saved(v)) lose(v, g);
   } else {
     const out: Record<string, unknown> = {};
-    for (const k of Object.keys(fallback)) if (k !== '__proto__') out[k] = (fallback as Record<string, unknown>)[k];
+    for (const k of Object.keys(fallback)) out[k] = (fallback as Record<string, unknown>)[k];
     for (const [g, list] of frontier) {
       if (g === 'title' || g === 'blocks') continue;
       const winner = g === 'deletedAt' ? (deleted ?? best(list)) : best(list);
@@ -187,7 +169,6 @@ function view(id: string, versions: Version[]): View {
       const pool = list.filter((v) => !saved(v));
       const value = pool.length ? (best(pool).note as Note)[g] : deleted ? (deleted.note as Note)[g] : fallback[g];
       out[g] = value;
-      if (list.length && !same((best(list).note as Note)[g], value)) held.push(g);
       for (const v of list) if (saved(v) || !same((v.note as Note)[g], value)) lose(v, g);
     }
     out.id = id;
@@ -195,13 +176,15 @@ function view(id: string, versions: Version[]): View {
     for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
     note = out as Note;
   }
-  const keeps = holders(restores, lost);
-  const trashed = new Map<Version, number>();
-  for (const v of keeps.keys()) {
-    const own = fate(v);
-    if (own?.note && own.note.deletedAt !== null) trashed.set(v, own.note.deletedAt);
+  const copies: Copy[] = [];
+  for (const [v, gone] of [...lost].sort(([a], [b]) => rank(a, b))) {
+    if (v.root) continue;
+    const whole = copyId(id, v);
+    const copy = gone.has('blocks') ? whole : copyId(id, v, 'title');
+    // The note as written: what the creating device has seen of anything else must not matter.
+    copies.push({ id: copy, whole, note: { ...(v.note as Note), id: copy, conflictOf: id } });
   }
-  cached = { note, losers: [...keeps.keys()], keeps, trashed, held, frontier, heads, root, roots };
+  cached = { note, copies, frontier, heads, roots };
   views.set(versions, cached);
   return cached;
 }
@@ -210,15 +193,17 @@ function view(id: string, versions: Version[]): View {
  * Keeps only what a future merge can still need: heads, every frontier and the roots. Under a permanent
  * deletion nothing it has seen is needed again, so the page stays only as that deletion and the edits
  * it never saw. Every device applies the deletion before anything built on it, so all drop the same.
+ * A root may arrive after the deletion and after a page made again on top of it, so every deletion
+ * stays as a tombstone and a page that has one keeps no root.
  */
 function prune(id: string, versions: Version[]): Version[] {
   const v = view(id, versions);
-  const keep = new Set<Version>(v.heads);
+  const tombstones = versions.filter((x) => x.note === null);
+  const keep = new Set<Version>([...v.heads, ...v.roots, ...tombstones]);
   for (const list of v.frontier.values()) for (const x of list) keep.add(x);
-  // Every root stays: which one decides depends on what else arrived.
-  for (const x of v.roots) keep.add(x);
   const purges = (v.frontier.get('deletedAt') ?? []).filter((d) => d.note === null);
-  return versions.filter((x) => keep.has(x) && !purges.some((d) => before(x, d))).sort(rank);
+  const gone = (x: Version) => (x.root ? tombstones.length > 0 : purges.some((d) => before(x, d)));
+  return versions.filter((x) => keep.has(x) && !gone(x)).sort(rank);
 }
 
 function changedKeys(a: Note, b: Note, ignore: string[]): string[] {
@@ -231,13 +216,12 @@ function changedKeys(a: Note, b: Note, ignore: string[]): string[] {
 type Tx = { prior: Map<string, Note | undefined>; edges: Set<string>; records: Set<string> };
 
 /**
- * The merge state of one device. Deterministic and free of I/O: the same set of packets gives the
- * same notes on every device, whatever the order, duplicates or batching. Work per packet is
- * proportional to the pages it touches.
+ * The merge state of one device. Deterministic and free of I/O. Work per packet is proportional to
+ * the pages it touches.
  *
  * Commit local edits before receiving: a pending local change must become a version first, or a
- * remote change would overwrite it in storage. If a storage transaction fails, restore the replica
- * from what was saved.
+ * remote change would overwrite it in storage. Store and send the packet receive() returns like a
+ * commit. If a storage transaction fails, restore the replica from what was saved.
  */
 export class Replica {
   readonly device: string;
@@ -322,25 +306,28 @@ export class Replica {
 
   /**
    * Packages local changes: id → the note as stored now, or null when it was deleted permanently.
-   * `seed` holds the example pages every fresh install starts with; changes to them are measured
-   * against it. Returns the packet to upload (null when nothing changed), what to store, and the ids
-   * of notes that are not valid pages: those are left out, and storage keeps them as they are.
+   * `seed` holds the example pages every fresh install starts with: a page from it starts from that
+   * note as a root, and a change to it is measured against it. Returns the packet to upload (null when
+   * nothing changed), what to store, and the ids of notes that are not valid pages: those are left
+   * out, and storage keeps them as they are.
    */
   commit(changes: Record<string, Note | null | undefined>, seed?: Record<string, Note>): { packet: Packet | null; delta: Delta; rejected: string[] } {
     const pages: PageChange[] = [];
     const rejected: string[] = [];
+    const add = (id: string, ...list: PageChange[]) => {
+      if (list.every(readable)) pages.push(...list);
+      else rejected.push(id);
+    };
     for (const id of Object.keys(changes).sort()) {
       const local = changes[id];
       const current = this.notes.get(id);
       const shown = this.output(id);
       const known = this.pages.has(id) || !!current;
-      const fromSeed = seed && Object.hasOwn(seed, id) ? seed[id] : undefined;
-      // A change to a copy names the text its original still showed of what the copy keeps.
-      const shownKept = this.kept(id);
-      const kept = shownKept.length ? { kept: shownKept } : {};
+      const fromSeed = seed && Object.hasOwn(seed, id) && !known ? JSON.parse(JSON.stringify(seed[id])) as Note : undefined;
+      const root: PageChange[] = fromSeed ? [{ id, root: true, note: fromSeed }] : [];
       if (!local) {
-        if (current) pages.push({ id, base: this.pageClock(id), purged: true, ...kept });
-        else if (!known && fromSeed) pages.push({ id, base: {}, purged: true });
+        if (current) pages.push({ id, base: this.pageClock(id), purged: true });
+        else if (fromSeed) add(id, ...root, { id, base: {}, purged: true });
         continue;
       }
       const note = JSON.parse(JSON.stringify(local)) as Note;
@@ -348,41 +335,25 @@ export class Replica {
         rejected.push(id);
         continue;
       }
-      let change: PageChange;
       if (current && shown) {
         const fields = changedKeys(note, shown, ['id', 'updatedAt']);
         if (!fields.length) continue;
-        // Text the page shows only because of a deletion is stated, or a restore would lose it.
-        for (const g of this.held(id)) if (!fields.includes(g)) fields.push(g);
-        change = { id, base: this.pageClock(id), fields: fields.sort(), note, ...kept };
+        // A change to a page in the trash, a restore included, states the text it shows: that text may
+        // come from the deletion, and the change must not hand it to an edit the deletion had met.
+        if (shown.deletedAt !== null) for (const g of TEXT) if (!fields.includes(g)) fields.push(g);
+        add(id, { id, base: this.pageClock(id), fields: fields.sort(), note });
       } else {
-        const fields = fromSeed && !known
-          ? changedKeys(note, fromSeed, ['id', 'updatedAt', 'createdAt'])
-          : changedKeys(note, {} as Note, ['id', 'updatedAt']);
-        change = { id, base: known ? this.pageClock(id) : {}, fields, note, ...kept };
+        const fields = changedKeys(note, fromSeed ?? ({} as Note), ['id', 'updatedAt']);
+        add(id, ...root, ...(fields.length || !fromSeed ? [{ id, base: known ? this.pageClock(id) : {}, fields, note }] : []));
       }
-      if (readable(change)) pages.push(change);
-      else rejected.push(id);
     }
     // A move, trash or restore builds on the tree as shown: pages shown at the root to break a loop
     // stay there, wherever the loop would be cut now.
-    if (pages.some((c) => 'note' in c && c.fields.some((f) => groupOf(f) === 'parentId' || f === 'deletedAt'))) {
+    if (pages.some((c) => 'fields' in c && c.fields.some((f) => groupOf(f) === 'parentId' || f === 'deletedAt'))) {
       for (const id of [...this.broken].sort()) {
-        const change = pages.find((c) => c.id === id);
-        if (!change) {
-          const fields = ['parentId', ...this.held(id)].sort();
-          pages.push({ id, base: this.pageClock(id), fields, note: this.output(id)! });
-        } else if ('note' in change && !change.fields.includes('parentId')) {
-          change.fields = [...change.fields, 'parentId'].sort();
-        }
-      }
-    }
-    // A copy someone has seen stays, even when the versions that made it are later overwritten.
-    for (const change of [...pages]) {
-      for (const id of this.dependents(change.id)) {
-        if (this.pages.has(id) || pages.some((c) => c.id === id)) continue;
-        const note = this.notes.get(id);
-        if (note) pages.push({ id, base: this.pageClock(id), fields: [], note });
+        const change = pages.find((c) => c.id === id && !('root' in c));
+        if (!change) pages.push({ id, base: this.pageClock(id), fields: ['parentId'], note: this.output(id)! });
+        else if ('fields' in change && !change.fields.includes('parentId')) change.fields = [...change.fields, 'parentId'].sort();
       }
     }
     const tx = this.begin();
@@ -397,8 +368,12 @@ export class Replica {
     return { packet, delta: this.end(tx), rejected };
   }
 
-  /** Applies every packet whose predecessors and bases are present; keeps the rest waiting. */
-  receive(packets: readonly Packet[]): Delta {
+  /**
+   * Applies every packet whose predecessors and bases are present and keeps the rest waiting. Then
+   * creates the pages for text that did not make it: the returned packet, if any, is to be stored and
+   * sent like a commit.
+   */
+  receive(packets: readonly Packet[]): { packet: Packet | null; delta: Delta } {
     const tx = this.begin();
     for (const p of packets) {
       if (p.format > FORMAT) throw new TypeError('Packet is newer than this version');
@@ -418,84 +393,38 @@ export class Replica {
       }
     }
     for (const [key, p] of this.queue) if (p.seq <= (this.clock[p.device] ?? 0)) this.queue.delete(key);
-    return this.end(tx);
+    const pages: PageChange[] = [];
+    for (const id of [...tx.records].sort()) {
+      for (const copy of view(id, this.pages.get(id)!).copies) {
+        const exists = (x: string) => this.pages.has(x) || pages.some((c) => c.id === x);
+        // A copy does not arrive anywhere before the versions of its original that made it.
+        if (!exists(copy.id) && !(copy.id !== copy.whole && exists(copy.whole))) {
+          pages.push({ id: copy.id, root: true, note: copy.note, after: this.pageClock(id) });
+        }
+      }
+    }
+    let packet: Packet | null = null;
+    if (pages.length) {
+      packet = { format: FORMAT, kind: 'packet', device: this.device, seq: this.next, pages };
+      this.apply(packet, tx);
+    }
+    return { packet, delta: this.end(tx) };
   }
 
   // ---- internals ---------------------------------------------------------------------------
 
   private ready(p: Packet): boolean {
-    return p.pages.every((c) => Object.entries(c.base).every(([d, s]) => (this.clock[d] ?? 0) >= s));
-  }
-
-  private held(id: string): string[] {
-    const versions = this.pages.get(id);
-    return versions ? view(id, versions).held : [];
-  }
-
-  /** Versions of other pages whose content a copy of this page keeps. */
-  private losers(id: string): Version[] {
-    const versions = this.pages.get(id);
-    if (!versions) return [];
-    const own = view(id, versions).losers;
-    const lost = this.overwritten(id, versions);
-    return lost && !own.includes(lost) ? [...own, lost] : own;
-  }
-
-  /** Text fields a copy still shows alike with its original: changing those on the copy discards nothing. */
-  private kept(id: string): string[] {
-    const origin = copyOrigin(id);
-    const copy = this.notes.get(id);
-    const page = origin && this.notes.get(origin.page);
-    return copy && page ? TEXT.filter((g) => same(page[g], copy[g])) : [];
-  }
-
-  /**
-   * The loser a copy was made from, when the copy was changed, trashed or deleted while its original
-   * still showed the text the copy keeps for it, and the original has lost that text since: it gets a
-   * copy of the copy. Text the copy alone held when it was changed was replaced knowingly.
-   */
-  private overwritten(id: string, versions: Version[]): Version | undefined {
-    const origin = copyOrigin(id);
-    const original = origin && this.pages.get(origin.page);
-    if (!origin || !original) return undefined;
-    const page = view(origin.page, original);
-    const loser = page.losers.find((v) => versionKey(v) === origin.key);
-    const copy = view(id, versions);
-    const deleters = copy.frontier.get('deletedAt') ?? [];
-    for (const [g, text] of (loser && page.keeps.get(loser)) ?? []) {
-      const shows = !!copy.note && same(copy.note[g as 'title'], text);
-      if (shows && copy.note!.deletedAt === null) continue;
-      const writers = shows ? deleters : [...(copy.frontier.get(g) ?? []), ...deleters];
-      if (writers.some((e) => e.kept?.includes(g))) return loser;
-    }
-    return undefined;
-  }
-
-  /** Copies whose content depends on a page: its copies, and theirs when a copy has a record. */
-  private dependents(id: string, out = new Set<string>()): Set<string> {
-    for (const loser of this.losers(id)) {
-      const copy = copyId(id, loser);
-      if (out.has(copy)) continue;
-      out.add(copy);
-      if (this.pages.has(copy)) this.dependents(copy, out);
-    }
-    return out;
+    return p.pages.every((c) => Object.entries('root' in c ? c.after ?? {} : c.base).every(([d, s]) => (this.clock[d] ?? 0) >= s));
   }
 
   /** Versions of a page this device has, as a base for the next change. */
   private pageClock(id: string): Clock {
-    const versions = this.pages.get(id);
     const clock: Clock = {};
-    if (versions) {
-      for (const v of versions) {
-        for (const [d, s] of Object.entries(v.base)) clock[d] = Math.max(clock[d] ?? 0, s);
-        clock[v.device] = Math.max(clock[v.device] ?? 0, v.seq);
-      }
-      return clock;
+    for (const v of this.pages.get(id) ?? []) {
+      if (v.root) continue;
+      for (const [d, s] of Object.entries(v.base)) clock[d] = Math.max(clock[d] ?? 0, s);
+      clock[v.device] = Math.max(clock[v.device] ?? 0, v.seq);
     }
-    const origin = copyOrigin(id);
-    const loser = origin && this.losers(origin.page).find((v) => versionKey(v) === origin.key);
-    if (loser) clock[loser.device] = loser.seq;
     return clock;
   }
 
@@ -515,38 +444,29 @@ export class Replica {
   private apply(p: Packet, tx: Tx) {
     for (const change of p.pages) {
       const old = this.pages.get(change.id) ?? [];
-      const was = this.dependents(change.id);
-      const kept = change.kept ? { kept: change.kept } : {};
-      const v: Version = 'purged' in change
-        ? { device: p.device, seq: p.seq, base: change.base, fields: [], note: null, ...kept }
-        : { device: p.device, seq: p.seq, base: change.base, fields: change.fields, note: change.note, ...kept };
+      let v: Version;
+      if ('root' in change) {
+        // Equal roots are one version.
+        if (old.some((x) => x.root && same(x.note, change.note))) continue;
+        v = { device: '', seq: 0, base: {}, fields: rootFields(change.note), note: change.note, root: true };
+      } else {
+        v = 'purged' in change
+          ? { device: p.device, seq: p.seq, base: change.base, fields: [], note: null }
+          : { device: p.device, seq: p.seq, base: change.base, fields: change.fields, note: change.note };
+      }
       this.pages.set(change.id, prune(change.id, [...old, v]));
       tx.records.add(change.id);
       this.refresh(tx, change.id);
-      for (const id of new Set([...was, ...this.dependents(change.id)])) this.refresh(tx, id);
     }
     this.clock[p.device] = p.seq;
     if (p.device === this.device) this.next = Math.max(this.next, p.seq + 1);
   }
 
-  private compute(id: string): Note | null {
-    const own = this.pages.get(id);
-    if (own) return view(id, own).note;
-    const origin = copyOrigin(id);
-    if (!origin) return null;
-    const loser = this.losers(origin.page).find((v) => versionKey(v) === origin.key);
-    if (!loser) return null;
-    // A copy of an edited copy keeps the text of the original page's loser, and says so.
-    const own2 = this.pages.get(origin.page);
-    const home = own2 && view(origin.page, own2).losers.includes(loser) ? origin.page : copyOrigin(origin.page)!.page;
-    const trashed = view(home, this.pages.get(home)!).trashed.get(loser);
-    return { ...copyNote(origin.page, loser), conflictOf: home, ...(trashed === undefined ? {} : { deletedAt: trashed }) };
-  }
-
   private refresh(tx: Tx, id: string) {
     this.remember(tx, id);
     const old = this.notes.get(id);
-    const note = this.compute(id);
+    const versions = this.pages.get(id);
+    const note = versions ? view(id, versions).note : null;
     if (note) this.notes.set(id, note);
     else this.notes.delete(id);
     // Where a loop is cut depends on parents, existence and the trash.
@@ -606,10 +526,7 @@ export class Replica {
     this.clock = { ...snapshot.clock };
     const tx = this.begin();
     for (const [id, versions] of snapshot.pages) this.pages.set(id, prune(id, versions));
-    for (const id of this.pages.keys()) {
-      this.refresh(tx, id);
-      for (const copy of this.dependents(id)) this.refresh(tx, copy);
-    }
+    for (const id of this.pages.keys()) this.refresh(tx, id);
     this.breakCycles(tx, this.notes.keys());
   }
 }
