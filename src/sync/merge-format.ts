@@ -9,17 +9,19 @@ export type Clock = Record<string, number>;
 /**
  * One page in a packet. `base` names the versions of this page the device had when it made the change
  * (per device, the highest sequence number). `fields` are the note keys the change sets; the rest of
- * `note` is what the device saw. A permanent deletion carries no note.
+ * `note` is what the device saw. A permanent deletion carries no note. A change to a conflict copy
+ * also names, in `kept`, the text fields the original still showed of the version the copy keeps:
+ * changing those on the copy discarded nothing.
  */
 export type PageChange =
-  | { id: string; base: Clock; fields: string[]; note: Note }
-  | { id: string; base: Clock; purged: true };
+  | { id: string; base: Clock; fields: string[]; note: Note; kept?: string[] }
+  | { id: string; base: Clock; purged: true; kept?: string[] };
 
 /** Immutable once packaged. A version id is (device, seq); sequence numbers of a device are contiguous from 1. */
 export type Packet = { format: number; kind: 'packet'; device: string; seq: number; pages: PageChange[] };
 
 /** A page change together with the packet it came in. */
-export type Version = { device: string; seq: number; base: Clock; fields: string[]; note: Note | null };
+export type Version = { device: string; seq: number; base: Clock; fields: string[]; note: Note | null; kept?: string[] };
 
 /** The merge state that covers exactly the packets up to `clock`, in place of their history. */
 export type SyncSnapshot = { format: number; kind: 'snapshot'; clock: Clock; pages: Array<[string, Version[]]> };
@@ -70,14 +72,29 @@ export function readPage(x: unknown, id: string): Note | null {
   return x as Note;
 }
 
-function readChange(x: unknown): { id: string; base: Clock; fields: string[]; note: Note | null } | null {
+type Change = { id: string; base: Clock; fields: string[]; note: Note | null; kept?: string[] };
+
+function readKept(x: unknown): string[] | null {
+  if (!Array.isArray(x) || !x.length) return null;
+  return x.every((g, i) => (g === 'title' || g === 'blocks') && x.indexOf(g) === i) ? x as string[] : null;
+}
+
+function readChange(x: unknown): Change | null {
   if (!record(x) || !isId(x.id)) return null;
   const base = readClock(x.base);
-  if (!base) return null;
-  if (x.purged === true) return x.note === undefined && x.fields === undefined ? { id: x.id, base, fields: [], note: null } : null;
+  const kept = x.kept === undefined ? undefined : readKept(x.kept);
+  if (!base || kept === null) return null;
+  const extra = kept ? { kept } : {};
+  if (x.purged === true) return x.note === undefined && x.fields === undefined ? { id: x.id, base, fields: [], note: null, ...extra } : null;
   const fields = readFields(x.fields);
   const note = readPage(x.note, x.id);
-  return fields && note && x.purged === undefined ? { id: x.id, base, fields, note } : null;
+  return fields && note && x.purged === undefined ? { id: x.id, base, fields, note, ...extra } : null;
+}
+
+/** The page change as it travels. */
+function wireChange(c: Change): PageChange {
+  const extra = c.kept ? { kept: c.kept } : {};
+  return c.note ? { id: c.id, base: c.base, fields: c.fields, note: c.note, ...extra } : { id: c.id, base: c.base, purged: true, ...extra };
 }
 
 function version(format: unknown): 'newer' | 'ok' | 'malformed' {
@@ -107,7 +124,7 @@ export function parsePacket(json: string): Parsed<Packet> {
     const change = readChange(x);
     if (!change || ids.has(change.id) || (change.base[raw.device] ?? 0) >= raw.seq) return { ok: false, error: 'malformed' };
     ids.add(change.id);
-    pages.push(change.note ? change as PageChange : { id: change.id, base: change.base, purged: true });
+    pages.push(wireChange(change));
   }
   return { ok: true, value: { format: raw.format as number, kind: 'packet', device: raw.device, seq: raw.seq, pages } };
 }
@@ -118,7 +135,8 @@ export function encodePacket(packet: Packet): string {
 
 /** A version as written. A deletion that names fields is not one, and stays malformed for the reader. */
 export function wireVersion(v: Version): unknown {
-  return v.note || v.fields.length ? v : { device: v.device, seq: v.seq, base: v.base, purged: true };
+  if (v.note || v.fields.length) return v;
+  return { device: v.device, seq: v.seq, base: v.base, purged: true, ...(v.kept ? { kept: v.kept } : {}) };
 }
 
 function readVersion(x: unknown, id: string, clock: Clock): Version | null {
@@ -126,7 +144,8 @@ function readVersion(x: unknown, id: string, clock: Clock): Version | null {
   const change = readChange({ ...x, id });
   if (!change || (change.base[x.device] ?? 0) >= x.seq) return null;
   for (const [d, s] of Object.entries(change.base)) if (s > (clock[d] ?? 0)) return null;
-  return { device: x.device, seq: x.seq, base: change.base, fields: change.fields, note: change.note };
+  const kept = change.kept ? { kept: change.kept } : {};
+  return { device: x.device, seq: x.seq, base: change.base, fields: change.fields, note: change.note, ...kept };
 }
 
 export function parseSnapshot(json: string): Parsed<SyncSnapshot> {

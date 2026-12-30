@@ -43,8 +43,11 @@ type Random = ReturnType<typeof random>;
 const TEXT = ['title', 'blocks'] as const;
 const WORDS = ['дом', 'река', 'план', 'чай', 'лес', 'код', 'море', 'сад'];
 
-/** Packets as they were made, with what the device knew and which text the user actually changed. */
-type Sent = { packet: Packet; known: Record<string, number>; typed: Map<string, Set<string>> };
+/**
+ * Packets as they were made, with what the device knew, which text the user actually changed, and which
+ * text of a copy the user changed or deleted while its original still showed the same (`copy:field`).
+ */
+type Sent = { packet: Packet; known: Record<string, number>; typed: Map<string, Set<string>>; safe: Set<string> };
 
 class Device {
   synced: Record<string, Note> = {};
@@ -86,11 +89,14 @@ class Device {
     const local = this.store.getSnapshot().notes;
     const changes: Record<string, Note | null> = {};
     const typed = new Map<string, Set<string>>();
+    const safe = new Set<string>();
     for (const id of new Set([...Object.keys(local), ...Object.keys(this.synced)])) {
       if (same(local[id], this.synced[id])) continue;
       changes[id] = local[id] ?? null;
       const shown = this.replica.note(id) ?? seed[id];
       if (local[id]) typed.set(id, new Set(TEXT.filter((g) => !shown || !same(local[id][g], shown[g]))));
+      const original = shown?.conflictOf ? this.replica.note(shown.conflictOf) : undefined;
+      for (const g of TEXT) if (original && same(original[g], shown![g])) safe.add(`${id}:${g}`);
     }
     const known = this.replica.applied();
     const { packet, delta } = this.replica.commit(changes, seed);
@@ -106,7 +112,7 @@ class Device {
     if (packet) {
       const parsed = parsePacket(encodePacket(packet));
       assert.ok(parsed.ok, 'own packet must parse');
-      cloud.push({ packet: parsed.value, known, typed });
+      cloud.push({ packet: parsed.value, known, typed, safe });
       log(`${this.name} sends ${packet.seq}: ${packet.pages.map((c) => ('purged' in c ? '-' : '') + c.id).join(' ')}`);
     }
     await this.write(delta);
@@ -170,7 +176,9 @@ function act(rnd: Random, store: Store, log: (s: string) => void) {
   const all = Object.values(snap.notes);
   const live = all.filter((n) => n.deletedAt === null);
   const trashed = all.filter((n) => n.deletedAt !== null);
-  const note = rnd.pick(live);
+  // Copies and their originals are edited often, as people do when they sort out a conflict.
+  const conflicted = live.filter((n) => n.conflictOf || live.some((c) => c.conflictOf === n.id));
+  const note = conflicted.length && rnd.chance(0.4) ? rnd.pick(conflicted) : rnd.pick(live);
   const word = () => rnd.pick(WORDS)!;
   const roll = rnd.int(16);
   if (roll === 0 || !note) {
@@ -352,8 +360,8 @@ async function run(seed: number) {
         `${copy.id} holds nobody's text`);
     }
     // Text a user typed stays on a live page, unless someone who had received it later changed that
-    // field of the same page or one of its copies, deleted it permanently, or (then it is in the
-    // trash) moved it to the trash.
+    // field of the same page, or of one of its copies while the original no longer showed that text,
+    // deleted it permanently, or (then it is in the trash) moved it to the trash.
     const values = Object.values(notes);
     const live = values.filter((n) => n.deletedAt === null);
     for (const sent of cloud) {
@@ -365,7 +373,9 @@ async function run(seed: number) {
           const later = (test: (c: Packet['pages'][number], by: Sent) => boolean) => cloud.some((by) => by !== sent &&
             (by.known[sent.packet.device] ?? 0) >= sent.packet.seq &&
             by.packet.pages.some((c) => (c.id === change.id || c.id.startsWith(change.id + '~')) && test(c, by)));
-          if (later((c, by) => 'purged' in c || !!by.typed.get(c.id)?.has(g))) continue;
+          // A copy changed while the original still showed the same text discarded nothing.
+          if (later((c, by) => (c.id === change.id || !by.safe.has(`${c.id}:${g}`)) &&
+            ('purged' in c || !!by.typed.get(c.id)?.has(g)))) continue;
           const trashed = change.note.deletedAt !== null || later((c) => !('purged' in c) && c.note.deletedAt !== null);
           assert.ok(trashed && values.some((n) => same(n[g as 'title'], text)),
             `${g} of ${change.id} from ${sent.packet.device}.${sent.packet.seq} was lost`);
