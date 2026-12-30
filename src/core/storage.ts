@@ -311,10 +311,10 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     readSync,
     commitSync,
     watch,
-    async load() {
+    async load(options) {
       // A failed read must leave storage untouched, even when a journal exists.
       const data = await read();
-      return recover(data);
+      return options?.recover === false ? data : recover(data);
     },
   };
 }

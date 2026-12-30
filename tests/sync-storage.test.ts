@@ -581,3 +581,57 @@ test('leaving the page while a sync commit reloads the store backs up the typed 
   await flushing;
   assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Перед уходом');
 });
+
+test('a reload that clears every unsaved edit drops the close journal and its revision', async () => {
+  const inner = memoryBackend();
+  let failing = false;
+  let backup: WriteBatch[] = [];
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (failing) throw new Error('Read failed');
+      return inner.load();
+    },
+    checkpoint: (batches) => ((backup = batches), true),
+  };
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Черновик' });
+  await store.flush();
+  const journaled = backup.at(-1)!.nextRevision!;
+  // Another tab replays that journal while this one still cannot read.
+  await inner.write({ revision: (await inner.load()).revision, nextRevision: journaled, put: [['a', json(store.getSnapshot().notes.a)]], remove: [] });
+  failing = false;
+  store.retry();
+  await until(() => store.status() === 'saved' && store.getSnapshot().notes.b.title === 'Из облака');
+  assert.deepEqual(backup, [], 'nothing left to protect');
+  store.update('a', { title: 'Новый черновик' });
+  store.prepareClose();
+  assert.notEqual((backup as WriteBatch[]).at(-1)!.nextRevision, journaled, 'a newer journal is not taken for the replayed one');
+});
+
+test('a reload that shows a sync commit leaves the journal of another open tab alone', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('live-journal', indexedDB);
+  const store = await openStoreWith(seed(), make(), options);
+  await store.flush();
+  // A tab that was hidden while its save is still running keeps a journal.
+  const hidden = await openStoreWith(seed(), { ...make(), write: () => new Promise<void>(() => {}) }, options);
+  hidden.update('b', { title: 'Ещё сохраняется' });
+  void hidden.flush();
+  const journals = () => Object.keys(localStorage).filter((key) => key.startsWith('live-journal:pending:'));
+  assert.equal(journals().length, 1);
+  await commit(make(), { put: [['c', json(page('c', 'a', 0, 'Из облака'))]] });
+  await until(() => store.getSnapshot().notes.c.title === 'Из облака');
+  assert.equal(journals().length, 1);
+  assert.equal(store.getSnapshot().notes.b.title, 'b');
+});

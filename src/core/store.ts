@@ -172,9 +172,10 @@ class LocalStore implements Store {
 
   // ---- loading ---------------------------------------------------------------------------
 
-  load(): Promise<void> {
+  /** `recover: false` for a reload that only shows a sync commit: another tab's journal may belong to an open tab. */
+  load(recover = true): Promise<void> {
     if (!this.loading) {
-      this.loading = this.doLoad().finally(() => {
+      this.loading = this.doLoad(recover).finally(() => {
         this.loading = null;
         this.changed(false);
       });
@@ -182,10 +183,10 @@ class LocalStore implements Store {
     return this.loading;
   }
 
-  private async doLoad(): Promise<void> {
+  private async doLoad(recover: boolean): Promise<void> {
     let data;
     try {
-      data = await this.backend.load();
+      data = await this.backend.load(recover ? undefined : { recover: false });
       this.readFailed = false;
     } catch {
       this.readFailed = true;
@@ -261,6 +262,12 @@ class LocalStore implements Store {
       this.snap = this.withUi(notes, selectedId, ui.expanded.map(mapId));
       if (remap.size) this.uiDirty = true;
     }
+    if (!this.hasPending()) {
+      // Everything unsaved turned out to be stored already: the close journal has nothing left to protect,
+      // and its revision must not be reused, or a newer journal would look already replayed.
+      this.pendingRevision = undefined;
+      this.backend.checkpoint?.([]);
+    }
     this.loaded = !this.recoveryFailed;
     if (this.recoveryFailed) this.scheduleRetry();
     else this.retryCleanup();
@@ -278,7 +285,7 @@ class LocalStore implements Store {
       // Let a running write settle first, so it cannot restore an older base afterwards.
       while (this.flushing || this.loading) await (this.flushing ?? this.loading);
       this.outdated = false;
-      await this.load();
+      await this.load(false);
     })();
   };
 
