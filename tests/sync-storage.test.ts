@@ -665,3 +665,102 @@ test('a reload that shows a sync commit leaves the journal of another open tab a
   assert.equal(journals().length, 1);
   assert.equal(store.getSnapshot().notes.b.title, 'b');
 });
+
+/** A memory backend whose reads can be made to fail, with the close journal kept in `journal`. */
+function journaling() {
+  const inner = memoryBackend();
+  const state = { failing: false, journal: [] as WriteBatch[], history: [] as WriteBatch[][] };
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (state.failing) throw new Error('Read failed');
+      return inner.load();
+    },
+    checkpoint: (batches) => ((state.journal = batches), state.history.push(batches), true),
+  };
+  return { inner, state, backend };
+}
+
+test('every close journal gets a revision of its own, also while reads fail', async () => {
+  const { inner, state, backend } = journaling();
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  state.failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Первый черновик' });
+  await store.flush();
+  const first = state.journal.at(-1)!.nextRevision;
+  store.update('a', { title: 'Второй черновик' });
+  store.prepareClose();
+  assert.notEqual(state.journal.at(-1)!.nextRevision, first, 'a receipt for the first journal must not cover the second');
+});
+
+test('a reload that forks an unsaved edit rewrites the close journal to match the next write', async () => {
+  const { inner, state, backend } = journaling();
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  state.failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Мой черновик' });
+  await store.flush();
+  await commit(inner, { put: [['a', json(page('a', null, 0, 'Чужая версия'))]] });
+  state.failing = false;
+  store.retry();
+  await until(() => store.status() !== 'error' && store.getSnapshot().notes.a.title === 'Чужая версия');
+  const copy = Object.values(store.getSnapshot().notes).find((n) => n.conflictOf === 'a')!;
+  assert.deepEqual(state.journal.at(-1)!.put.map(([id]) => id), [copy.id], 'the journal holds the copy, not the old edit of a');
+  await store.flush();
+  const lastJournal = state.history.filter((batches) => batches.length).at(-1)!.at(-1)!;
+  assert.equal((await inner.load()).revision, lastJournal.nextRevision, 'the write used the last journal revision');
+  assert.deepEqual(state.journal, [], 'and the journal is gone once saved');
+});
+
+test('a reload after a sync commit keeps a failed journal replay pending and its unreadable journals', async () => {
+  const inner = memoryBackend();
+  await inner.write({ revision: '', nextRevision: newId(), put: Object.values(seed().notes).map((n) => [n.id, json(n)]), remove: [], initialize: true });
+  let replayWorks = false;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async (o) => o?.recover === false ? inner.load() : {
+      ...(await inner.load()), recoveryFailed: !replayWorks, unreadableJournals: [['listy:pending:x', '{']],
+    },
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 60000, retryDelay: 60000 });
+  assert.equal(store.storageState(), 'recovery');
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(store.storageState(), 'recovery', 'a reload without replay does not clear it');
+  assert.equal(store.unreadableCount(), 1);
+  replayWorks = true;
+  store.retry();
+  await until(() => store.storageState() === 'ready' && store.getSnapshot().notes.b.title === 'Из облака');
+  assert.equal(store.unreadableCount(), 1);
+});
+
+test('a save refused as stale leaves the journal of another open tab alone', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('stale-journal', indexedDB);
+  const store = await openStoreWith(seed(), make(), options);
+  await store.flush();
+  const hidden = await openStoreWith(seed(), { ...make(), write: () => new Promise<void>(() => {}) }, options);
+  hidden.update('b', { title: 'Ещё сохраняется' });
+  void hidden.flush();
+  const journals = () => Object.keys(localStorage).filter((key) => key.startsWith('stale-journal:pending:'));
+  assert.equal(journals().length, 1);
+  const other = make();
+  const { revision } = await other.load({ recover: false });
+  await other.write({ revision, nextRevision: newId(), put: [['c', json(page('c', 'a', 0, 'Из третьей вкладки'))]], remove: [] });
+  store.update('a', { title: 'Моя правка' });
+  await store.flush();
+  assert.equal(store.getSnapshot().notes.c.title, 'Из третьей вкладки', 'the save was refused and the store reloaded');
+  assert.equal(journals().length, 1);
+  assert.equal(store.getSnapshot().notes.b.title, 'b');
+});

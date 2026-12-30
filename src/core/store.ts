@@ -116,7 +116,11 @@ class LocalStore implements Store {
   private loaded = false;
   private firstLaunch = false;
   private recoveryFailed = false;
+  private lostJournals: Array<[string, unknown]> = [];
+  /** Revision reserved for the pending batch; the next write uses it, so the close journal's receipt matches. */
   private pendingRevision?: string;
+  /** A close journal of this tab may exist. */
+  private journaled = false;
   private loading: Promise<void> | null = null;
   private writeFailed = false;
   private failures = 0;
@@ -172,10 +176,9 @@ class LocalStore implements Store {
 
   // ---- loading ---------------------------------------------------------------------------
 
-  /** `recover: false` for a reload that only shows a sync commit: another tab's journal may belong to an open tab. */
-  load(recover = true): Promise<void> {
+  load(): Promise<void> {
     if (!this.loading) {
-      this.loading = this.doLoad(recover).finally(() => {
+      this.loading = this.doLoad().finally(() => {
         this.loading = null;
         this.changed(false);
       });
@@ -183,7 +186,10 @@ class LocalStore implements Store {
     return this.loading;
   }
 
-  private async doLoad(recover: boolean): Promise<void> {
+  private async doLoad(): Promise<void> {
+    // Other tabs' close journals are replayed by a store's first load, and later only while that failed.
+    // Any other reload (a sync commit, StaleWrite) may run while the tab that wrote a journal is still open.
+    const recover = !this.base || this.recoveryFailed;
     let data;
     try {
       data = await this.backend.load(recover ? undefined : { recover: false });
@@ -208,9 +214,10 @@ class LocalStore implements Store {
       } else unreadable.add(key);
     }
     this.unreadable = unreadable;
-    this.damaged = [...data.notes.filter(([id]) => unreadable.has(id)), ...data.unreadableJournals ?? []];
+    if (recover) this.lostJournals = data.unreadableJournals ?? [];
+    this.damaged = [...data.notes.filter(([id]) => unreadable.has(id)), ...this.lostJournals];
     const current = this.snap;
-    this.recoveryFailed = !!data.recoveryFailed;
+    if (recover) this.recoveryFailed = !!data.recoveryFailed;
     this.revision = data.revision;
     this.needInit = !this.base && !data.initialized && data.notes.length === 0;
     if (this.needInit && this.recoveryFailed) {
@@ -262,11 +269,11 @@ class LocalStore implements Store {
       this.snap = this.withUi(notes, selectedId, ui.expanded.map(mapId));
       if (remap.size) this.uiDirty = true;
     }
-    // Another tab may have replayed this tab's close journal and stored its revision: never reuse it,
-    // or a write would keep the notebook revision and a newer journal would look already replayed.
+    // The close journal follows the merge. Its old revision may already be stored by a tab that
+    // replayed it, so it is never reused: a rewritten journal reserves a new one.
     this.pendingRevision = undefined;
-    // Everything unsaved turned out to be stored already: the journal has nothing left to protect.
-    if (!this.hasPending()) this.backend.checkpoint?.([]);
+    if (!this.hasPending()) this.clearJournal();
+    else if (this.journaled) this.prepareClose();
     this.loaded = !this.recoveryFailed;
     if (this.recoveryFailed) this.scheduleRetry();
     else this.retryCleanup();
@@ -284,7 +291,7 @@ class LocalStore implements Store {
       // Let a running write settle first, so it cannot restore an older base afterwards.
       while (this.flushing || this.loading) await (this.flushing ?? this.loading);
       this.outdated = false;
-      await this.load(false);
+      await this.load();
     })();
   };
 
@@ -451,7 +458,7 @@ class LocalStore implements Store {
     this.changed(false);
     return run.finally(() => {
       this.flushing = null;
-      if (this.status() === 'saved') this.backend.checkpoint?.([]);
+      if (this.status() === 'saved') this.clearJournal();
       this.changed(false);
       this.schedule();
     });
@@ -483,9 +490,20 @@ class LocalStore implements Store {
       for (const id of batch.remove) earlier.set(id, null);
     };
     if (this.inFlight) capture(this.inFlight);
-    if (this.hasPending()) capture(this.pendingBatch(this.inFlight?.nextRevision));
-    return this.backend.checkpoint(batches) === true;
+    if (this.hasPending()) {
+      // Every journal gets a revision of its own: a receipt for an earlier one never covers newer edits.
+      this.pendingRevision = newId();
+      capture(this.pendingBatch(this.inFlight?.nextRevision));
+    }
+    const saved = this.backend.checkpoint(batches) === true;
+    if (saved) this.journaled = batches.length > 0;
+    return saved;
   };
+
+  private clearJournal() {
+    this.backend.checkpoint?.([]);
+    this.journaled = false;
+  }
 
   flush = async (): Promise<void> => {
     // A closing page may be gone at the first await, for instance during a reload after a sync commit:

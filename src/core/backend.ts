@@ -39,7 +39,7 @@ export type WriteBatch = {
  * applying it. Both methods may reject; the store keeps working in memory and retries.
  */
 export type Backend = {
-  /** `recover: false` leaves other tabs' journals alone: they may still be open. */
+  /** `recover: false` leaves other tabs' journals alone: their tabs may still be open. */
   load(options?: { recover?: boolean }): Promise<Loaded>;
   /** Also marks every put and removed id as pending, in the same transaction. */
   write(batch: WriteBatch): Promise<void>;
