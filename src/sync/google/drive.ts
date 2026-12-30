@@ -12,6 +12,7 @@
 import {
   CloudError,
   throwIfAborted,
+  untilAborted,
   type AuthorizedFetch,
   type CloudChanges,
   type CloudFile,
@@ -128,7 +129,8 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
     throwIfAborted(signal);
     let response: Response;
     try {
-      response = await authorizedFetch(url, signal ? { ...init, signal } : init);
+      // Raced against the signal: the sign-in layer may be waiting on the user and ignore it.
+      response = await untilAborted(authorizedFetch(url, signal ? { ...init, signal } : init), signal);
     } catch (error) {
       throwIfAborted(signal);
       // The sign-in layer says what went wrong itself, for example 'auth' when it cannot refresh.
@@ -137,7 +139,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
     }
     throwIfAborted(signal);
     if (response.ok || options.accept?.includes(response.status)) return response;
-    const error = await driveError(response, options.paged === true);
+    const error = await untilAborted(driveError(response, options.paged === true), signal);
     throwIfAborted(signal);
     throw error;
   }
@@ -145,7 +147,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
   async function body<T>(read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     let value: T;
     try {
-      value = await read();
+      value = await untilAborted(read(), signal);
     } catch {
       throwIfAborted(signal);
       throw new CloudError('offline', 'Google Drive response was cut off');

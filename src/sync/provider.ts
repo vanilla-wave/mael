@@ -61,6 +61,30 @@ export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError();
 }
 
+/**
+ * Settles like `promise`, or rejects with AbortError as soon as the signal fires, whichever
+ * comes first. For work that may ignore the signal, such as a sign-in waiting on the user.
+ */
+export function untilAborted<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(abortError());
+    if (signal.aborted) stop();
+    signal.addEventListener('abort', stop);
+    const done = () => signal.removeEventListener('abort', stop);
+    promise.then(
+      (value) => {
+        done();
+        resolve(value);
+      },
+      (error) => {
+        done();
+        reject(error);
+      },
+    );
+  });
+}
+
 function parseCursor(cursor: string): [string, number, string] {
   try {
     const parsed: unknown = JSON.parse(cursor);

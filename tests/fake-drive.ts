@@ -159,7 +159,7 @@ export class FakeDrive {
   }
   /** Permanent delete, as from the Drive UI: descendants owned by the user go too. */
   destroy(id: string) {
-    for (const child of [...this.files.values()]) if (child.parents.includes(id)) this.destroy(child.id);
+    for (const child of [...this.files.values()]) if (child.parents.includes(id) && child.owner === 'me') this.destroy(child.id);
     this.files.delete(id);
     this.touch(id);
   }

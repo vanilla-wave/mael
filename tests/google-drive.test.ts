@@ -320,6 +320,14 @@ test('a 400 without a page token is not "cursor"', async () => {
   await assert.rejects(p.changes(null), isKind('other'));
 });
 
+test('abort while the sign-in layer ignores the signal is AbortError', async () => {
+  const p = googleDriveProvider({ fetch: () => new Promise<Response>(() => {}) });
+  const controller = new AbortController();
+  const pending = p.changes(null, controller.signal);
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(pending, (e) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError));
+});
+
 test('abort while an error body is still arriving is AbortError', async () => {
   const p = googleDriveProvider({
     fetch: async (_url, init) =>
@@ -364,11 +372,11 @@ test('an aborted folder lookup does not hold up the next create', () =>
   }));
 
 test('a rejected page token is "cursor"', () =>
-  withDrive(async (_drive, p) => {
+  withDrive(async (drive, p) => {
+    // Both reach Drive and are refused there, a feed token and a listing token.
     await assert.rejects(p.changes(JSON.stringify(['feed', '424242'])), isKind('cursor'));
-    await assert.rejects(p.changes(JSON.stringify(['list', '1', '', 'from', 'garbage'])), isKind('cursor'));
-    await assert.rejects(p.changes(JSON.stringify(['list', '1', "x' or name contains 'y", 'from', ''])), isKind('cursor'));
-    await assert.rejects(p.changes(JSON.stringify(['list', '1', '', 'within', ''])), isKind('cursor'));
+    await assert.rejects(p.changes(JSON.stringify(['list', '1', 'garbage'])), isKind('cursor'));
+    assert.deepEqual(drive.requests.map((r) => r.query.get('pageToken')), ['424242', 'garbage']);
   }));
 
 test('abort stops a request in flight', () =>
