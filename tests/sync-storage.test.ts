@@ -858,3 +858,32 @@ test('a reload that leaves only the selection unsaved drops the close journal of
   await until(() => store.status() !== 'error' && store.getSnapshot().notes.b.title === 'Из облака');
   assert.deepEqual(state.journal, [], 'nothing of the purged page is left to replay');
 });
+
+test('a journal rewritten while its replay receipt is read is kept, not removed with the old one', async (t) => {
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('rewritten-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const { revision } = await make().load();
+  const legacy = 'rewritten-journal:pending:v1tab';
+  const batch = (title: string): WriteBatch => ({
+    revision, nextRevision: 'J', put: [['a', json(page('a', null, 0, title))]], remove: [], previous: [['a', json(seed().notes.a)]],
+  });
+  const first = JSON.stringify([batch('Черновик А')]);
+  localStorage.setItem(legacy, first);
+  await openStoreWith(seed(), make(), options);
+  // The replaying tab died after its receipt committed, before it removed the journal.
+  localStorage.setItem(legacy, first);
+  // The version 1 tab, still open, rewrites its journal while the next tab reads the receipt.
+  const getItem = localStorage.getItem;
+  localStorage.getItem = function (key: string) {
+    const value = getItem.call(this, key);
+    if (key === legacy && value === first) {
+      localStorage.getItem = getItem;
+      queueMicrotask(() => localStorage.setItem(legacy, JSON.stringify([batch('Черновик А, потом Б')])));
+    }
+    return value;
+  };
+  await openStoreWith(seed(), make(), options);
+  const later = (await openStoreWith(seed(), make(), options)).getSnapshot();
+  assert.ok(Object.values(later.notes).some((n) => n.title === 'Черновик А, потом Б'), 'the newer draft is recovered, not dropped');
+});

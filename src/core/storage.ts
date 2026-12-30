@@ -172,7 +172,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       // may reuse one for newer edits after its journal was replayed, and those must be replayed too.
       const replayed = 'replayed:' + fingerprint(raw);
       if (receipt === replayed) {
-        storage.removeItem(id);
+        if (storage.getItem(id) === raw) storage.removeItem(id);
         return;
       }
       const applied = batches.findLastIndex(b => b.nextRevision === receipt || b.nextRevision === data.revision);
