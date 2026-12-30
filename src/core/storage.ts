@@ -1,7 +1,7 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
 import { recoverEdits } from './recovery';
 import {
-  StaleWrite, changesNotes, listeners, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
+  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
 } from './backend';
 
 const DB_NAME = 'listy';
@@ -15,6 +15,7 @@ const UI_KEY = 'ui';
 const INIT_KEY = 'initialized';
 const REVISION_KEY = 'revision';
 const SYNC_REVISION_KEY = 'syncRevision';
+const LOCAL_WRITES_KEY = 'localWrites';
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -174,7 +175,8 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     const pending = tx.objectStore(PENDING);
     let stale = false;
     const check = meta.get(REVISION_KEY);
-    check.onsuccess = () => {
+    const count = meta.get(LOCAL_WRITES_KEY);
+    count.onsuccess = () => {
       // Stay inside the transaction callback, including on WebKit.
       if (batch.revision !== undefined && batch.revision !== (check.result ?? '')) {
         stale = true;
@@ -183,6 +185,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       for (const [id, json] of batch.put) notes.put(json, id);
       for (const id of batch.remove) notes.delete(id);
       for (const id of marks) pending.put(true, id);
+      if (marks.length) meta.put((count.result ?? 0) + 1, LOCAL_WRITES_KEY);
       if (batch.ui !== undefined) meta.put(batch.ui, UI_KEY);
       if (batch.initialize) meta.put(true, INIT_KEY);
       if (batch.nextRevision) {
@@ -221,6 +224,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     const meta = tx.objectStore(META);
     const revision = meta.get(REVISION_KEY);
     const syncRevision = meta.get(SYNC_REVISION_KEY);
+    const localWrites = meta.get(LOCAL_WRITES_KEY);
     const recordKeys = tx.objectStore(SYNC).getAllKeys();
     const recordValues = tx.objectStore(SYNC).getAll();
     const pending = tx.objectStore(PENDING).getAllKeys();
@@ -237,7 +241,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       : some.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]);
     return {
       revision: revision.result ?? '',
-      syncRevision: syncRevision.result ?? '',
+      syncRevision: syncToken(syncRevision.result ?? '', localWrites.result ?? 0),
       pending: pending.result.map(String),
       notes,
       records: recordKeys.result.map((key, i) => [String(key), recordValues.result[i]]),
@@ -273,8 +277,10 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     let stale = false;
     const revision = meta.get(REVISION_KEY);
     const syncRevision = meta.get(SYNC_REVISION_KEY);
-    syncRevision.onsuccess = () => {
-      if (commit.revision !== (revision.result ?? '') || commit.syncRevision !== (syncRevision.result ?? '')) {
+    const localWrites = meta.get(LOCAL_WRITES_KEY);
+    localWrites.onsuccess = () => {
+      if (commit.revision !== (revision.result ?? '') ||
+        commit.syncRevision !== syncToken(syncRevision.result ?? '', localWrites.result ?? 0)) {
         stale = true;
         return;
       }

@@ -1,7 +1,7 @@
 // Native storage (iOS, Android): expo-sqlite. Metro picks this file over storage.ts on native.
 import * as SQLite from 'expo-sqlite';
 import {
-  StaleWrite, changesNotes, listeners, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
+  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
 } from './backend';
 
 const DB_FILE = 'listy.db';
@@ -11,6 +11,7 @@ const UI_KEY = 'ui';
 const INIT_KEY = 'initialized';
 const REVISION_KEY = 'revision';
 const SYNC_REVISION_KEY = 'syncRevision';
+const LOCAL_WRITES_KEY = 'localWrites';
 
 type Row = { id: string; data: string };
 type MetaRow = { key: string; value: string };
@@ -19,6 +20,8 @@ type Transaction = SQLite.SQLiteDatabase;
 async function meta(tx: Transaction, key: string): Promise<string> {
   return (await tx.getFirstAsync<MetaRow>('SELECT value FROM meta WHERE key = ?', key))?.value ?? '';
 }
+
+const localWrites = async (tx: Transaction) => Number(await meta(tx, LOCAL_WRITES_KEY)) || 0;
 
 async function each(tx: Transaction, sql: string, rows: SQLite.SQLiteBindValue[][]): Promise<void> {
   if (!rows.length) return;
@@ -119,6 +122,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
         await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', batch.put);
         await each(tx, 'DELETE FROM notes WHERE id = ?', batch.remove.map((id) => [id]));
         await each(tx, 'INSERT OR IGNORE INTO pending (id) VALUES (?)', marks.map((id) => [id]));
+        if (marks.length) await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', LOCAL_WRITES_KEY, String(await localWrites(tx) + 1));
         if (batch.ui !== undefined) {
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', UI_KEY, batch.ui);
         }
@@ -133,7 +137,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
       const read: SyncRead = { revision: '', syncRevision: '', pending: [], notes: [], records: [] };
       await transaction(file, d, async (tx) => {
         read.revision = await meta(tx, REVISION_KEY);
-        read.syncRevision = await meta(tx, SYNC_REVISION_KEY);
+        read.syncRevision = syncToken(await meta(tx, SYNC_REVISION_KEY), await localWrites(tx));
         read.pending = (await tx.getAllAsync<{ id: string }>('SELECT id FROM pending')).map((r) => r.id);
         const rows = ids === 'all'
           ? await tx.getAllAsync<Row>('SELECT id, data FROM notes')
@@ -151,7 +155,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
       const d = await open();
       await transaction(file, d, async (tx) => {
         if (commit.revision !== (await meta(tx, REVISION_KEY)) ||
-          commit.syncRevision !== (await meta(tx, SYNC_REVISION_KEY))) throw new StaleWrite();
+          commit.syncRevision !== syncToken(await meta(tx, SYNC_REVISION_KEY), await localWrites(tx))) throw new StaleWrite();
         await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', commit.put ?? []);
         await each(tx, 'DELETE FROM notes WHERE id = ?', (commit.remove ?? []).map((id) => [id]));
         await each(tx, 'INSERT OR REPLACE INTO sync (key, value) VALUES (?, ?)', commit.putRecords ?? []);

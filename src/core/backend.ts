@@ -51,7 +51,10 @@ export type Backend = {
 /** One consistent read for the sync engine. */
 export type SyncRead = {
   revision: string;
-  /** Changes with every sync commit, so two engines cannot both commit on the same read. */
+  /**
+   * Changes with every sync commit and every local note write, and never returns to an earlier value,
+   * so neither a second engine nor a later edit can be overwritten by a commit on this read.
+   */
   syncRevision: string;
   /** Ids written locally, deletions included, since their mark was last cleared. At most one per id. */
   pending: string[];
@@ -85,15 +88,15 @@ export type SyncBackend = Backend & {
   watch(changed: () => void): () => void;
 };
 
+/** Ids whose pending mark a store write sets. */
+export const touched = (batch: WriteBatch) => [...batch.put.map(([id]) => id), ...batch.remove];
+
 /**
- * Ids whose pending mark a store write sets. Every backend calls it before writing: a write that
- * changes notes must change the revision, or a sync commit on an older read could clear its marks.
+ * The sync revision a read returns: the last sync commit's, plus a count of local note writes that
+ * storage keeps itself. Notebook revisions come from callers, and a replayed journal brings an old
+ * one back; the count never repeats.
  */
-export function touched(batch: WriteBatch): string[] {
-  const ids = [...batch.put.map(([id]) => id), ...batch.remove];
-  if (ids.length && !batch.nextRevision) throw new Error('A write that changes notes needs nextRevision');
-  return ids;
-}
+export const syncToken = (syncRevision: string, localWrites: number) => `${syncRevision}#${localWrites}`;
 
 export const changesNotes = (commit: SyncCommit) => !!(commit.put?.length || commit.remove?.length);
 
@@ -137,6 +140,7 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
   const data = {
     revision: initial?.revision ?? '',
     syncRevision: '',
+    localWrites: 0,
     initialized: initial?.initialized ?? false,
     notes: new Map<string, unknown>(initial?.notes ?? []),
     ui: initial?.ui ?? null,
@@ -153,8 +157,9 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       return { revision: data.revision, initialized: data.initialized, notes: [...data.notes], ui: data.ui };
     },
     async write(batch) {
-      const marks = touched(batch);
       if (batch.revision !== undefined && batch.revision !== data.revision) throw new StaleWrite();
+      const marks = touched(batch);
+      if (marks.length) data.localWrites++;
       if (batch.nextRevision) data.revision = batch.nextRevision;
       writes.push(batch);
       for (const [id, json] of batch.put) data.notes.set(id, json);
@@ -168,10 +173,10 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       const wanted = ids === 'all' ? data.notes.keys() : new Set([...pending, ...ids]);
       const notes: Array<[string, unknown]> = [];
       for (const id of wanted) if (data.notes.has(id)) notes.push([id, data.notes.get(id)]);
-      return { revision: data.revision, syncRevision: data.syncRevision, pending, notes, records: [...data.records] };
+      return { revision: data.revision, syncRevision: syncToken(data.syncRevision, data.localWrites), pending, notes, records: [...data.records] };
     },
     async commitSync(commit) {
-      if (commit.revision !== data.revision || commit.syncRevision !== data.syncRevision) throw new StaleWrite();
+      if (commit.revision !== data.revision || commit.syncRevision !== syncToken(data.syncRevision, data.localWrites)) throw new StaleWrite();
       for (const [id, json] of commit.put ?? []) data.notes.set(id, json);
       for (const id of commit.remove ?? []) data.notes.delete(id);
       for (const [key, value] of commit.putRecords ?? []) data.records.set(key, value);

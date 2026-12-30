@@ -249,12 +249,29 @@ for (const [name, kit] of Object.entries(kits)) {
       await assert.rejects(backend.write({ revision: old, put: [], remove: [], ui: '{"selectedId":"b","expanded":[]}' }), StaleWrite);
     });
 
-    test('a write that changes notes without a new revision is refused', async () => {
-      const backend = kit.make('no-revision');
-      await assert.rejects(backend.write({ put: [['a', json(page('a', null, 0))]], remove: [] }), /nextRevision/);
-      await assert.rejects(backend.write({ put: [], remove: ['a'] }), /nextRevision/);
-      await backend.write({ put: [], remove: [], ui: '{"selectedId":null,"expanded":[]}' });
-      assert.deepEqual(await pending(backend), []);
+    test('any note write after the read refuses the commit, even one that brings back an old revision', async () => {
+      const backend = kit.make('replayed');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const r1 = newId();
+      await backend.write({ revision: (await backend.readSync()).revision, nextRevision: r1, put: [['a', json(page('a', null, 0, 'Первая'))]], remove: [] });
+      const read = await backend.readSync();
+      const r2 = newId();
+      await backend.write({ revision: r1, nextRevision: r2, put: [['a', json(page('a', null, 0, 'Вторая'))]], remove: [] });
+      // A closed tab's journal replayed on top: it reuses the revision the engine read.
+      await backend.write({ revision: r2, nextRevision: r1, put: [['c', json(page('c', 'a', 0, 'Из журнала'))]], remove: [] });
+      assert.equal((await backend.readSync()).revision, read.revision);
+      await assert.rejects(backend.commitSync({
+        revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(), clear: read.pending,
+      }), StaleWrite);
+      // A note write without a new revision cannot slip past either.
+      const again = await backend.readSync();
+      await backend.write({ put: [['b', json(page('b', null, 1, 'Без ревизии'))]], remove: [] });
+      await assert.rejects(backend.commitSync({
+        revision: again.revision, syncRevision: again.syncRevision, nextRevision: newId(), clear: again.pending,
+      }), StaleWrite);
+      assert.ok((await pending(backend)).includes('b'));
     });
 
     if (kit.crash) {
