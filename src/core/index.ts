@@ -7,6 +7,7 @@ export type { Backend, Loaded, WriteBatch } from './backend';
 export type { StoreOptions } from './store';
 export { memoryBackend } from './backend';
 export { openStoreWith, newId, readNote } from './store';
+export { isId, validBlock } from './archive';
 export { navigationKey, ancestors, children, descendantIds, favorites, isWithin, parentOf, trashed } from './tree';
 
 /**
