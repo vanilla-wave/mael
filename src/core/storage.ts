@@ -32,7 +32,7 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): SyncBackend {
+export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): SyncBackend & { close(): void } {
   let db: Promise<IDBDatabase> | null = null;
 
   function open(): Promise<IDBDatabase> {
@@ -102,6 +102,15 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     // Storage can be disabled independently of IndexedDB.
   }
 
+  // Each tab holds a Web Lock named after its journal while it lives. A journal whose lock can be taken
+  // belongs to a closed tab; taking it also makes exactly one tab replay that journal.
+  // Without Web Locks a journal is replayed as before, even when its tab may still be open.
+  const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+  let release: (() => void) | undefined;
+  if (journal && locks) {
+    locks.request(key, () => new Promise<void>((resolve) => (release = resolve))).catch(() => {});
+  }
+
   let backedUp = false;
   function checkpoint(batches: WriteBatch[]): boolean {
     if (!journal) return false;
@@ -126,37 +135,45 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     }
     let failed = false;
     const unreadableJournals: Array<[string, string]> = [];
+    const storage = journal;
+    async function replay(id: string): Promise<void> {
+      const raw = storage.getItem(id);
+      if (!raw) return;
+      let batches: WriteBatch[];
+      try {
+        batches = JSON.parse(raw);
+        if (!Array.isArray(batches) || !batches.length || batches.some(b =>
+          typeof b?.revision !== 'string' || typeof b.nextRevision !== 'string' ||
+          !Array.isArray(b.put) || !Array.isArray(b.remove))) throw new Error('Invalid journal');
+      } catch {
+        unreadableJournals.push([id, raw]);
+        return;
+      }
+      const db = await open();
+      const receipt = await request(db.transaction(META).objectStore(META).get(id));
+      const applied = batches.findLastIndex(b => b.nextRevision === receipt || b.nextRevision === data.revision);
+      if (applied < batches.length - 1) {
+        let recovered: WriteBatch;
+        try {
+          recovered = recoverEdits(batches.slice(applied + 1), data);
+        } catch {
+          // Preserve invalid input for manual recovery, without blocking
+          // writes to the database when the remaining records are sound.
+          unreadableJournals.push([id, raw]);
+          return;
+        }
+        await write(recovered, id);
+        // A tab that found this journal locked by us shows the recovered edits too.
+        announce(recovered.nextRevision!);
+      }
+      data = await read();
+      if (storage.getItem(id) === raw) storage.removeItem(id);
+    }
     for (const id of keys) {
       try {
-        const raw = journal.getItem(id);
-        if (!raw) continue;
-        let batches: WriteBatch[];
-        try {
-          batches = JSON.parse(raw);
-          if (!Array.isArray(batches) || !batches.length || batches.some(b =>
-            typeof b?.revision !== 'string' || typeof b.nextRevision !== 'string' ||
-            !Array.isArray(b.put) || !Array.isArray(b.remove))) throw new Error('Invalid journal');
-        } catch {
-          unreadableJournals.push([id, raw]);
-          continue;
-        }
-        const db = await open();
-        const receipt = await request(db.transaction(META).objectStore(META).get(id));
-        const applied = batches.findLastIndex(b => b.nextRevision === receipt || b.nextRevision === data.revision);
-        if (applied < batches.length - 1) {
-          let recovered: WriteBatch;
-          try {
-            recovered = recoverEdits(batches.slice(applied + 1), data);
-          } catch {
-            // Preserve invalid input for manual recovery, without blocking
-            // writes to the database when the remaining records are sound.
-            unreadableJournals.push([id, raw]);
-            continue;
-          }
-          await write(recovered, id);
-        }
-        data = await read();
-        if (journal.getItem(id) === raw) journal.removeItem(id);
+        // A held lock: the tab is open and still saves its own edits. Leave its journal alone.
+        if (locks) await locks.request(id, { ifAvailable: true }, (lock) => lock ? replay(id) : undefined);
+        else await replay(id);
       } catch {
         // Leave this journal intact, including when another tab won the race.
         // Still show the notebook successfully read before the failed replay.
@@ -296,14 +313,19 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     if (stale) throw new StaleWrite();
     if (!changesNotes(commit)) return;
     watchers.notify();
+    announce(commit.nextRevision);
+  };
+
+  /** Tells other tabs that notes changed outside their own writes. */
+  function announce(revision: string) {
     try {
       const sender = channel ?? new BroadcastChannel(name + ':sync');
-      sender.postMessage(commit.nextRevision);
+      sender.postMessage(revision);
       if (sender !== channel) sender.close();
     } catch {
       // Without BroadcastChannel other tabs still reload on their next StaleWrite.
     }
-  };
+  }
 
   return {
     checkpoint,
@@ -311,10 +333,14 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     readSync,
     commitSync,
     watch,
-    async load(options) {
+    async load() {
       // A failed read must leave storage untouched, even when a journal exists.
       const data = await read();
-      return options?.recover === false ? data : recover(data);
+      return recover(data);
+    },
+    /** What closing the tab does to its journal: other tabs may replay it now. For tests. */
+    close() {
+      release?.();
     },
   };
 }

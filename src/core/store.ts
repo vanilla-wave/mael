@@ -116,7 +116,6 @@ class LocalStore implements Store {
   private loaded = false;
   private firstLaunch = false;
   private recoveryFailed = false;
-  private lostJournals: Array<[string, unknown]> = [];
   /** Revision reserved for the pending batch; the next write uses it, so the close journal's receipt matches. */
   private pendingRevision?: string;
   /** A close journal of this tab may exist. */
@@ -187,12 +186,9 @@ class LocalStore implements Store {
   }
 
   private async doLoad(): Promise<void> {
-    // Other tabs' close journals are replayed by a store's first load, and later only while that failed.
-    // Any other reload (a sync commit, StaleWrite) may run while the tab that wrote a journal is still open.
-    const recover = !this.base || this.recoveryFailed;
     let data;
     try {
-      data = await this.backend.load(recover ? undefined : { recover: false });
+      data = await this.backend.load();
       this.readFailed = false;
     } catch {
       this.readFailed = true;
@@ -214,10 +210,9 @@ class LocalStore implements Store {
       } else unreadable.add(key);
     }
     this.unreadable = unreadable;
-    if (recover) this.lostJournals = data.unreadableJournals ?? [];
-    this.damaged = [...data.notes.filter(([id]) => unreadable.has(id)), ...this.lostJournals];
+    this.damaged = [...data.notes.filter(([id]) => unreadable.has(id)), ...data.unreadableJournals ?? []];
     const current = this.snap;
-    if (recover) this.recoveryFailed = !!data.recoveryFailed;
+    this.recoveryFailed = !!data.recoveryFailed;
     this.revision = data.revision;
     this.needInit = !this.base && !data.initialized && data.notes.length === 0;
     if (this.needInit && this.recoveryFailed) {

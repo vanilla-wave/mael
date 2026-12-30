@@ -37,7 +37,8 @@ for (const same of [false, true]) {
     const make = () => indexedDbBackend('journal-' + same, indexedDB);
     const first = await openStoreWith(seed,make(),options);
     await first.flush();
-    const other = await openStoreWith(seed,{ ...make(), write:()=>new Promise<void>(()=>{}) },options);
+    const otherTab = make();
+    const other = await openStoreWith(seed,{ ...otherTab, write:()=>new Promise<void>(()=>{}) },options);
     first.update('a',{ title:'Правка А' });
     await first.flush();
     const id = same ? 'a' : 'b';
@@ -45,6 +46,7 @@ for (const same of [false, true]) {
     void other.flush();
     other.update(id,{ title:'Правка Б!' });
     assert.ok(other.prepareClose());
+    otherTab.close();
     const pending = Object.keys(localStorage).find(k=>k.includes(':pending:'))!;
     const json = localStorage.getItem(pending);
     const restored = await openStoreWith(seed,make(),options);

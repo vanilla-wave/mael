@@ -135,8 +135,9 @@ test('close mid-save recovers both the pending transaction and the last keystrok
   Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
   t.after(() => Reflect.deleteProperty(globalThis, 'window'));
   const backend = () => indexedDbBackend('quit', fake.indexedDB);
+  const quitting = backend();
   const store = await openStoreWith(seed(), {
-    ...backend(),
+    ...quitting,
     // Simulate the renderer exiting before IndexedDB handles its first write.
     write: () => new Promise<void>(() => {}),
   }, { saveDelay: 60000 });
@@ -147,6 +148,7 @@ test('close mid-save recovers both the pending transaction and the last keystrok
   const journal = Object.keys(localStorage).find(k => k.startsWith('quit:pending:'))!;
   assert.ok(journal);
   const backup = localStorage.getItem(journal);
+  quitting.close();
   const restored = await openStoreWith(seed(), backend());
   assert.equal(restored.getSnapshot().notes[id].title, 'Last keystroke');
   assert.equal(restored.getSnapshot().selectedId, id);

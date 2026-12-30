@@ -343,11 +343,13 @@ test('replaying a closed tab\'s journal marks what it writes, also after a sync 
   // No other store stays open: it would reload on the sync commit and replay the journal first.
   await engine.write({ revision: '', nextRevision: newId(), put: Object.values(seed().notes).map((n) => [n.id, json(n)]), remove: [], initialize: true });
   await commit(engine);
-  const closing = await openStoreWith(seed(), { ...make(), write: () => new Promise<void>(() => {}) }, options);
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
   closing.update('a', { title: 'Перед закрытием' });
   closing.update('b', { title: 'Тоже перед закрытием' });
   void closing.flush();
   assert.ok(closing.prepareClose());
+  closingTab.close();
   await commit(engine, { put: [['a', json(page('a', null, 0, 'Из облака'))]] });
 
   const restored = (await openStoreWith(seed(), make(), options)).getSnapshot();
@@ -723,15 +725,15 @@ test('a reload after a sync commit keeps a failed journal replay pending and its
   let replayWorks = false;
   const backend: SyncBackend = {
     ...inner,
-    load: async (o) => o?.recover === false ? inner.load() : {
+    load: async () => ({
       ...(await inner.load()), recoveryFailed: !replayWorks, unreadableJournals: [['listy:pending:x', '{']],
-    },
+    }),
   };
   const store = await openStoreWith(seed(), backend, { saveDelay: 60000, retryDelay: 60000 });
   assert.equal(store.storageState(), 'recovery');
   await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
   await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal(store.storageState(), 'recovery', 'a reload without replay does not clear it');
+  assert.equal(store.storageState(), 'recovery', 'a reload after the commit does not clear it');
   assert.equal(store.unreadableCount(), 1);
   replayWorks = true;
   store.retry();
@@ -756,11 +758,34 @@ test('a save refused as stale leaves the journal of another open tab alone', asy
   const journals = () => Object.keys(localStorage).filter((key) => key.startsWith('stale-journal:pending:'));
   assert.equal(journals().length, 1);
   const other = make();
-  const { revision } = await other.load({ recover: false });
+  const { revision } = await other.load();
   await other.write({ revision, nextRevision: newId(), put: [['c', json(page('c', 'a', 0, 'Из третьей вкладки'))]], remove: [] });
   store.update('a', { title: 'Моя правка' });
   await store.flush();
   assert.equal(store.getSnapshot().notes.c.title, 'Из третьей вкладки', 'the save was refused and the store reloaded');
   assert.equal(journals().length, 1);
   assert.equal(store.getSnapshot().notes.b.title, 'b');
+});
+
+test('a closed tab\'s journal is replayed by one of two tabs opening together, and both show it', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('closed-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
+  closing.update('a', { title: 'Черновик закрытой вкладки' });
+  assert.ok(closing.prepareClose());
+  closingTab.close();
+  const engine = make();
+  const [x, y] = await Promise.all([openStoreWith(seed(), make(), options), openStoreWith(seed(), make(), options)]);
+  await until(() => [x, y].every((s) => s.getSnapshot().notes.a.title === 'Черновик закрытой вкладки'));
+  const copies = (await engine.readSync('all')).notes.filter(([, raw]) => String(raw).includes('Черновик закрытой вкладки'));
+  assert.equal(copies.length, 1);
+  assert.deepEqual(Object.keys(localStorage).filter((key) => key.startsWith('closed-journal:pending:')), []);
 });

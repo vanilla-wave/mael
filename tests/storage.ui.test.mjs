@@ -171,3 +171,66 @@ test('a tab closed in the middle of a write leaves its edit saved and marked', a
   const [id] = db.notes.find(([, raw]) => raw.includes('Закрыта на полуслове'));
   assert.ok(db.pending.includes(id));
 });
+
+// In a tab that sets window.failWrites, every IndexedDB write transaction aborts: its edits stay unsaved
+// and its close journal stays in localStorage while the tab is open.
+const failWrites = () => {
+  for (const method of ['put', 'delete']) {
+    const original = IDBObjectStore.prototype[method];
+    IDBObjectStore.prototype[method] = function (...args) {
+      if (!window.failWrites) return original.apply(this, args);
+      try {
+        this.transaction.abort();
+      } catch {
+        // Already aborted by an earlier call in the same transaction.
+      }
+      return {};
+    };
+  }
+};
+
+const journals = (page) => page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('listy:pending:')));
+
+test('the draft of a tab that is still open becomes one conflict copy, not two', async (t) => {
+  const { context, open } = await profile(t);
+  await context.addInitScript(failWrites);
+  const page = await open();
+  const other = await open();
+  const title = page.getByRole('textbox', { name: 'Название' });
+  const opened = await title.inputValue();
+  await page.evaluate(() => (window.failWrites = true));
+  await title.fill(opened + ' — мой черновик');
+  // Hidden: the tab writes its journal, and its save keeps failing.
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await page.waitForFunction(() => Object.keys(localStorage).some((key) => key.startsWith('listy:pending:')));
+  // Another tab commits a change to the same page; both open tabs reload.
+  await engineCommit(other, { [opened]: opened + ' (облако)' });
+  await other.getByRole('button', { name: opened + ' (облако)', exact: true }).first().waitFor();
+  assert.equal((await journals(other)).length, 1, 'the open tab keeps its journal');
+  await page.evaluate(() => (window.failWrites = false));
+  // The tab may already be saving again on its own after the reload; otherwise retry now.
+  await page.getByRole('button', { name: 'Не сохранено. Повторить' }).click({ timeout: 500 }).catch(() => {});
+  await page.getByText('Сохранено', { exact: true }).waitFor({ timeout: 20000 });
+  const db = await inspect(other);
+  const drafts = db.notes.filter(([, raw]) => raw.includes('мой черновик')).map(([, raw]) => JSON.parse(raw));
+  assert.equal(drafts.length, 1, 'one copy of the draft');
+  assert.ok(drafts[0].conflictOf, 'kept as a conflict copy of the changed page');
+  assert.deepEqual(await journals(other), [], 'and the journal is gone once saved');
+});
+
+test('the draft of a closed tab is recovered once when two tabs open together', async (t) => {
+  const { context, open } = await profile(t);
+  await context.addInitScript(failWrites);
+  const page = await open();
+  const title = page.getByRole('textbox', { name: 'Название' });
+  await page.evaluate(() => (window.failWrites = true));
+  await title.fill('Черновик закрытой вкладки');
+  await page.close({ runBeforeUnload: true });
+  const [first, second] = await Promise.all([open(), open()]);
+  await first.waitForFunction(() => !Object.keys(localStorage).some((key) => key.startsWith('listy:pending:')));
+  const db = await inspect(first);
+  assert.equal(db.notes.filter(([, raw]) => raw.includes('Черновик закрытой вкладки')).length, 1);
+  for (const tab of [first, second]) {
+    await tab.getByRole('button', { name: 'Черновик закрытой вкладки', exact: true }).first().waitFor();
+  }
+});
