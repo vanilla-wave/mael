@@ -11,7 +11,7 @@ import { notes as seedNotes } from './sync-seed';
 // A seeded random multi-device run: every store action, packets exchanged in random order with
 // loss, repeats, damaged copies, late joiners from snapshots and restarts. After quiescence all
 // devices, a replica fed the whole history and one fed a snapshot plus the rest must agree.
-// SIM_SEED=<n> replays one run; SIM_FIRST and SIM_RUNS choose a range of seeds.
+// SIM_SEED=<n> replays one run; SIM_FIRST and SIM_RUNS choose a range of seeds; SIM_TAIL steps of a failure are shown.
 
 function random(seed: number) {
   let a = seed >>> 0;
@@ -328,6 +328,13 @@ async function run(seed: number) {
       if (!original || original.deletedAt !== null || copy.deletedAt !== null) continue;
       assert.ok(!same(copy.title, original.title) || !same(copy.blocks, original.blocks), `${copy.id} repeats ${original.id}`);
     }
+    // Live copies the merge made of one page, and not touched since, each keep something the others do not.
+    const made = Object.values(notes).filter((n) => n.conflictOf && n.id.startsWith(n.conflictOf + '~') &&
+      n.deletedAt === null && !touched.has(n.id));
+    for (const copy of made) {
+      const twin = made.find((n) => n !== copy && n.conflictOf === copy.conflictOf && same(n.title, copy.title) && same(n.blocks, copy.blocks));
+      assert.ok(!twin, `${copy.id} repeats ${twin?.id}`);
+    }
     // Every live copy the merge made holds text someone typed, or a page someone restored.
     const typed = { title: new Set<string>(), blocks: new Set<string>() };
     for (const sent of cloud) {
@@ -369,7 +376,7 @@ async function run(seed: number) {
     // SIM_DUMP=<file> keeps the packets of a failed run for inspection.
     if (process.env.SIM_DUMP) writeFileSync(process.env.SIM_DUMP, JSON.stringify(cloud));
     const message = e instanceof Error ? e.message : String(e);
-    throw new Error(`Simulation failed, replay with SIM_SEED=${seed}\n${message}\nLast steps:\n  ${history.slice(-40).join('\n  ')}`, { cause: e });
+    throw new Error(`Simulation failed, replay with SIM_SEED=${seed}\n${message}\nLast steps:\n  ${history.slice(-(Number(process.env.SIM_TAIL) || 40)).join('\n  ')}`, { cause: e });
   } finally {
     uuid.mock.restore();
   }

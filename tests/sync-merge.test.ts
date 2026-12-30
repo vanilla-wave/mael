@@ -154,29 +154,56 @@ test('a snapshot plus the remaining packets replaces the full history, from a de
   assert.equal(Object.values(expected).filter((n) => n.conflictOf).length, 1);
 });
 
-test('one packet on 10 000 pages costs about what it costs on 100', () => {
-  const time = (size: number) => {
+/** Lookups and iteration steps on every Map and Set while `run` runs: the pages a packet visits. */
+function work(run: () => void): number {
+  let steps = 0;
+  const restore: Array<() => void> = [];
+  const wrap = (proto: object, key: string | symbol, make: (orig: Function) => Function) => {
+    const orig = Reflect.get(proto, key) as Function;
+    Object.defineProperty(proto, key, { value: make(orig), configurable: true, writable: true });
+    restore.push(() => Object.defineProperty(proto, key, { value: orig, configurable: true, writable: true }));
+  };
+  const lookup = (orig: Function) => function (this: unknown, ...args: unknown[]) {
+    steps++;
+    return orig.apply(this, args);
+  };
+  const iterate = (orig: Function) => function (this: unknown, ...args: unknown[]) {
+    const it = orig.apply(this, args) as Iterator<unknown>;
+    return { next: () => (steps++, it.next()), [Symbol.iterator]() { return this; } };
+  };
+  for (const proto of [Map.prototype, Set.prototype]) {
+    wrap(proto, 'has', lookup);
+    for (const key of ['keys', 'values', 'entries', Symbol.iterator]) wrap(proto, key, iterate);
+  }
+  wrap(Map.prototype, 'get', lookup);
+  try {
+    run();
+  } finally {
+    for (const undo of restore.reverse()) undo();
+  }
+  return steps;
+}
+
+test('one packet on 10 000 pages does the same work as on 100', () => {
+  const measure = (size: number) => {
     const author = Replica.create('a');
     const notes: Record<string, Note> = {};
     for (let i = 0; i < size; i++) notes['p' + i] = page('p' + i, { order: i, parentId: i % 10 ? 'p' + (i - (i % 10)) : null });
     const replica = Replica.create('b');
     replica.receive([author.commit(notes).packet!]);
-    const edits: Packet[] = [];
-    for (let i = 0; i < 300; i++) {
-      const id = 'p' + ((i * 7) % size);
-      edits.push(author.commit({ [id]: { ...author.note(id)!, title: 'правка ' + i } }).packet!);
-    }
-    const start = performance.now();
-    for (const packet of edits) {
+    const edit = (id: string, patch: Partial<Note>) => author.commit({ [id]: { ...author.note(id)!, ...patch } }).packet!;
+    const packets = [
+      edit('p7', { title: 'правка' }),
+      edit('p55', { parentId: 'p70' }),
+      edit('p3', { deletedAt: 9 }),
+      edit('p3', { deletedAt: null }),
+    ];
+    return packets.map((packet) => work(() => {
       const delta = replica.receive([packet]);
-      assert.equal(delta.put.length + delta.remove.length, 1);
-    }
-    return performance.now() - start;
+      assert.equal(delta.records.length, 1);
+    }));
   };
-  time(100);
-  const small = Math.min(time(100), time(100));
-  const large = Math.min(time(10_000), time(10_000));
-  assert.ok(large < small * 5 + 30, `10 000 pages: ${large.toFixed(1)} ms, 100 pages: ${small.toFixed(1)} ms`);
+  assert.deepEqual(measure(10_000), measure(100));
 });
 
 // ---- text ----------------------------------------------------------------------------------
@@ -234,6 +261,65 @@ test('equal results are not a conflict', () => {
   b.get(pa);
   assert.equal(a.notes.n.title, 'Новое');
   assert.equal(a.copies('n').length + b.copies('n').length, 0);
+});
+
+test('equal texts against another leave one copy', () => {
+  const [a, b, c] = devices(['a', 'b', 'c'], page('n'));
+  a.edit('n', { title: 'X' });
+  const pa = a.send();
+  b.edit('n', { title: 'X' });
+  const pb = b.send();
+  c.edit('n', { title: 'Y' });
+  const pc = c.send();
+  a.get(pb, pc);
+  b.get(pc, pa);
+  c.get(pa, pb);
+  for (const d of [b, c]) assert.deepEqual(d.notes, a.notes);
+  assert.deepEqual([a.notes.n, ...a.copies('n')].map((n) => n.title).sort(), ['X', 'Y']);
+});
+
+test('a change to another field never takes back a newer title', () => {
+  const [a, b, c] = devices(['a', 'b', 'c'], page('n'));
+  a.edit('n', { title: 'X' });
+  const pa = a.send();
+  b.edit('n', { title: 'Y' });
+  const pb = b.send();
+  c.get(pa, pb);
+  b.get(pa);
+  const winner = b.notes.n.title;
+  c.edit('n', { favorite: true });
+  const pc = c.send();
+  const [d] = winner === 'Y' ? [b] : [a];
+  if (d === a) a.get(pb);
+  d.edit('n', { title: winner + '2' });
+  const pd = d.send();
+  for (const e of [a, b, c]) e.get(pa, pb, pc, pd);
+  for (const e of [b, c]) assert.deepEqual(e.notes, a.notes);
+  assert.equal(a.notes.n.title, winner + '2');
+  assert.equal(a.notes.n.favorite, true);
+  assert.deepEqual(a.copies('n').map((n) => n.title), [winner === 'Y' ? 'X' : 'Y']);
+});
+
+test('what a version lost to it also loses to what was built on that, so a deleted copy stays deleted', () => {
+  const [a, m, z] = devices(['a', 'm', 'z'], page('n', { title: 'Тема' }));
+  m.edit('n', { title: 'M' });
+  const pm = m.send();
+  z.edit('n', { title: 'Z' });
+  const pz = z.send();
+  m.get(pz);
+  const [copy] = m.copies('n');
+  const lostTitle = copy.title;
+  m.purge(copy.id);
+  const gone = m.send();
+  // a saw only the winner and builds on it.
+  const winner = lostTitle === 'M' ? pz : pm;
+  a.get(winner);
+  a.edit('n', { title: 'A' });
+  const pa = a.send();
+  for (const d of [a, m, z]) d.get(pm, pz, gone, pa);
+  for (const d of [m, z]) assert.deepEqual(d.notes, a.notes);
+  assert.equal(a.notes.n.title, 'A');
+  assert.deepEqual(a.copies('n'), []);
 });
 
 test('device clocks never pick the winner', () => {
@@ -407,6 +493,77 @@ test('a restore against a permanent delete keeps the restored page as a copy', (
   assert.deepEqual(a.copies('n').map((n) => [n.title, n.deletedAt]), [['Из корзины', null]]);
 });
 
+test('a device that edited and then deleted the page for good leaves no copy when another did the same', () => {
+  const [a, z] = devices(['a', 'z'], page('n', { title: 'Тема' }));
+  a.edit('n', { title: 'передумал' });
+  const a1 = a.send();
+  a.edit('n', { deletedAt: 5 });
+  const a2 = a.send();
+  a.purge('n');
+  const a3 = a.send();
+  z.edit('n', { deletedAt: 6 });
+  const z1 = z.send();
+  z.purge('n');
+  const z2 = z.send();
+  a.get(z1, z2);
+  z.get(a1, a2, a3);
+  assert.deepEqual(a.notes, {});
+  assert.deepEqual(z.notes, {});
+});
+
+test('an offline device that edited twice against a deletion gets one restored copy with its latest text', () => {
+  const [d, e] = devices(['d', 'e'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
+  d.edit('n', { title: 'Новая тема' });
+  const d1 = d.send();
+  d.edit('n', { blocks: [text('1', 'стало')] });
+  const d2 = d.send();
+  e.edit('n', { deletedAt: 3 });
+  const pe = e.send();
+  d.get(pe);
+  e.get(d1, d2);
+  assert.deepEqual(d.notes, e.notes);
+  assert.equal(d.notes.n.deletedAt, 3);
+  assert.deepEqual(d.copies('n').map((n) => [n.title, n.blocks[0].text, n.deletedAt]), [['Новая тема', 'стало', null]]);
+});
+
+test('a restore and an edit on it against a permanent delete leave one copy, with the edit', () => {
+  const [a, b] = devices(['a', 'b'], page('n', { title: 'Из корзины', deletedAt: 3 }));
+  a.purge('n');
+  const pa = a.send();
+  b.edit('n', { deletedAt: null });
+  const b1 = b.send();
+  b.edit('n', { title: 'Исправил после восстановления' });
+  const b2 = b.send();
+  a.get(b1, b2);
+  b.get(pa);
+  assert.deepEqual(a.notes, b.notes);
+  assert.equal(a.notes.n, undefined);
+  assert.deepEqual(a.copies('n').map((n) => [n.title, n.deletedAt]), [['Исправил после восстановления', null]]);
+});
+
+test('a page deleted for good keeps no text in its record or in snapshots, only what the deletion never saw', () => {
+  const secret = 'секрет '.repeat(200);
+  const [a, b] = devices(['a', 'b'], page('n', { title: 'Тема', blocks: [text('1', secret)] }));
+  a.edit('n', { title: 'Тема ' + secret });
+  const edited = a.send();
+  a.edit('n', { deletedAt: 4 });
+  const trashed = a.send();
+  a.purge('n');
+  const gone = a.send();
+  assert.ok(!JSON.stringify(a.replica.record('n')).includes('секрет'));
+  assert.ok(!encodeSnapshot(a.replica.snapshot()).includes('секрет'));
+  // An edit the deletion never saw still arrives as a restored copy, on a device that started from that snapshot too.
+  b.edit('n', { blocks: [text('1', 'дописал офлайн')] });
+  const late = b.send();
+  const joined = Replica.fromSnapshot('c', a.replica.snapshot());
+  joined.receive([late]);
+  a.get(late);
+  b.get(gone, trashed, edited);
+  assert.deepEqual(a.notes, b.notes);
+  assert.deepEqual(joined.materialize(), a.notes);
+  assert.deepEqual(a.copies('n').map((n) => n.blocks[0].text), ['дописал офлайн']);
+});
+
 // ---- input ---------------------------------------------------------------------------------
 
 test('packets with a missing predecessor or base wait and apply when it arrives', () => {
@@ -451,6 +608,8 @@ test('malformed and newer data is reported as such and never read as deleting no
     { ...change, note: { ...change.note, blocks: [{ id: 'x', type: 'unknown', text: '' }] } },
     { ...change, base: { a: 1 } },
     { ...change, fields: ['id'] },
+    { ...change, fields: ['toString'] },
+    { ...change, fields: ['constructor'] },
   ]) {
     assert.deepEqual(bad(JSON.stringify({ ...raw, pages: [broken] })), { ok: false, error: 'malformed' }, JSON.stringify(broken));
   }
@@ -460,6 +619,19 @@ test('malformed and newer data is reported as such and never read as deleting no
   assert.deepEqual(parseSnapshot(snapshot.replace('"title":"n"', '"title":null')), { ok: false, error: 'malformed' });
   assert.deepEqual(parseSnapshot(snapshot.replace('"clock":{"a":1}', '"clock":{}')), { ok: false, error: 'malformed' });
   assert.throws(() => Replica.fromSnapshot('b', JSON.parse(snapshot.replace('"title":"n"', '"title":null'))));
+  // A version without a note that names fields is damage, never read as a deletion.
+  const stored = a.replica.snapshot();
+  const damaged = { ...stored, pages: stored.pages.map(([id, vs]) => [id, vs.map((v) => ({ ...v, note: null }))]) };
+  assert.throws(() => Replica.fromSnapshot('b', damaged as typeof stored));
+  // Versions that were each made on the other, or on part of the other's history, cannot exist.
+  const version = (device: string, seq: number, base: Record<string, number>) => ({ device, seq, base, fields: ['title'], note: page('n') });
+  for (const versions of [
+    [version('a', 1, { b: 1 }), version('b', 1, { a: 1 })],
+    [version('a', 1, { c: 1 }), version('b', 1, { a: 1 }), version('c', 1, { b: 1 })],
+  ]) {
+    const looped = JSON.stringify({ format: FORMAT, kind: 'snapshot', clock: { a: 1, b: 1, c: 1 }, pages: [['n', versions]] });
+    assert.deepEqual(parseSnapshot(looped), { ok: false, error: 'malformed' });
+  }
 });
 
 test('unknown note fields survive and merge', () => {

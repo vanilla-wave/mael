@@ -47,7 +47,7 @@ function readFields(x: unknown): string[] | null {
   if (!Array.isArray(x)) return null;
   const seen = new Set<string>();
   for (const f of x) {
-    if (typeof f !== 'string' || !f || f === 'id' || f === 'updatedAt' || f === '__proto__' || seen.has(f)) return null;
+    if (typeof f !== 'string' || !f || f === 'id' || f === 'updatedAt' || Object.hasOwn(Object.prototype, f) || seen.has(f)) return null;
     seen.add(f);
   }
   return x as string[];
@@ -116,8 +116,9 @@ export function encodePacket(packet: Packet): string {
   return JSON.stringify(packet);
 }
 
+/** A version as written. A deletion that names fields is not one, and stays malformed for the reader. */
 export function wireVersion(v: Version): unknown {
-  return v.note ? v : { device: v.device, seq: v.seq, base: v.base, purged: true };
+  return v.note || v.fields.length ? v : { device: v.device, seq: v.seq, base: v.base, purged: true };
 }
 
 function readVersion(x: unknown, id: string, clock: Clock): Version | null {
@@ -153,6 +154,13 @@ export function readSnapshot(raw: unknown): Parsed<SyncSnapshot> {
       if (!ver || keys.has(ver.device + '.' + ver.seq)) return { ok: false, error: 'malformed' };
       keys.add(ver.device + '.' + ver.seq);
       versions.push(ver);
+    }
+    // A version holds everything it was made on: a base that skips part of its history, or a loop, is damage.
+    for (const v of versions) {
+      for (const w of versions) {
+        if (w !== v && (v.base[w.device] ?? 0) >= w.seq &&
+            Object.entries(w.base).some(([d, s]) => (v.base[d] ?? 0) < s)) return { ok: false, error: 'malformed' };
+      }
     }
     pages.push([id, versions]);
   }
