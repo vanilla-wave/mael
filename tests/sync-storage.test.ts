@@ -539,3 +539,28 @@ test('while a reload after a sync commit keeps failing, the store reports an err
   await until(() => store.getSnapshot().notes.b.title === 'Из облака' && store.status() === 'saved');
   assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Набираю');
 });
+
+test('leaving the page while a sync commit reloads the store backs up the typed text at once', async () => {
+  const inner = memoryBackend();
+  let gate: Promise<void> | null = null;
+  let backup: WriteBatch[] = [];
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => (await gate, inner.load()),
+    checkpoint: (batches) => ((backup = batches), true),
+  };
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  let open!: () => void;
+  gate = new Promise((resolve) => (open = resolve));
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  store.update('a', { title: 'Перед уходом' });
+  // What the page hide handler does; the page may be gone before anything is awaited.
+  const flushing = store.flush();
+  const backedUp = backup.flatMap((batch) => batch.put).find(([id]) => id === 'a');
+  assert.equal(backedUp && JSON.parse(backedUp[1]).title, 'Перед уходом');
+  gate = null;
+  open();
+  await flushing;
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Перед уходом');
+});

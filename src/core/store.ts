@@ -482,6 +482,9 @@ class LocalStore implements Store {
   };
 
   flush = async (): Promise<void> => {
+    // A closing page may be gone at the first await, for instance during a reload after a sync commit:
+    // back up first, synchronously.
+    this.prepareClose();
     if (!this.loaded && this.hasPending()) await this.load();
     else if (this.loading) await this.loading;
     this.prepareClose();
