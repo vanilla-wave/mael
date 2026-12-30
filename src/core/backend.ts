@@ -85,8 +85,15 @@ export type SyncBackend = Backend & {
   watch(changed: () => void): () => void;
 };
 
-/** Ids whose pending mark a store write sets. */
-export const touched = (batch: WriteBatch) => [...batch.put.map(([id]) => id), ...batch.remove];
+/**
+ * Ids whose pending mark a store write sets. Every backend calls it before writing: a write that
+ * changes notes must change the revision, or a sync commit on an older read could clear its marks.
+ */
+export function touched(batch: WriteBatch): string[] {
+  const ids = [...batch.put.map(([id]) => id), ...batch.remove];
+  if (ids.length && !batch.nextRevision) throw new Error('A write that changes notes needs nextRevision');
+  return ids;
+}
 
 export const changesNotes = (commit: SyncCommit) => !!(commit.put?.length || commit.remove?.length);
 
@@ -146,12 +153,13 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       return { revision: data.revision, initialized: data.initialized, notes: [...data.notes], ui: data.ui };
     },
     async write(batch) {
+      const marks = touched(batch);
       if (batch.revision !== undefined && batch.revision !== data.revision) throw new StaleWrite();
       if (batch.nextRevision) data.revision = batch.nextRevision;
       writes.push(batch);
       for (const [id, json] of batch.put) data.notes.set(id, json);
       for (const id of batch.remove) data.notes.delete(id);
-      for (const id of touched(batch)) data.pending.add(id);
+      for (const id of marks) data.pending.add(id);
       if (batch.ui !== undefined) data.ui = batch.ui;
       if (batch.initialize) data.initialized = true;
     },

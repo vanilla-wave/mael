@@ -41,6 +41,16 @@ async function version(d: Transaction): Promise<number> {
 // Per file, so a commit through any backend on a database reaches every store on it.
 const watching = new Map<string, ReturnType<typeof listeners>>();
 
+// expo-sqlite runs each transaction on a new connection with a deferred BEGIN: two at once fail
+// with "database is locked" instead of waiting, and a revision read can go stale before the write.
+// Every transaction on a file therefore takes its turn here.
+const turns = new Map<string, Promise<unknown>>();
+function transaction(file: string, d: SQLite.SQLiteDatabase, task: (tx: Transaction) => Promise<void>): Promise<void> {
+  const run = (turns.get(file) ?? Promise.resolve()).then(() => d.withExclusiveTransactionAsync(task));
+  turns.set(file, run.catch(() => {}));
+  return run;
+}
+
 export function sqliteBackend(file: string = DB_FILE): SyncBackend {
   let db: Promise<SQLite.SQLiteDatabase> | null = null;
   const watchers = watching.get(file) ?? watching.set(file, listeners()).get(file)!;
@@ -51,7 +61,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
       await version(d);
       await d.execAsync('PRAGMA journal_mode = WAL');
       // One transaction: an interrupted upgrade leaves version 1 as it was.
-      await d.withExclusiveTransactionAsync(async (tx) => {
+      await transaction(file, d, async (tx) => {
         if ((await version(tx)) === SCHEMA_VERSION) return;
         for (const sql of [
           'CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL)',
@@ -85,7 +95,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
     async load(): Promise<Loaded> {
       const d = await open();
       const data: Loaded = { initialized: false, notes: [], ui: null, revision: '' };
-      await d.withExclusiveTransactionAsync(async (tx) => {
+      await transaction(file, d, async (tx) => {
         const rows = await tx.getAllAsync<Row>('SELECT id, data FROM notes');
         data.notes = rows.map((r) => [r.id, r.data]);
         for (const m of await tx.getAllAsync<MetaRow>('SELECT key, value FROM meta')) {
@@ -98,15 +108,16 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
     },
 
     async write(batch: WriteBatch): Promise<void> {
+      const marks = touched(batch);
       const d = await open();
-      await d.withExclusiveTransactionAsync(async (tx) => {
+      await transaction(file, d, async (tx) => {
         if (batch.nextRevision) {
           if (batch.revision !== undefined && batch.revision !== (await meta(tx, REVISION_KEY))) throw new StaleWrite();
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', REVISION_KEY, batch.nextRevision);
         }
         await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', batch.put);
         await each(tx, 'DELETE FROM notes WHERE id = ?', batch.remove.map((id) => [id]));
-        await each(tx, 'INSERT OR IGNORE INTO pending (id) VALUES (?)', touched(batch).map((id) => [id]));
+        await each(tx, 'INSERT OR IGNORE INTO pending (id) VALUES (?)', marks.map((id) => [id]));
         if (batch.ui !== undefined) {
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', UI_KEY, batch.ui);
         }
@@ -119,7 +130,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
     async readSync(ids = []): Promise<SyncRead> {
       const d = await open();
       const read: SyncRead = { revision: '', syncRevision: '', pending: [], notes: [], records: [] };
-      await d.withExclusiveTransactionAsync(async (tx) => {
+      await transaction(file, d, async (tx) => {
         read.revision = await meta(tx, REVISION_KEY);
         read.syncRevision = await meta(tx, SYNC_REVISION_KEY);
         read.pending = (await tx.getAllAsync<{ id: string }>('SELECT id FROM pending')).map((r) => r.id);
@@ -137,7 +148,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
 
     async commitSync(commit): Promise<void> {
       const d = await open();
-      await d.withExclusiveTransactionAsync(async (tx) => {
+      await transaction(file, d, async (tx) => {
         if (commit.revision !== (await meta(tx, REVISION_KEY)) ||
           commit.syncRevision !== (await meta(tx, SYNC_REVISION_KEY))) throw new StaleWrite();
         await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', commit.put ?? []);

@@ -166,6 +166,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
   }
 
   async function write(batch: WriteBatch, replayKey?: string): Promise<void> {
+    const marks = touched(batch);
     const d = await open();
     const tx = d.transaction([NOTES, META, PENDING], 'readwrite');
     const notes = tx.objectStore(NOTES);
@@ -181,7 +182,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       }
       for (const [id, json] of batch.put) notes.put(json, id);
       for (const id of batch.remove) notes.delete(id);
-      for (const id of touched(batch)) pending.put(true, id);
+      for (const id of marks) pending.put(true, id);
       if (batch.ui !== undefined) meta.put(batch.ui, UI_KEY);
       if (batch.initialize) meta.put(true, INIT_KEY);
       if (batch.nextRevision) {

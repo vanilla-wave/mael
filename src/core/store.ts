@@ -396,6 +396,8 @@ class LocalStore implements Store {
   /** Writes pending changes until none are left or a write fails. */
   private write(): Promise<void> {
     if (this.flushing) return this.flushing;
+    // A reload replaces the snapshot a write takes its edits from: write after it.
+    if (this.loading) return this.loading.then(() => this.write());
     if (!this.loaded || !this.hasPending()) return Promise.resolve();
     const run = (async () => {
       while (this.loaded && this.hasPending()) {
@@ -496,7 +498,8 @@ class LocalStore implements Store {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
-    if (!this.loaded) {
+    // A failed reload of a loaded store, after a sync commit, is retried as a read too.
+    if (!this.loaded || this.readFailed) {
       void this.load();
       return;
     }

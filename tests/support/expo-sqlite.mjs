@@ -17,7 +17,7 @@ function step() {
   }
 }
 
-function wrap(raw, queue) {
+function wrap(raw, file) {
   const params = (args) => args.map((x) => (x === undefined ? null : x));
   const db = {
     async getFirstAsync(sql, ...args) {
@@ -46,20 +46,23 @@ function wrap(raw, queue) {
         async finalizeAsync() {},
       };
     },
-    // expo-sqlite gives each exclusive transaction its own connection; serializing them is equivalent here.
-    withExclusiveTransactionAsync(task) {
-      const run = queue.then(async () => {
-        raw.exec('BEGIN EXCLUSIVE');
+    // Like expo-sqlite: a new connection per transaction and a deferred BEGIN, so two
+    // transactions at once really contend for the file instead of being queued here.
+    async withExclusiveTransactionAsync(task) {
+      const connection = new DatabaseSync(file);
+      const tx = wrap(connection, file);
+      try {
+        connection.exec('BEGIN');
         try {
-          await task(db);
-          raw.exec('COMMIT');
+          await task(tx);
+          connection.exec('COMMIT');
         } catch (e) {
-          raw.exec('ROLLBACK');
+          connection.exec('ROLLBACK');
           throw e;
         }
-      });
-      queue = run.catch(() => {});
-      return run;
+      } finally {
+        connection.close();
+      }
     },
     async closeAsync() {
       raw.close();
@@ -70,5 +73,6 @@ function wrap(raw, queue) {
 
 export async function openDatabaseAsync(name) {
   if (!control.directory) throw new Error('Set control.directory first');
-  return wrap(new DatabaseSync(path.join(control.directory, name)), Promise.resolve());
+  const file = path.join(control.directory, name);
+  return wrap(new DatabaseSync(file), file);
 }

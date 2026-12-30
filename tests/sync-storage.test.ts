@@ -219,6 +219,35 @@ for (const [name, kit] of Object.entries(kits)) {
       assert.deepEqual(await pending(backend), [copy.id]);
     });
 
+    test('a save racing a sync commit ends in one of them or StaleWrite, never another error', async () => {
+      const backend = kit.make('race');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      for (let i = 0; i < 20; i++) {
+        const read = await backend.readSync('all');
+        const results = await Promise.allSettled([
+          backend.write({ revision: read.revision, nextRevision: newId(), put: [['a', json(page('a', null, 0, 'Своя ' + i))]], remove: [] }),
+          backend.commitSync({
+            revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(), clear: read.pending,
+            put: [['b', json(page('b', null, 1, 'Чужая ' + i))]],
+          }),
+        ]);
+        for (const r of results) if (r.status === 'rejected') assert.ok(r.reason instanceof StaleWrite, String(r.reason));
+        assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1, 'exactly one of them wins');
+        const after = await backend.readSync();
+        // A save that won keeps its mark; one that lost left nothing behind.
+        assert.equal(after.pending.includes('a'), results[0].status === 'fulfilled');
+      }
+    });
+
+    test('a write that changes notes without a new revision is refused', async () => {
+      const backend = kit.make('no-revision');
+      await assert.rejects(backend.write({ put: [['a', json(page('a', null, 0))]], remove: [] }), /nextRevision/);
+      await assert.rejects(backend.write({ put: [], remove: ['a'] }), /nextRevision/);
+      await backend.write({ put: [], remove: [], ui: '{"selectedId":null,"expanded":[]}' });
+      assert.deepEqual(await pending(backend), []);
+    });
+
     if (kit.crash) {
       test('a crash at any point of a write or a sync commit applies all of it or nothing', async () => {
         for (let n = 0, crashed = true; crashed; n++) {
@@ -432,4 +461,47 @@ test('a store keeps its own unsaved state across a sync commit that only changes
   await commit(backend, { putRecords: [['device', 'd']] });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(loads, 1, 'no reload without note changes');
+});
+
+test('a save that comes due while a sync commit reloads the store keeps the typed text', async () => {
+  const inner = memoryBackend();
+  let gate: Promise<void> | null = null;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => (await gate, inner.load()),
+    write: async (batch) => (await gate, inner.write(batch)),
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 1, retryDelay: 60000 });
+  await store.flush();
+  let open!: () => void;
+  gate = new Promise((resolve) => (open = resolve));
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  store.update('a', { title: 'Набираю' });
+  // The save timer fires while the reload is still reading.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  gate = null;
+  open();
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+  await store.flush();
+  assert.equal(store.getSnapshot().notes.a.title, 'Набираю');
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Набираю');
+  assert.deepEqual(sorted(inner.data.pending), ['a']);
+});
+
+test('a sync commit whose reload fails once is shown after the retry', async () => {
+  const inner = memoryBackend();
+  let fail = false;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (!fail) return inner.load();
+      fail = false;
+      throw new Error('Read failed');
+    },
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 60000, retryDelay: 1 });
+  await store.flush();
+  fail = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
 });
