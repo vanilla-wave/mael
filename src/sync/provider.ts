@@ -5,7 +5,10 @@
 export type CloudFile = { id: string; name: string; size: number };
 export type CloudChanges = { files: CloudFile[]; removed: string[]; cursor: string; more: boolean };
 export type CloudProvider = {
-  /** null: from the beginning. Reports every existing file, and a cursor after which nothing is missed. */
+  /**
+   * null: from the beginning. Reports every existing file, and a cursor after which nothing is missed.
+   * `removed` may name files never reported, including ones that were never sync files.
+   */
   changes(cursor: string | null, signal?: AbortSignal): Promise<CloudChanges>;
   read(id: string, signal?: AbortSignal): Promise<Uint8Array>;
   /** Files are immutable. A repeat after a lost response may leave a second file with the same name and bytes. */
@@ -37,7 +40,11 @@ export class CloudError extends Error {
   }
 }
 
-/** Adds credentials to a request. The provider never sees a token. */
+/**
+ * Adds credentials to a request. The provider never sees a token.
+ * May reject with a CloudError, such as 'auth' when the token cannot be refreshed; the
+ * provider passes it on. Any other rejection counts as the network being unreachable.
+ */
 export type AuthorizedFetch = (url: string, init?: RequestInit) => Promise<Response>;
 
 /** The error an aborted call rejects with. Hermes has no DOMException, so this is a plain Error. */
@@ -56,7 +63,10 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   if (!signal) return promise;
   throwIfAborted(signal);
   return new Promise<T>((resolve, reject) => {
-    const stop = () => reject(abortError());
+    const stop = () => {
+      signal.removeEventListener('abort', stop);
+      reject(abortError());
+    };
     signal.addEventListener('abort', stop);
     promise.then(
       (value) => {

@@ -141,11 +141,52 @@ test('files that are not ours are never reported', () =>
     drive.add({ name: 'theirs', owner: 'someone', appProperties: { mael: 'sync-file' }, data: bytes('x') });
     // Created by the user in the Drive UI: invisible to a drive.file app.
     drive.add({ name: 'outside', app: false, data: bytes('x') });
-    // The app's own folder, and an untagged file.
-    drive.add({ name: 'mael', mimeType: FOLDER_MIME, appProperties: { mael: 'sync-folder' } });
+    // A folder shared by someone else, tagged the same way, and an untagged file.
+    drive.add({ name: 'mael', owner: 'someone', mimeType: FOLDER_MIME, appProperties: { mael: 'sync-folder' } });
     drive.add({ name: 'untagged', data: bytes('x') });
     assert.deepEqual((await drain(p, cursor)).files, []);
     assert.deepEqual((await drain(p, null)).files, []);
+  }));
+
+test('a sync folder trashed and restored makes the feed ask for a new listing', () =>
+  withDrive(async (drive, p) => {
+    const one = googleDriveProvider({ fetch: drive.fetch });
+    await one.create('a', bytes('1'));
+    const { cursor } = await drain(p, null);
+    const b = await one.create('b', bytes('2'));
+    const [folder] = drive.tagged('sync-folder');
+    // Read after the trash, the create of b shows b as trashed: reported removed.
+    drive.update(folder.id, { explicitlyTrashed: true });
+    await assert.rejects(drain(p, cursor), isKind('cursor'));
+    const trashed = await drain(p, null);
+    assert.deepEqual(trashed.files, []);
+    // Restoring changes only the folder; its files come back without a change of their own.
+    drive.update(folder.id, { explicitlyTrashed: false });
+    await assert.rejects(drain(p, trashed.cursor), isKind('cursor'));
+    assert.deepEqual(names((await drain(p, null)).files), ['a', 'b']);
+    assert.ok(b.id);
+  }));
+
+test('a removal while listing pages does not hide a file not listed yet', () =>
+  withDrive(async (drive, p) => {
+    const made: CloudFile[] = [];
+    for (let i = 0; i < 5; i++) made.push(await p.create(`f${i}`, bytes(String(i))));
+    const first = await p.changes(null);
+    // Newest first in the fake: f4 f3 | f2 f1 | f0. Removing f4 shifts f2 onto the first page.
+    assert.deepEqual(names(first.files), ['f3', 'f4']);
+    await p.remove(made[4].id);
+    const rest = await drain(p, first.cursor);
+    const seen = new Set([...first.files, ...rest.files].map((f) => f.name));
+    assert.deepEqual([...seen].sort().filter((n) => n !== 'f4'), ['f0', 'f1', 'f2', 'f3']);
+    assert.ok(rest.removed.includes(made[4].id));
+  }, 2));
+
+test('new files are created without the domain default visibility', () =>
+  withDrive(async (drive, p) => {
+    await p.create('a', bytes('1'));
+    const creates = drive.requests.filter((r) => r.method === 'POST');
+    assert.equal(creates.length, 2);
+    for (const r of creates) assert.equal(r.query.get('ignoreDefaultVisibility'), 'true', r.path);
   }));
 
 test('the first listing misses nothing written while it runs', () =>
@@ -200,6 +241,31 @@ test('a lost folder create is repeated with the same id', () =>
     assert.equal(drive.tagged('sync-folder').length, 1);
   }));
 
+test('a repeat whose earlier file was deleted since gets a new id', () =>
+  withDrive(async (drive, p) => {
+    drive.lose(upload);
+    await assert.rejects(p.create('packet', bytes('payload')), isKind('offline'));
+    drive.destroy(drive.tagged('sync-file')[0].id);
+    const file = await p.create('packet', bytes('payload'));
+    assert.deepEqual(await p.read(file.id), bytes('payload'));
+    assert.equal(drive.tagged('sync-file').length, 1);
+  }));
+
+test('a folder found after a lost folder create is not made again once trashed', () =>
+  withDrive(async (drive, p) => {
+    const listFolders = (r: { method: string; path: string; query: URLSearchParams }) =>
+      r.method === 'GET' && r.path === '/drive/v3/files' && r.query.get('q')!.includes('sync-folder');
+    drive.lose((r) => r.method === 'POST' && r.path === '/drive/v3/files');
+    drive.fail(listFolders, { status: 200, body: { files: [] } });
+    await assert.rejects(p.create('a', bytes('1')), isKind('offline'));
+    await p.create('a', bytes('1'));
+    const [old] = drive.tagged('sync-folder');
+    drive.update(old.id, { explicitlyTrashed: true });
+    const b = await p.create('b', bytes('2'));
+    assert.equal(drive.trashed(drive.files.get(b.id)!), false);
+    assert.notEqual(drive.files.get(b.id)!.parents[0], old.id);
+  }));
+
 test('a failed create with different bytes under the same name gets a new id', () =>
   withDrive(async (drive, p) => {
     drive.fail(upload, { status: 503, body: {} });
@@ -221,6 +287,9 @@ test('errors map to kinds, and 403 is told apart by reason', () =>
       [403, body(403, 'storageQuotaExceeded'), {}, 'full', undefined],
       [403, body(403, 'insufficientFilePermissions'), {}, 'other', undefined],
       [403, body(403, 'appNotAuthorizedToFile'), {}, 'other', undefined],
+      [403, body(403, 'insufficientPermissions'), {}, 'auth', undefined],
+      [403, { error: { code: 403, status: 'PERMISSION_DENIED', details: [{ reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' }] } }, {}, 'auth', undefined],
+      [400, { error: { code: 400, message: 'm' } }, {}, 'cursor', undefined],
       [403, { error: { code: 403, status: 'PERMISSION_DENIED', details: [{ reason: 'rateLimitExceeded' }] } }, {}, 'rate', undefined],
       [403, 'not json', {}, 'other', undefined],
       [429, body(429, 'rateLimitExceeded', 'usageLimits'), { 'Retry-After': new Date(Date.now() + 30_000).toUTCString() }, 'rate', 30],
@@ -253,6 +322,62 @@ test('an expired token is "auth", and the refreshed one works', () =>
     await assert.rejects(p.create('x', bytes('x')), isKind('auth'));
     const refreshed = googleDriveProvider({ fetch: drive.fetchAs('token-2') });
     assert.deepEqual((await refreshed.changes(cursor)).files, []);
+  }));
+
+test('a sign-in failure reaches the caller as it is', async () => {
+  const p = googleDriveProvider({
+    fetch: async () => {
+      throw new CloudError('auth', 'Sign in again');
+    },
+  });
+  await assert.rejects(p.changes(null), isKind('auth'));
+  await assert.rejects(p.create('x', bytes('x')), isKind('auth'));
+});
+
+test('a 400 without a page token is not "cursor"', async () => {
+  const p = googleDriveProvider({ fetch: async () => new Response(JSON.stringify({ error: { code: 400 } }), { status: 400 }) });
+  await assert.rejects(p.changes(null), isKind('other'));
+});
+
+test('abort while an error body is still arriving is AbortError', async () => {
+  const p = googleDriveProvider({
+    fetch: async (_url, init) =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => controller.error(new Error('aborted')));
+          },
+        }),
+        { status: 503 },
+      ),
+  });
+  const controller = new AbortController();
+  const pending = p.changes(JSON.stringify(['feed', '1']), controller.signal);
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(pending, (e) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError));
+});
+
+test('an already aborted call sends nothing', () =>
+  withDrive(async (drive, p) => {
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = (e: unknown) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError);
+    await assert.rejects(p.create('x', bytes('x'), controller.signal), aborted);
+    await assert.rejects(p.changes('not a cursor', controller.signal), aborted);
+    await assert.rejects(p.changes(null, controller.signal), aborted);
+    assert.equal(drive.requests.length, 0);
+  }));
+
+test('a folder lookup nobody waits for any more is stopped, and the next create starts afresh', () =>
+  withDrive(async (drive, p) => {
+    drive.stall((r) => r.method === 'GET' && r.path === '/drive/v3/files');
+    const controller = new AbortController();
+    const first = p.create('a', bytes('1'), controller.signal);
+    setTimeout(() => controller.abort(), 20);
+    await assert.rejects(first, (e) => e instanceof Error && e.name === 'AbortError');
+    const late = new Promise((_, reject) => setTimeout(() => reject(new Error('still waiting on the stalled lookup')), 2000).unref());
+    await Promise.race([p.create('b', bytes('2')), late]);
+    assert.equal(drive.tagged('sync-folder').length, 1);
   }));
 
 test('a rejected page token is "cursor"', () =>

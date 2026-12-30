@@ -84,6 +84,8 @@ export class FakeDrive {
   /** Every request served, in order. */
   requests: Request[] = [];
   private generated = new Set<string>();
+  /** Every id a file ever had. */
+  private used = new Set<string>();
   private rules: Rule[] = [];
   private created = 0;
   private server: Server | null = null;
@@ -151,6 +153,7 @@ export class FakeDrive {
       created: ++this.created,
     };
     this.files.set(id, full);
+    this.used.add(id);
     this.touch(id);
     return full;
   }
@@ -327,7 +330,8 @@ export class FakeDrive {
     if (id !== undefined) {
       // Documented: a repeat with a used pre-generated id gets 409 and no duplicate.
       // The reason string is not documented; the provider must not depend on it.
-      if (this.files.has(id)) return error(409, 'duplicate', 'A file already exists with the provided ID.');
+      // Undocumented: whether the id of a file deleted since can be used again; the fake refuses.
+      if (this.used.has(id)) return error(409, 'duplicate', 'A file already exists with the provided ID.');
       // Undocumented: ids not from generateIds are refused, the strict choice.
       if (!this.generated.has(id)) return error(400, 'invalid', 'The provided file ID is not usable.');
     }
@@ -376,16 +380,15 @@ export class FakeDrive {
     let from = 0;
     const token = query.get('pageToken');
     if (token !== null) {
-      // Tokens hold the last file served, so writes between pages never shift the listing.
-      const last = /^after:(\d+)$/.exec(token);
-      if (!last) return error(400, 'invalid', 'Invalid Value', { locationType: 'parameter', location: 'pageToken' });
-      const after = Number(last[1]);
-      from = sorted.findIndex((f) => (orderBy ? f.created > after : f.created < after));
-      if (from < 0) from = sorted.length;
+      // Drive does not promise stable pages when files come and go between them. The fake
+      // takes the stricter choice: tokens are offsets, so a removal shifts later files back.
+      const offset = /^offset:(\d+)$/.exec(token);
+      if (!offset) return error(400, 'invalid', 'Invalid Value', { locationType: 'parameter', location: 'pageToken' });
+      from = Number(offset[1]);
     }
     const page = sorted.slice(from, from + pageSize);
     const result: Record<string, unknown> = { kind: 'drive#fileList', incompleteSearch: false, files: page.map((f) => this.resource(f)) };
-    if (from + pageSize < sorted.length) result.nextPageToken = 'after:' + page[page.length - 1].created;
+    if (from + pageSize < sorted.length) result.nextPageToken = 'offset:' + (from + pageSize);
     return { status: 200, body: project(result, parseFields(query.get('fields') ?? `kind,incompleteSearch,nextPageToken,files(${DEFAULT_FILE})`)) };
   }
 
