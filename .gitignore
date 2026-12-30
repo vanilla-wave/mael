@@ -9,6 +9,9 @@ playwright-report/
 *.log
 *.tsbuildinfo
 .DS_Store
-.env*.local
+.env
+.env.*
+!.env.example
+/reviews/
 /android/
 /ios/
