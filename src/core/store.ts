@@ -189,7 +189,9 @@ class LocalStore implements Store {
       this.readFailed = false;
     } catch {
       this.readFailed = true;
-      // Keep working in memory; nothing is written until a load succeeds.
+      // Keep working in memory; nothing is written until a load succeeds. Also after a sync commit:
+      // a store that could not read the newer notes is not loaded, so it shows an error and retries the read.
+      this.loaded = false;
       this.scheduleRetry();
       return;
     }
@@ -498,8 +500,7 @@ class LocalStore implements Store {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
-    // A failed reload of a loaded store, after a sync commit, is retried as a read too.
-    if (!this.loaded || this.readFailed) {
+    if (!this.loaded) {
       void this.load();
       return;
     }

@@ -240,6 +240,15 @@ for (const [name, kit] of Object.entries(kits)) {
       }
     });
 
+    test('a write on an old revision is refused, also when it only changes the selection', async () => {
+      const backend = kit.make('stale-ui');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      const old = (await backend.readSync()).revision;
+      await commit(backend, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+      await assert.rejects(backend.write({ revision: old, put: [], remove: [], ui: '{"selectedId":"b","expanded":[]}' }), StaleWrite);
+    });
+
     test('a write that changes notes without a new revision is refused', async () => {
       const backend = kit.make('no-revision');
       await assert.rejects(backend.write({ put: [['a', json(page('a', null, 0))]], remove: [] }), /nextRevision/);
@@ -504,4 +513,29 @@ test('a sync commit whose reload fails once is shown after the retry', async () 
   fail = true;
   await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
   await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+});
+
+test('while a reload after a sync commit keeps failing, the store reports an error and writes nothing', async () => {
+  const inner = memoryBackend();
+  let failing = false;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (failing) throw new Error('Read failed');
+      return inner.load();
+    },
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 1, retryDelay: 1, maxRetryDelay: 5 });
+  await store.flush();
+  failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Набираю' });
+  store.select('b');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(store.status(), 'error');
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'a', 'nothing written on an old read');
+  failing = false;
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака' && store.status() === 'saved');
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Набираю');
 });

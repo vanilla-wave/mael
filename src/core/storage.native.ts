@@ -111,8 +111,9 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
       const marks = touched(batch);
       const d = await open();
       await transaction(file, d, async (tx) => {
+        // Like IndexedDB: an old revision is refused even when the write only changes the selection.
+        if (batch.revision !== undefined && batch.revision !== (await meta(tx, REVISION_KEY))) throw new StaleWrite();
         if (batch.nextRevision) {
-          if (batch.revision !== undefined && batch.revision !== (await meta(tx, REVISION_KEY))) throw new StaleWrite();
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', REVISION_KEY, batch.nextRevision);
         }
         await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', batch.put);
