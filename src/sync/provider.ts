@@ -1,13 +1,16 @@
 // The cloud seen by sync: a flat exchange of immutable files plus a feed of what changed.
 // Providers know nothing about notes or packets; readers tolerate duplicate files and
 // identify a packet by the id inside it, never by the file name or file id.
+// A provider keeps no memory of earlier attempts: a repeat may leave a duplicate file.
+// Trash is not removal: a trashed file stays listed and readable until the cloud deletes it.
 
 export type CloudFile = { id: string; name: string; size: number };
 export type CloudChanges = { files: CloudFile[]; removed: string[]; cursor: string; more: boolean };
 export type CloudProvider = {
   /**
-   * null: from the beginning. Reports every existing file, and a cursor after which nothing is missed.
-   * `removed` may name files never reported, including ones that were never sync files.
+   * null: from the beginning. Lists existing files, then reports everything changed since the
+   * listing began. A file may be missed only if files were deleted while the listing ran; the
+   * engine heals that. `removed` may name files never reported, even ones that were never sync files.
    */
   changes(cursor: string | null, signal?: AbortSignal): Promise<CloudChanges>;
   read(id: string, signal?: AbortSignal): Promise<Uint8Array>;
@@ -56,29 +59,6 @@ export function abortError(): Error {
 
 export function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError();
-}
-
-/** Lets one caller stop waiting for a promise shared with others, without cancelling it. */
-export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  throwIfAborted(signal);
-  return new Promise<T>((resolve, reject) => {
-    const stop = () => {
-      signal.removeEventListener('abort', stop);
-      reject(abortError());
-    };
-    signal.addEventListener('abort', stop);
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', stop);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', stop);
-        reject(error);
-      },
-    );
-  });
 }
 
 function parseCursor(cursor: string): [string, number, string] {

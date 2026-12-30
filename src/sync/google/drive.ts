@@ -1,6 +1,6 @@
 // Google Drive as a CloudProvider, over Drive REST v3 with plain fetch.
 // Only APIs present in browsers, Electron's main process and Hermes are used:
-// fetch, Response.json/arrayBuffer, TextEncoder, Uint8Array and AbortSignal events.
+// fetch, Response.text/arrayBuffer, TextEncoder, Uint8Array and AbortSignal events.
 //
 // Files live in one visible folder of the user's Drive. Both the folder and the files carry
 // an app-private property, so a renamed or moved folder, a second folder made by another
@@ -8,10 +8,8 @@
 //
 // Trash is not removal. A trashed file, or one in a trashed folder, still exists and can be
 // read until Drive deletes it, so it stays listed and is never reported removed. Only a
-// deletion or lost access is. Trashing and restoring a folder, or any folder above it, changes
-// its files without a change of their own; this way that never matters.
+// deletion or lost access is.
 import {
-  abortable,
   CloudError,
   throwIfAborted,
   type AuthorizedFetch,
@@ -36,18 +34,13 @@ const mine = (value: string) => `appProperties has { key='${KEY}' and value='${v
 const FILES_QUERY = mine(FILE);
 // New files never go into a trashed folder: Drive would delete them with it.
 const FOLDER_QUERY = mine(FOLDER) + ` and mimeType = '${FOLDER_MIME}' and trashed = false`;
-const FILE_FIELDS = 'id,name,size,trashed';
 const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,size,ownedByMe,appProperties))';
-/** A whole second, the listing's bound: safe to put into a query, whatever precision Drive compares at. */
-const SECOND = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
-const second = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z');
 
 type DriveFile = {
   id?: string;
   name?: string;
   size?: string;
   createdTime?: string;
-  modifiedTime?: string;
   trashed?: boolean;
   ownedByMe?: boolean;
   appProperties?: Record<string, string>;
@@ -75,12 +68,6 @@ function bytesIndexOf(data: Uint8Array, pattern: Uint8Array): number {
     return i;
   }
   return -1;
-}
-
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
 }
 
 /** A multipart/related body: JSON metadata, then the bytes. Built by hand; Hermes cannot build a Blob from bytes. */
@@ -111,23 +98,12 @@ function cloudFile(file: DriveFile, fallback: { name: string; size: number }): C
   };
 }
 
-type Listing = { start: string; after: string; within: boolean; page?: string };
-
-/** ['list', start token, second, 'from' | 'within', Drive page token] or ['feed', page token]. */
-function parseCursor(cursor: string): Listing | { token: string } {
+/** ['list', start token, Drive page token] or ['feed', page token]. */
+function parseCursor(cursor: string): { start: string; page?: string } | { token: string } {
   try {
     const parsed: unknown = JSON.parse(cursor);
     if (Array.isArray(parsed) && parsed.every((part) => typeof part === 'string')) {
-      const [stage, start, after, mode, page] = parsed as string[];
-      if (
-        stage === 'list' &&
-        parsed.length === 5 &&
-        start &&
-        (after === '' || SECOND.test(after)) &&
-        (mode === 'from' || (mode === 'within' && after))
-      ) {
-        return { start, after, within: mode === 'within', page: page || undefined };
-      }
+      if (parsed[0] === 'list' && parsed.length === 3 && parsed[1]) return { start: parsed[1], page: parsed[2] || undefined };
       if (parsed[0] === 'feed' && parsed.length === 2 && parsed[1]) return { token: parsed[1] };
     }
   } catch {}
@@ -137,14 +113,7 @@ function parseCursor(cursor: string): Listing | { token: string } {
 export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider {
   const authorizedFetch = options.fetch;
   const pageSize = Math.min(1000, options.pageSize ?? 1000);
-  let ids: string[] = [];
   let folderId: string | null = null;
-  /** The folder lookup in flight, shared by concurrent creates; stopped when nobody waits for it. */
-  let lookup: { promise: Promise<string>; stop: AbortController; waiting: number } | null = null;
-  /** The id of a folder create that may have reached Drive without an answer. */
-  let pendingFolder: string | null = null;
-  /** Ids of creates that may have reached Drive without an answer, by name. */
-  const pending = new Map<string, { id: string; data: Uint8Array }>();
 
   /**
    * One request. Resolves with an OK response, or one whose status is in `accept`.
@@ -198,158 +167,58 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
 
   const get = <T>(url: string, signal?: AbortSignal, paged = false) => json<T>(url, { method: 'GET' }, signal, paged);
 
-  async function newId(signal?: AbortSignal): Promise<string> {
-    if (!ids.length) {
-      const result = await get<{ ids?: string[] }>(
-        `${API}/files/generateIds${query({ count: 20, space: 'drive', type: 'files' })}`,
-        signal,
-      );
-      ids = (result.ids ?? []).filter((id) => typeof id === 'string' && id);
-      if (!ids.length) throw new CloudError('other', 'Google Drive generated no file ids');
-    }
-    return ids.shift()!;
-  }
-
-  /**
-   * The oldest folder of ours, so devices that each made one converge on the same folder.
-   * Picked here rather than by orderBy=createdTime, which Drive advises against.
-   */
-  async function findOrMakeFolder(signal: AbortSignal): Promise<string> {
-    let oldest: { id: string; at: number } | null = null;
-    for (let page: string | undefined; ; ) {
-      const found: { files?: DriveFile[]; nextPageToken?: string } = await get(
-        `${API}/files${query({ q: FOLDER_QUERY, pageSize: 100, pageToken: page, spaces: 'drive', fields: 'nextPageToken,files(id,createdTime)' })}`,
-        signal,
-      );
-      for (const f of found.files ?? []) {
-        const at = Date.parse(f.createdTime ?? '');
-        if (f.id && (!oldest || at < oldest.at)) oldest = { id: f.id, at };
-      }
-      if (!found.nextPageToken) break;
-      page = found.nextPageToken;
-    }
-    if (oldest) {
-      pendingFolder = null;
-      return oldest.id;
-    }
-    const id = pendingFolder ?? (pendingFolder = await newId(signal));
-    await send(
+  /** Our folder: the oldest found, so devices that each made one tend to converge, or a new one. */
+  async function currentFolder(signal?: AbortSignal): Promise<string> {
+    if (folderId) return folderId;
+    const found = await get<{ files?: DriveFile[] }>(
+      `${API}/files${query({ q: FOLDER_QUERY, pageSize: 100, spaces: 'drive', fields: 'files(id,createdTime)' })}`,
+      signal,
+    );
+    const folders = (found.files ?? []).filter((f) => f.id);
+    folders.sort((a, b) => ((a.createdTime ?? '') < (b.createdTime ?? '') ? -1 : 1));
+    if (folders.length) return (folderId = folders[0].id!);
+    // A repeat after a lost answer may make a second folder; that is harmless.
+    const made = await json<DriveFile>(
       `${API}/files${query({ fields: 'id', ignoreDefaultVisibility: true })}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-        body: JSON.stringify({ id, name: FOLDER_NAME, mimeType: FOLDER_MIME, appProperties: { [KEY]: FOLDER } }),
+        body: JSON.stringify({ name: FOLDER_NAME, mimeType: FOLDER_MIME, appProperties: { [KEY]: FOLDER } }),
       },
       signal,
-      { accept: [409] },
     );
-    pendingFolder = null;
-    return id;
+    if (!made.id) throw new CloudError('other', 'Google Drive returned no folder id');
+    return (folderId = made.id);
   }
 
-  /** Shared by concurrent creates so one provider never makes two folders. */
-  async function currentFolder(signal?: AbortSignal): Promise<string> {
-    throwIfAborted(signal);
-    if (folderId) return folderId;
-    if (!lookup) {
-      const stop = new AbortController();
-      const entry = { promise: findOrMakeFolder(stop.signal), stop, waiting: 0 };
-      lookup = entry;
-      entry.promise.then(
-        (id) => {
-          if (lookup === entry) [folderId, lookup] = [id, null];
-        },
-        () => {
-          if (lookup === entry) lookup = null;
-        },
-      );
-    }
-    const entry = lookup;
-    entry.waiting++;
-    try {
-      return await abortable(entry.promise, signal);
-    } finally {
-      // The last caller gave up: stop the lookup rather than leave it hanging for the next one.
-      if (--entry.waiting === 0 && signal?.aborted && lookup === entry) {
-        lookup = null;
-        entry.stop.abort();
-      }
-    }
-  }
-
-  function forgetFolder(id: string) {
-    if (id === folderId) folderId = null;
-  }
-
-  /** The created file, or null when the id belongs to an earlier attempt whose file is gone since. */
-  async function upload(id: string, name: string, data: Uint8Array, parent: string, signal?: AbortSignal): Promise<DriveFile | null> {
-    const metadata = { id, name, parents: [parent], mimeType: 'application/octet-stream', appProperties: { [KEY]: FILE } };
+  async function upload(name: string, data: Uint8Array, parent: string, signal?: AbortSignal): Promise<DriveFile> {
+    const metadata = { name, parents: [parent], mimeType: 'application/octet-stream', appProperties: { [KEY]: FILE } };
     const { body: payload, type } = multipart(metadata, data);
-    const response = await send(
-      `${UPLOAD}/files${query({ uploadType: 'multipart', fields: FILE_FIELDS, ignoreDefaultVisibility: true })}`,
+    return json<DriveFile>(
+      `${UPLOAD}/files${query({ uploadType: 'multipart', fields: 'id,name,size,trashed', ignoreDefaultVisibility: true })}`,
       { method: 'POST', headers: { 'Content-Type': type }, body: payload },
       signal,
-      { accept: [409] },
     );
-    // 409: a create with this id already succeeded and only its answer was lost.
-    if (response.status === 409) {
-      try {
-        return await get<DriveFile>(`${API}/files/${encodeURIComponent(id)}${query({ fields: FILE_FIELDS })}`, signal);
-      } catch (error) {
-        if (error instanceof CloudError && error.kind === 'missing') return null;
-        throw error;
-      }
-    }
-    const text = await body(() => response.text(), signal);
-    try {
-      return JSON.parse(text) as DriveFile;
-    } catch {
-      throw new CloudError('other', 'Google Drive answered with malformed JSON');
-    }
   }
 
-  async function startToken(signal?: AbortSignal): Promise<string> {
-    const start = await get<{ startPageToken?: string }>(`${API}/changes/startPageToken`, signal);
-    if (!start.startPageToken) throw new CloudError('other', 'Google Drive returned no start page token');
-    return start.startPageToken;
-  }
-
-  /**
-   * One page of the listing, by modification time. Drive does not promise stable page tokens
-   * while files come, go or come back, so the listing moves by time instead: each page asks
-   * for files modified at or after a whole second. A file modified while listing only moves
-   * later, and the feed reports it anyway. When a page ends inside the second it started at,
-   * that one second is read on its own, the only place Drive's page tokens are followed.
-   * Files at a bound come again; duplicates are allowed.
-   */
-  async function listPage({ start, after, within, page }: Listing, signal?: AbortSignal): Promise<CloudChanges> {
-    const next = after ? second(Date.parse(after) + 1000) : '';
-    const bound = !after ? '' : ` and modifiedTime >= '${after}'` + (within ? ` and modifiedTime < '${next}'` : '');
+  /** One page of the listing. A file may be missed if files are deleted meanwhile; the engine heals that. */
+  async function listPage(start: string, page: string | undefined, signal?: AbortSignal): Promise<CloudChanges> {
     const result = await get<{ files?: DriveFile[]; nextPageToken?: string; incompleteSearch?: boolean }>(
       `${API}/files${query({
-        q: FILES_QUERY + bound,
-        orderBy: 'modifiedTime',
+        q: FILES_QUERY,
         pageSize,
         pageToken: page,
         spaces: 'drive',
-        fields: 'nextPageToken,incompleteSearch,files(id,name,size,modifiedTime)',
+        fields: 'nextPageToken,incompleteSearch,files(id,name,size)',
       })}`,
       signal,
       page !== undefined,
     );
     if (result.incompleteSearch) throw new CloudError('other', 'Google Drive returned an incomplete listing');
-    const found = (result.files ?? []).filter((f) => f.id);
-    const files = found.map((f) => cloudFile(f, { name: '', size: 0 }));
-    const cursor = (...parts: string[]) => ({ files, removed: [], cursor: JSON.stringify(parts), more: true });
-    if (!result.nextPageToken) {
-      // The feed from the start token reports what was written while listing, possibly twice.
-      return within ? cursor('list', start, next, 'from', '') : cursor('feed', start);
-    }
-    const last = Date.parse(found[found.length - 1]?.modifiedTime ?? '');
-    // An empty page that still has more, or paging inside one second: follow Drive's token.
-    if (within || !Number.isFinite(last)) return cursor('list', start, after, within ? 'within' : 'from', result.nextPageToken);
-    if (!after || last >= Date.parse(next)) return cursor('list', start, second(last), 'from', '');
-    return cursor('list', start, after, 'within', '');
+    const files = (result.files ?? []).filter((f) => f.id).map((f) => cloudFile(f, { name: '', size: 0 }));
+    // After the last page, the feed from the start token reports what changed while listing.
+    const cursor = result.nextPageToken ? ['list', start, result.nextPageToken] : ['feed', start];
+    return { files, removed: [], cursor: JSON.stringify(cursor), more: true };
   }
 
   async function feedPage(token: string, signal?: AbortSignal): Promise<CloudChanges> {
@@ -381,10 +250,14 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
   return {
     async changes(cursor, signal) {
       throwIfAborted(signal);
-      // The start token comes first, so the feed covers everything written during the listing.
-      if (cursor === null) return listPage({ start: await startToken(signal), after: '', within: false }, signal);
+      if (cursor === null) {
+        // The start token comes first, so the feed covers everything written during the listing.
+        const start = await get<{ startPageToken?: string }>(`${API}/changes/startPageToken`, signal);
+        if (!start.startPageToken) throw new CloudError('other', 'Google Drive returned no start page token');
+        return listPage(start.startPageToken, undefined, signal);
+      }
       const parsed = parseCursor(cursor);
-      return 'token' in parsed ? feedPage(parsed.token, signal) : listPage(parsed, signal);
+      return 'token' in parsed ? feedPage(parsed.token, signal) : listPage(parsed.start, parsed.page, signal);
     },
 
     async read(id, signal) {
@@ -394,36 +267,29 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
 
     async create(name, data, signal) {
       throwIfAborted(signal);
-      // The same name and bytes after a failed attempt reuse its id: if that attempt reached
-      // Drive, the repeat gets 409 instead of making a second file.
-      const earlier = pending.get(name);
-      let id = earlier && sameBytes(earlier.data, data) ? earlier.id : await newId(signal);
-      pending.set(name, { id, data: data.slice() });
-      // Each failed try removes one cause, and causes can stack: a lost answer, then a deleted folder.
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; ; attempt++) {
         const parent = await currentFolder(signal);
-        let file: DriveFile | null;
+        let file: DriveFile;
         try {
-          file = await upload(id, name, data, parent, signal);
+          file = await upload(name, data, parent, signal);
         } catch (error) {
-          // The folder was deleted since we found it: find or make another.
-          if (error instanceof CloudError && error.kind === 'missing') {
-            forgetFolder(parent);
+          // The folder was deleted since we found it: find or make another, once.
+          if (attempt === 0 && error instanceof CloudError && error.kind === 'missing') {
+            folderId = null;
             continue;
           }
           throw error;
         }
-        if (file && !file.trashed) {
-          pending.delete(name);
-          return cloudFile({ ...file, id: file.id ?? id }, { name, size: data.length });
+        if (!file.id) throw new CloudError('other', 'Google Drive returned no file id');
+        // In a trashed folder the file is trashed too, and Drive would delete it with the folder.
+        // It stays behind as a duplicate, which readers ignore.
+        if (file.trashed) {
+          folderId = null;
+          if (attempt === 0) continue;
+          throw new CloudError('other', 'Google Drive put the new file in the trash');
         }
-        // A file in a trashed folder is trashed too, and other devices would see it removed.
-        if (file) forgetFolder(parent);
-        // That file, or one of an earlier attempt deleted since, holds the id: take another.
-        id = await newId(signal);
-        pending.set(name, { id, data: data.slice() });
+        return cloudFile(file, { name, size: data.length });
       }
-      throw new CloudError('other', 'Google Drive did not take the new file');
     },
 
     async remove(id, signal) {

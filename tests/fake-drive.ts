@@ -20,9 +20,7 @@ export type FakeFile = {
   /** drive.file: the app sees only files it created or was given. */
   app: boolean;
   data: Uint8Array;
-  /** Write counters: creation, and the last change of any kind. */
   created: number;
-  modified: number;
 };
 
 type Request = { method: string; path: string; query: URLSearchParams };
@@ -85,9 +83,6 @@ export class FakeDrive {
   log: string[] = [];
   /** Every request served, in order. */
   requests: Request[] = [];
-  private generated = new Set<string>();
-  /** Every id a file ever had. */
-  private used = new Set<string>();
   private rules: Rule[] = [];
   private created = 0;
   private server: Server | null = null;
@@ -153,16 +148,13 @@ export class FakeDrive {
       ...file,
       id,
       created: ++this.created,
-      modified: this.created,
     };
     this.files.set(id, full);
-    this.used.add(id);
     this.touch(id);
     return full;
   }
   update(id: string, change: Partial<Pick<FakeFile, 'name' | 'parents' | 'explicitlyTrashed' | 'app'>>) {
-    // Undocumented which changes move modifiedTime; the fake moves it on every one.
-    Object.assign(this.files.get(id)!, change, { modified: ++this.created });
+    Object.assign(this.files.get(id)!, change);
     this.touch(id);
   }
   /** Permanent delete, as from the Drive UI: descendants owned by the user go too. */
@@ -202,13 +194,6 @@ export class FakeDrive {
     });
   }
 
-  /** The time of a write, in ms. */
-  time(write: number): number {
-    return Date.UTC(2026, 0, 1) + write * this.tick;
-  }
-  /** Milliseconds between writes; 0 makes every write share one moment. */
-  tick = 1000;
-
   /** What the user, through this app, can see. */
   private visible(file: FakeFile | undefined): file is FakeFile {
     return !!file && file.app;
@@ -226,8 +211,7 @@ export class FakeDrive {
       explicitlyTrashed: file.explicitlyTrashed,
       ownedByMe: file.owner === 'me',
       owners: [{ me: file.owner === 'me', kind: 'drive#user' }],
-      createdTime: new Date(this.time(file.created)).toISOString(),
-      modifiedTime: new Date(this.time(file.modified)).toISOString(),
+      createdTime: new Date(Date.UTC(2026, 0, 1, 0, 0, file.created)).toISOString(),
       // size is an int64 string; folders have none.
       ...(file.mimeType === FOLDER_MIME ? {} : { size: String(file.data.length) }),
     };
@@ -279,12 +263,6 @@ export class FakeDrive {
       return { status: 200, body: { kind: 'drive#startPageToken', startPageToken: String(this.log.length + 1) } };
     }
     if (method === 'GET' && path === '/drive/v3/changes') return this.changes(query);
-    if (method === 'GET' && path === '/drive/v3/files/generateIds') {
-      const count = Math.min(1000, Number(query.get('count') ?? 10));
-      const ids = Array.from({ length: count }, () => this.newId());
-      for (const id of ids) this.generated.add(id);
-      return { status: 200, body: { kind: 'drive#generatedIds', space: query.get('space') ?? 'drive', ids } };
-    }
     if (method === 'GET' && path === '/drive/v3/files') return this.list(query);
     if (method === 'POST' && path === '/drive/v3/files') {
       if (!contentType.startsWith('application/json')) return error(400, 'badRequest', 'Bad Request');
@@ -338,15 +316,8 @@ export class FakeDrive {
   }
 
   private create(metadata: Record<string, unknown>, data: Uint8Array, one: (f: FakeFile) => Reply): Reply {
-    const id = metadata.id as string | undefined;
-    if (id !== undefined) {
-      // Documented: a repeat with a used pre-generated id gets 409 and no duplicate.
-      // The reason string is not documented; the provider must not depend on it.
-      // Undocumented: whether the id of a file deleted since can be used again; the fake refuses.
-      if (this.used.has(id)) return error(409, 'duplicate', 'A file already exists with the provided ID.');
-      // Undocumented: ids not from generateIds are refused, the strict choice.
-      if (!this.generated.has(id)) return error(400, 'invalid', 'The provided file ID is not usable.');
-    }
+    // The provider lets Drive assign ids; one it chose itself would be a mistake here.
+    if (metadata.id !== undefined) return error(400, 'invalid', 'The provided file ID is not usable.');
     const parents = (metadata.parents as string[] | undefined) ?? [];
     if (parents.length > 1) return error(400, 'badRequest', 'A file can have only one parent.');
     for (const parent of parents) {
@@ -354,7 +325,7 @@ export class FakeDrive {
       if (!this.visible(p) || p.mimeType !== FOLDER_MIME) return notFound(parent);
     }
     const file = this.add({
-      id: id ?? this.newId(),
+      id: this.newId(),
       name: (metadata.name as string | undefined) ?? 'Untitled',
       mimeType: (metadata.mimeType as string | undefined) ?? 'application/octet-stream',
       parents,
@@ -372,8 +343,6 @@ export class FakeDrive {
       [/^appProperties has \{ key='([^']*)' and value='([^']*)' \}/, (m) => (f) => f.appProperties[m[1]] === m[2]],
       [/^trashed = (true|false)/, (m) => (f) => this.trashed(f) === (m[1] === 'true')],
       [/^mimeType = '([^']*)'/, (m) => (f) => f.mimeType === m[1]],
-      [/^modifiedTime >= '([^']*)'/, (m) => (f) => this.time(f.modified) >= Date.parse(m[1])],
-      [/^modifiedTime < '([^']*)'/, (m) => (f) => this.time(f.modified) < Date.parse(m[1])],
       [/^'me' in owners/, () => (f) => f.owner === 'me'],
       [/^'([^']*)' in parents/, (m) => (f) => f.parents.includes(m[1])],
     ];
@@ -384,13 +353,11 @@ export class FakeDrive {
       tests.push(clause[1](m));
       rest = rest.slice(m[0].length).replace(/^ and /, '').trim();
     }
-    const orderBy = query.get('orderBy');
-    const keys: Record<string, (f: FakeFile) => number> = { createdTime: (f) => f.created, modifiedTime: (f) => f.modified };
-    if (orderBy !== null && !keys[orderBy]) return error(400, 'invalid', 'Invalid Value', { locationType: 'parameter', location: 'orderBy' });
-    // Without orderBy the documented order is arbitrary: the fake returns newest first.
+    // The provider sends no orderBy; the documented order is then arbitrary: the fake returns newest first.
+    if (query.get('orderBy') !== null) return error(400, 'invalid', 'Invalid Value', { locationType: 'parameter', location: 'orderBy' });
     const sorted = [...this.files.values()]
       .filter((f) => this.visible(f) && tests.every((t) => t(f)))
-      .sort((a, b) => (orderBy ? keys[orderBy](a) - keys[orderBy](b) : b.created - a.created));
+      .sort((a, b) => b.created - a.created);
     const pageSize = Math.min(1000, Number(query.get('pageSize') ?? 100));
     let from = 0;
     const token = query.get('pageToken');
