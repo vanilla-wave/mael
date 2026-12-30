@@ -24,6 +24,13 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
+/** Names a journal's exact contents. */
+function fingerprint(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash, 33) ^ text.charCodeAt(i);
+  return `${(hash >>> 0).toString(36)}.${text.length}`;
+}
+
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
@@ -125,6 +132,16 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     }
   }
 
+  const awaited = new Set<string>();
+  function awaitLock(id: string) {
+    if (!locks || awaited.has(id)) return;
+    awaited.add(id);
+    locks.request(id, () => {
+      awaited.delete(id);
+      if (journal?.getItem(id)) watchers.notify();
+    }).catch(() => awaited.delete(id));
+  }
+
   async function recover(data: Loaded): Promise<Loaded> {
     if (!journal) return data;
     let keys: string[];
@@ -151,6 +168,13 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       }
       const db = await open();
       const receipt = await request(db.transaction(META).objectStore(META).get(id));
+      // A replay's receipt names the exact journal it replayed. Revisions can't: a tab, version 1 at least,
+      // may reuse one for newer edits after its journal was replayed, and those must be replayed too.
+      const replayed = 'replayed:' + fingerprint(raw);
+      if (receipt === replayed) {
+        storage.removeItem(id);
+        return;
+      }
       const applied = batches.findLastIndex(b => b.nextRevision === receipt || b.nextRevision === data.revision);
       if (applied < batches.length - 1) {
         let recovered: WriteBatch;
@@ -162,7 +186,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
           unreadableJournals.push([id, raw]);
           return;
         }
-        await write(recovered, id);
+        await write(recovered, { key: id, receipt: replayed });
         // A tab that found this journal locked by us shows the recovered edits too.
         announce(recovered.nextRevision!);
       }
@@ -171,8 +195,9 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     }
     for (const id of keys) {
       try {
-        // A held lock: the tab is open and still saves its own edits. Leave its journal alone.
-        if (locks) await locks.request(id, { ifAvailable: true }, (lock) => lock ? replay(id) : undefined);
+        // A held lock: the tab is open and still saves its own edits, or another tab is replaying the
+        // journal. Leave it alone, and reload once the lock is free, in case it is still there then.
+        if (locks) await locks.request(id, { ifAvailable: true }, (lock) => lock ? replay(id) : awaitLock(id));
         else await replay(id);
       } catch {
         // Leave this journal intact, including when another tab won the race.
@@ -183,7 +208,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     return { ...data, recoveryFailed: failed, unreadableJournals };
   }
 
-  async function write(batch: WriteBatch, replayKey?: string): Promise<void> {
+  async function write(batch: WriteBatch, replay?: { key: string; receipt: string }): Promise<void> {
     const marks = touched(batch);
     const d = await open();
     const tx = d.transaction([NOTES, META, PENDING], 'readwrite');
@@ -209,7 +234,8 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
         meta.put(batch.nextRevision, REVISION_KEY);
         // Keep one receipt per journal, atomically with its contents. This
         // prevents a second replay after a crash between commit and cleanup.
-        if (replayKey || backedUp) meta.put(batch.nextRevision, replayKey ?? key);
+        if (replay) meta.put(replay.receipt, replay.key);
+        else if (backedUp) meta.put(batch.nextRevision, key);
       }
     };
     await done(tx);

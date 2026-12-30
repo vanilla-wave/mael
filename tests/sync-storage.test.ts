@@ -789,3 +789,54 @@ test('a closed tab\'s journal is replayed by one of two tabs opening together, a
   assert.equal(copies.length, 1);
   assert.deepEqual(Object.keys(localStorage).filter((key) => key.startsWith('closed-journal:pending:')), []);
 });
+
+function journalStorage(t: { after(fn: () => void): void }) {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  return localStorage;
+}
+
+test('a journal rewritten under the same revision after it was replayed is replayed again', async (t) => {
+  // A version 1 tab holds no lock and reuses its pending revision for newer edits.
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('legacy-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const { revision } = await make().load();
+  const legacy = 'legacy-journal:pending:v1tab';
+  const batch = (title: string): WriteBatch => ({
+    revision, nextRevision: 'J', put: [['a', json(page('a', null, 0, title))]], remove: [], previous: [['a', json(seed().notes.a)]],
+  });
+  localStorage.setItem(legacy, JSON.stringify([batch('Черновик А')]));
+  const first = await openStoreWith(seed(), make(), options);
+  assert.equal(first.getSnapshot().notes.a.title, 'Черновик А');
+  localStorage.setItem(legacy, JSON.stringify([batch('Черновик А, потом Б')]));
+  const second = (await openStoreWith(seed(), make(), options)).getSnapshot();
+  assert.ok(Object.values(second.notes).some((n) => n.title === 'Черновик А, потом Б'), 'the newer draft is kept');
+});
+
+test('a journal skipped while another tab held its lock is replayed once the lock is free', async (t) => {
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('held-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
+  closing.update('a', { title: 'Черновик' });
+  assert.ok(closing.prepareClose());
+  closingTab.close();
+  const id = Object.keys(localStorage).find((key) => key.startsWith('held-journal:pending:'))!;
+  // Another tab took the lock to replay it, then died before it committed.
+  let die!: () => void;
+  const taken = new Promise<void>((resolve) => {
+    void navigator.locks.request(id, () => (resolve(), new Promise<void>((r) => (die = r))));
+  });
+  await taken;
+  const store = await openStoreWith(seed(), make(), options);
+  assert.equal(store.getSnapshot().notes.a.title, 'a');
+  die();
+  await until(() => store.getSnapshot().notes.a.title === 'Черновик');
+});
