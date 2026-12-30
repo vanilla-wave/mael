@@ -146,10 +146,16 @@ export function webGoogleSignIn(options: WebGoogleSignInOptions): GoogleSignIn {
     }
   }
 
-  /** The token, when it is still valid and belongs to the account connected now, also in other tabs. */
-  function current(): Token | null {
-    if (token && (token.expires - EXPIRY_MARGIN <= now() || stored()?.id !== token.account)) token = null;
+  /** The token while Google still accepts it and it belongs to the account connected now, also in other tabs. */
+  function live(): Token | null {
+    if (token && (token.expires <= now() || stored()?.id !== token.account)) token = null;
     return token;
+  }
+
+  /** The live token with enough time left that a request does not die halfway. */
+  function current(): Token | null {
+    const value = live();
+    return value && value.expires - EXPIRY_MARGIN > now() ? value : null;
   }
 
   function settle(): typeof pending {
@@ -251,17 +257,20 @@ export function webGoogleSignIn(options: WebGoogleSignInOptions): GoogleSignIn {
         return account;
       } finally {
         clearTimeout(timer);
+        // Aborted or timed out while Google's script loads: the window must not open afterwards.
+        if (!stale()) settle();
       }
     },
 
     async signOut() {
       generation++;
       settle()?.reject(abortError());
-      const last = token;
+      // Only a token of the account connected now; another tab may have switched accounts.
+      const last = live();
       token = null;
       remember(null);
       // Revoking needs a live token; after a reload there is none and access stays granted.
-      if (last && oauth2 && last.expires > now()) {
+      if (last && oauth2) {
         try {
           oauth2.revoke(last.value, () => {});
         } catch {}

@@ -303,6 +303,24 @@ test('a caller abort settles the call and drops the late answer', async () => {
   assert.equal(await env.signIn.account(), null);
 });
 
+test('a sign-in aborted or timed out while Google\u2019s script loads opens no window afterwards', async () => {
+  for (const ending of ['abort', 'timeout'] as const) {
+    let release!: () => void;
+    const google = new FakeGoogle();
+    const env = setup({
+      timeout: ending === 'timeout' ? 20 : undefined,
+      load: () => new Promise<GoogleOAuth2>((resolve) => (release = () => resolve(google))),
+    });
+    const controller = new AbortController();
+    const waiting = env.signIn.signIn(controller.signal);
+    if (ending === 'abort') controller.abort();
+    await assert.rejects(waiting, isAbort);
+    release();
+    await tick();
+    assert.equal(google.requests.length, 0, ending);
+  }
+});
+
 test('two sign-ins at once: the newer one wins, the older one aborts', async () => {
   const env = setup({ timeout: 1000 });
   const first = env.signIn.signIn();
@@ -369,6 +387,21 @@ test('signing out forgets the account, revokes the live token and cancels a pend
   env.google.grant('tok-alice');
   await tick();
   assert.equal(await env.signIn.account(), null);
+});
+
+test('signing out revokes a token too close to expiry for requests, but never another tab\u2019s old account', async () => {
+  const env = setup();
+  await connect(env);
+  env.advance(3599_000 - 30_000);
+  await assert.rejects(env.signIn.fetch('https://www.googleapis.com/drive/v3/files'), isKind('auth'));
+  await env.signIn.signOut();
+  assert.deepEqual(env.google.revoked, ['tok-alice']);
+
+  const other = setup();
+  await connect(other);
+  other.storage.setItem('mael:google-account', JSON.stringify(BOB));
+  await other.signIn.signOut();
+  assert.deepEqual(other.google.revoked, []);
 });
 
 test('a failed script load is reported as offline and retried on the next sign-in', async () => {
