@@ -582,6 +582,36 @@ test('leaving the page while a sync commit reloads the store backs up the typed 
   assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Перед уходом');
 });
 
+test('a reload never reuses the revision of a journal another tab replayed', async () => {
+  const inner = memoryBackend();
+  let failing = false;
+  let backup: WriteBatch[] = [];
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (failing) throw new Error('Read failed');
+      return inner.load();
+    },
+    checkpoint: (batches) => ((backup = batches), true),
+  };
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Черновик' });
+  await store.flush();
+  const journaled = backup.at(-1)!.nextRevision!;
+  await inner.write({ revision: (await inner.load()).revision, nextRevision: journaled, put: [['a', json(store.getSnapshot().notes.a)]], remove: [] });
+  // Another edit stays unsaved across the reload.
+  store.update('c', { title: 'Ещё правка' });
+  failing = false;
+  store.retry();
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+  await store.flush();
+  assert.notEqual((await inner.load()).revision, journaled, 'the write moved the notebook revision on');
+});
+
 test('a reload that clears every unsaved edit drops the close journal and its revision', async () => {
   const inner = memoryBackend();
   let failing = false;

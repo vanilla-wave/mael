@@ -262,12 +262,11 @@ class LocalStore implements Store {
       this.snap = this.withUi(notes, selectedId, ui.expanded.map(mapId));
       if (remap.size) this.uiDirty = true;
     }
-    if (!this.hasPending()) {
-      // Everything unsaved turned out to be stored already: the close journal has nothing left to protect,
-      // and its revision must not be reused, or a newer journal would look already replayed.
-      this.pendingRevision = undefined;
-      this.backend.checkpoint?.([]);
-    }
+    // Another tab may have replayed this tab's close journal and stored its revision: never reuse it,
+    // or a write would keep the notebook revision and a newer journal would look already replayed.
+    this.pendingRevision = undefined;
+    // Everything unsaved turned out to be stored already: the journal has nothing left to protect.
+    if (!this.hasPending()) this.backend.checkpoint?.([]);
     this.loaded = !this.recoveryFailed;
     if (this.recoveryFailed) this.scheduleRetry();
     else this.retryCleanup();
