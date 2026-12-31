@@ -15,6 +15,7 @@ import { nativeGoogleSignIn, type NativeGoogle } from '../src/sync/google/native
 import type { GoogleSignIn } from '../src/sync/google/signin';
 import { webGoogleSignIn, type GoogleOAuth2, type TokenResponse } from '../src/sync/google/webSignIn';
 import { FakeDrive } from './fake-drive';
+import { CloudError } from '../src/sync/provider';
 
 const ORIGIN = 'https://www.googleapis.com';
 const ALICE = { permissionId: '0123alice', emailAddress: 'alice@example.com' };
@@ -1208,7 +1209,7 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   return found;
 }
 
-test('on the desktop a large file on a slow line gets the time its listed size needs', async () => {
+test('on the desktop large files on a slow line: each late read gives the next twice the time, so pressing again connects', async () => {
   accounts();
   // Another device's packet waits in alice's Drive.
   const other = await profile().tab();
@@ -1216,7 +1217,7 @@ test('on the desktop a large file on a slow line gets the time its listed size n
   await edit(other, 'weekly', 'С другого устройства');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   // The desktop bridge answers a file read only once its whole body is in, here after 300 ms; the
-  // plain limit for a read is 150 ms, a listed file of ~1 KB gets 100 + 1000 ms.
+  // plain limit for a read is 150 ms, and each late read gives the next ones twice the time.
   const platform = desktop();
   const bridge = platform.signIn;
   const fetch = bridge.fetch;
@@ -1225,6 +1226,46 @@ test('on the desktop a large file on a slow line gets the time its listed size n
     return fetch(url, init);
   };
   const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 1000, read: 150 } });
-  await connect(tab, alice);
+  // The count reads the packets: late at 150 ms, maybe late at 300 ms, in time at 600 ms.
+  let offer: Awaited<ReturnType<CloudSync['preview']>> | null = null;
+  const tries: string[] = [];
+  for (let n = 0; n < 4 && !offer; n++) {
+    tab.answer(alice);
+    offer = await tab.sync.preview().catch((e: Error) => (tries.push(e.name + ':' + (e as CloudError).kind + ':' + e.message), null));
+  }
+  assert.ok(offer, tries.join());
+  assert.ok(tries.length >= 1 && tries.length <= 3, tries.join());
+  await offer.connect();
   await until('arrived', () => title(tab, 'weekly') === 'С другого устройства');
+});
+
+test('on the desktop a file listed before a restart still arrives on a slow line', async () => {
+  accounts();
+  const other = await profile().tab();
+  await connect(other, alice);
+  const p = profile();
+  const platform = desktop();
+  let slow = false;
+  let cut = false;
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
+    if (cut && /alt=media/.test(url)) throw new CloudError('offline', 'Google Drive is unreachable');
+    if (slow && /alt=media/.test(url)) await pause(300);
+    return fetch(url, init);
+  };
+  // A read gets 150 ms unless its size is known; this line needs 300 ms.
+  const limits = { request: 100, per10KB: 1000, read: 150 };
+  let tab = await p.tab(platform, { limits, alone: true });
+  await connect(tab, alice);
+  // The packet is listed and stored to read, but the network cuts every read; then the app restarts.
+  cut = true;
+  await edit(other, 'weekly', 'Издалека');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  await tab.sync.sync();
+  await until('cut', () => state(tab) === 'offline');
+  tab.close();
+  [cut, slow] = [false, true];
+  tab = await p.tab(platform, { limits, alone: true });
+  // How slow the line is went with the old run; each late try gives the next twice the time.
+  await until('arrived', () => title(tab, 'weekly') === 'Издалека', 8000);
 });

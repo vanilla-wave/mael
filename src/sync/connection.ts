@@ -104,7 +104,8 @@ export type CloudSyncOptions = {
   /**
    * How long a cloud request may take before it counts as 'offline', in ms, on the engine's timers:
    * `request` plus `per10KB` for every 10 KB of an upload; for reading a file, body included, `read`,
-   * or `request` plus `per10KB` for every 10 KB of its announced length when that is longer.
+   * or `request` plus `per10KB` for every 10 KB of its announced length when that is longer; twice as
+   * long again after each read that ended late, and half again after one done in a quarter of its time.
    */
   limits?: { request?: number; per10KB?: number; read?: number };
   /** No other tab shares the sign-in (desktop, phone): the sign-in is settled at launch too. */
@@ -270,57 +271,45 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    */
   const slow = (bytes: number) => limits.request + limits.per10KB * Math.ceil(bytes / 10_000);
   /**
-   * Files a listing named that are too large for the plain read limit, by id, until they are read or
-   * removed: on desktop and phones the answer's length is known only once the whole body is in.
+   * How slow the line has shown itself: a file read gets `read` times 2 to this. A read that ends late
+   * doubles it, one done in a quarter of its time halves it again. Desktop and phones answer only once
+   * the whole body is in, so a long file on a slow line still arrives after a try or two.
    */
-  const large = new Map<string, number>();
-  function listed(text: string) {
-    let answer: { files?: unknown; changes?: unknown };
-    try {
-      answer = JSON.parse(text);
-    } catch {
-      return;
-    }
-    const changes = Array.isArray(answer?.changes) ? (answer.changes as { fileId?: unknown; removed?: unknown; file?: unknown }[]) : [];
-    for (const change of changes) if (change?.removed && typeof change.fileId === 'string') large.delete(change.fileId);
-    const files = [...(Array.isArray(answer?.files) ? answer.files : []), ...changes.map((change) => change?.file)];
-    for (const file of files as { id?: unknown; size?: unknown }[]) {
-      const bytes = Number(file?.size);
-      if (typeof file?.id === 'string' && slow(bytes) > limits.read) large.set(file.id, bytes);
-    }
-  }
+  let slowness = 0;
 
   async function timed(url: string, init: RequestInit | undefined): Promise<Response> {
     const outer = init?.signal ?? undefined;
     if (outer?.aborted) throw abortError();
     const read = /[?&]alt=media(&|$)/.test(url);
-    const file = read ? decodeURIComponent(/\/files\/([^/?]+)/.exec(url)?.[1] ?? '') : '';
     const begun = now();
     const controller = new AbortController();
     const stop = () => controller.abort();
     outer?.addEventListener('abort', stop);
-    let late = false;
+    let ended = false;
     const expire = () => {
-      late = true;
+      ended = true;
       controller.abort();
     };
-    let timeout = setTimer(expire, read ? Math.max(limits.read, slow(large.get(file) ?? 0)) : slow(size(init?.body)));
+    const plain = read ? limits.read * 2 ** slowness : slow(size(init?.body));
+    let timeout = setTimer(expire, plain);
     try {
       const response = await google!.fetch(url, { ...init, signal: controller.signal });
-      // A long file on a slow line gets the time its length needs.
+      // Where the length is announced before the body (the web), a long file gets the time it needs.
       const length = Number(response.headers.get('content-length'));
-      if (read && length > 0 && slow(length) > limits.read) {
+      if (read && length > 0 && slow(length) > plain) {
         clearTimer(timeout);
         // A clock set back waits no longer than the length needs.
         timeout = setTimer(expire, Math.min(slow(length), Math.max(0, begun + slow(length) - now())));
       }
       // Files as bytes; answers as text, which every platform's Response decodes as UTF-8.
       const body = NO_BODY.has(response.status) ? null : read ? await response.arrayBuffer() : await response.text();
-      if (typeof body === 'string' && response.ok) listed(body);
-      if (read && response.ok) large.delete(file);
+      if (read && response.ok && now() - begun < plain / 4) slowness = Math.max(0, slowness - 1);
       return new Response(body, { status: response.status, headers: response.headers });
     } catch (e) {
-      if (late && !outer?.aborted) throw new CloudError('offline', 'Google Drive did not answer in time');
+      if (ended && !outer?.aborted) {
+        if (read) slowness = Math.min(6, slowness + 1);
+        throw new CloudError('offline', 'Google Drive did not answer in time');
+      }
       throw e;
     } finally {
       clearTimer(timeout);
