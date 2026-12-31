@@ -173,6 +173,8 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
 
     watch: watchers.add,
     written: written.add,
+    // No other tab.
+    nudge() {},
   };
 }
 

@@ -124,6 +124,29 @@ for (const [name, kit] of Object.entries(kits)) {
       assert.deepEqual(await pending(backend), imported);
     });
 
+    test('written() hears each note write of this backend once it is stored, and never its sync commits', async () => {
+      const backend = kit.make('written');
+      const heard: string[] = [];
+      const stop = backend.written((what) => heard.push(what));
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      heard.length = 0;
+      store.select('b');
+      await store.flush();
+      assert.deepEqual(heard, [], 'a selection writes no note');
+      store.update('a', { title: 'Правка' });
+      await store.flush();
+      assert.deepEqual(heard, ['saved']);
+      await commit(backend);
+      assert.deepEqual(heard, ['saved'], 'no echo of its own sync commit');
+      backend.nudge();
+      assert.deepEqual(heard, ['saved'], 'a nudge is for the other tabs');
+      stop();
+      store.update('a', { title: 'Ещё' });
+      await store.flush();
+      assert.deepEqual(heard, ['saved']);
+    });
+
     test('a sync commit writes notes, records and cleared marks together without marking its own notes', async () => {
       const backend = kit.make('commit');
       const store = await openStoreWith(seed(), backend, options);

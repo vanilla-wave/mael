@@ -8,7 +8,7 @@ import { indexedDB } from 'fake-indexeddb';
 import { openStoreWith, type Store, type SyncBackend, type SyncRead } from '../src/core';
 import { indexedDbBackend } from '../src/core/storage';
 import { seed } from '../src/seed';
-import { AlreadyConnected, WrongAccount, cloudSync, type CloudSync, type CloudSyncOptions } from '../src/sync/connection';
+import { AlreadyConnected, NotSignedOut, WrongAccount, cloudSync, type CloudSync, type CloudSyncOptions } from '../src/sync/connection';
 import { DRIVE_SCOPE } from '../src/sync/google/drive';
 import { desktopGoogleSignIn, type DesktopBridge, type DriveAnswer } from '../src/sync/google/desktop';
 import { nativeGoogleSignIn, type NativeGoogle } from '../src/sync/google/nativeSignIn';
@@ -510,13 +510,6 @@ for (const [name, make] of platforms) {
     accounts();
     const [p, q] = [profile(), profile()];
     const platform = make(p);
-    // The screen may be slow to sign out an account it refused: the engine runs meanwhile.
-    let hold = Promise.resolve();
-    const signOut = platform.signIn.signOut;
-    platform.signIn.signOut = async () => {
-      await hold;
-      return signOut();
-    };
     const a = await p.tab(platform);
     const b = await q.tab();
     await connect(a, alice);
@@ -525,17 +518,16 @@ for (const [name, make] of platforms) {
     await until('sent', () => state(a) === 'synced' && a.sync.view().status.unsent === 0);
     await b.sync.sync();
     await until('arrived', () => title(b, 'weekly') === `С ${name}`);
-    // Bob signed in on this device while the notebook is alice's: not a request of the notebook goes with his access.
-    let release = () => {};
-    hold = new Promise((r) => (release = r));
+    // A preview of a connected notebook opens no window.
     platform.answer(bob);
-    const refused = assert.rejects(a.sync.preview(), AlreadyConnected);
-    await until('bob signed in', async () => (await platform.signIn.account())?.id === BOB.permissionId);
+    await assert.rejects(a.sync.preview(), AlreadyConnected);
+    // Bob signed in on this device, not through the notebook's sync, while the notebook is alice's:
+    // not a request of the notebook goes with his access.
+    await platform.signIn.signIn();
+    assert.equal((await platform.signIn.account())?.id, BOB.permissionId);
     await edit(a, 'weekly', `Не для Боба с ${name}`);
     await until('the edit was due', () => state(a) !== 'working', 2000).catch(() => {});
     await pause(200);
-    release();
-    await refused;
     assert.equal(exchanges(bob), 0);
     assert.equal(state(a), 'signin');
     platform.answer(bob);
@@ -566,4 +558,252 @@ test('a second preview over an open one leaves no trace of either', async () => 
     await assert.rejects(first.connect(), { name: 'AbortError' });
   }
   assert.equal(await bound(tab), false);
+});
+
+/** What a promise has done after `ms`: 'resolved', the name of its error, or 'pending'. */
+const outcome = (p: Promise<unknown>, ms = 1500) =>
+  Promise.race([p.then(() => 'resolved', (e: Error) => e.name === 'Error' ? e.constructor.name : e.name), pause(ms).then(() => 'pending')]);
+const upload = (r: { path: string }) => r.path === '/upload/drive/v3/files';
+const boundTo = async (tab: Tab) => {
+  const raw = (await tab.backend.readSync()).records.find(([key]) => key === 'state')?.[1];
+  return raw ? (JSON.parse(raw) as { account: string }).account : null;
+};
+
+test('disconnect and cancel stop a connection that is being made at once, and leave nothing', async () => {
+  // The first upload never answers: the notebook is bound, the first exchange hangs.
+  accounts();
+  let tab = await profile().tab();
+  tab.answer(alice);
+  let offer = await tab.sync.preview();
+  alice.stall(upload);
+  let connecting = offer.connect();
+  connecting.catch(() => {});
+  await until('bound', () => bound(tab));
+  assert.equal(await outcome(tab.sync.disconnect()), 'resolved');
+  assert.equal(await bound(tab), false);
+  assert.equal(await outcome(connecting), 'AbortError');
+  assert.equal(state(tab), 'off');
+  assert.equal(await tab.sync.preview().catch((e: Error) => e.name), 'AbortError', 'a new preview can start');
+
+  // The listing of the join never answers: cancel ends it, and sync() and disconnect() wait for nothing.
+  accounts();
+  tab = await profile().tab();
+  tab.answer(alice);
+  offer = await tab.sync.preview();
+  alice.stall((r) => r.path === '/drive/v3/files');
+  connecting = offer.connect();
+  connecting.catch(() => {});
+  await pause(100);
+  assert.equal(await outcome(offer.cancel()), 'resolved');
+  assert.equal(await outcome(connecting), 'AbortError');
+  assert.equal(await outcome(tab.sync.sync()), 'resolved');
+  assert.equal(await outcome(tab.sync.disconnect()), 'resolved');
+  assert.equal(await bound(tab), false);
+  assert.equal(await tab.sync.preview().catch((e: Error) => e.name), 'AbortError');
+
+  // Cancel right after the confirmation, before the join wrote anything: nothing is connected, nothing sent.
+  accounts();
+  const p = profile();
+  tab = await p.tab();
+  tab.answer(alice);
+  offer = await tab.sync.preview();
+  connecting = offer.connect();
+  connecting.catch(() => {});
+  await offer.cancel();
+  await outcome(connecting);
+  await pause(200);
+  assert.equal(await bound(tab), false);
+  assert.equal(packets(alice), 0);
+  assert.equal(p.storage.getItem('mael:google-account'), null);
+  assert.equal(p.storage.getItem('mael:sync-account'), null);
+});
+
+test('a launch whose first read of the connection fails still syncs once storage answers', async () => {
+  accounts();
+  const p = profile();
+  const first = await p.tab();
+  await connect(first, alice);
+  first.close();
+  let failures = 1;
+  const backend = indexedDbBackend(p.name, indexedDB);
+  const store = await openStoreWith(seed, backend, { saveDelay: 5 });
+  const readSync = backend.readSync;
+  backend.readSync = (ids) => (failures-- > 0 ? Promise.reject(new Error('busy')) : readSync(ids));
+  const platform = p.web();
+  const sync = cloudSync({ backend, signIn: platform.signIn, memory: p.storage, engine: { editDelay: 30, interval: 1e9, lockName: p.name } });
+  cleanups.push(() => (sync.close(), backend.close()));
+  await pause(50);
+  assert.notEqual(sync.view().status.state, 'off', 'not known is not "not connected"');
+  store.update('weekly', { title: 'После сбоя' });
+  await store.flush();
+  await until('bound again', () => sync.view().status.state === 'signin');
+  platform.answer(alice);
+  await sync.signIn();
+  await until('sent', () => sync.view().status.state === 'synced' && sync.view().status.unsent === 0);
+});
+
+test('sync now and wake in a tab without the lock exchange through the tab that holds it', async () => {
+  accounts();
+  const [p, q] = [profile(), profile()];
+  const a = await p.tab();
+  const b = await p.tab();
+  const other = await q.tab();
+  await connect(a, alice);
+  await connect(other, alice);
+  await a.sync.sync();
+  await edit(other, 'weekly', 'С телефона');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  await b.sync.sync();
+  await until('arrived through a', () => title(b, 'weekly') === 'С телефона');
+  await edit(other, 'weekly', 'Ещё раз');
+  await until('sent again', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  b.sync.wake();
+  await until('woken through a', () => title(b, 'weekly') === 'Ещё раз');
+  // No echo: the nudge is answered with an exchange, not with another nudge.
+  const before = alice.requests.length;
+  await pause(500);
+  assert.ok(alice.requests.length - before < 4, String(alice.requests.length - before));
+});
+
+test('a disconnect whose sign-out alone fails says so, and the next one signs out', async () => {
+  accounts();
+  const p = profile();
+  const platform = p.web();
+  const tab = await p.tab(platform);
+  await connect(tab, alice);
+  const signOut = platform.signIn.signOut;
+  platform.signIn.signOut = () => Promise.reject(new Error('no'));
+  await assert.rejects(tab.sync.disconnect(), NotSignedOut);
+  assert.equal(await bound(tab), false);
+  assert.equal(state(tab), 'off');
+  platform.signIn.signOut = signOut;
+  await tab.sync.disconnect();
+  assert.equal(await platform.signIn.account(), null);
+});
+
+test('a tab whose disconnect failed follows a disconnect in another tab', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  await connect(a, alice);
+  await until('b follows', () => state(b) !== 'off');
+  const commitSync = a.backend.commitSync;
+  a.backend.commitSync = () => Promise.reject(new Error('disk full'));
+  await assert.rejects(a.sync.disconnect());
+  a.backend.commitSync = commitSync;
+  await b.sync.disconnect();
+  await until('a follows', () => state(a) === 'off' && a.sync.view().account === null);
+});
+
+test('of two tabs joining two accounts at once, the one that binds second is refused and keeps nothing', async () => {
+  accounts();
+  const p = profile();
+  // Sign-ins of their own: on the web, tabs of one profile share theirs, and the second would end the first's.
+  const [a, b] = [await p.tab(desktop()), await p.tab(desktop())];
+  a.answer(alice);
+  const first = await a.sync.preview();
+  b.answer(bob);
+  const second = await b.sync.preview();
+  // Alice's join binds the notebook only once bob's has.
+  let release = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  let held = false;
+  const commitSync = a.backend.commitSync;
+  a.backend.commitSync = async (commit) => {
+    if (!held) {
+      held = true;
+      await gate;
+    }
+    return commitSync(commit);
+  };
+  const joining = first.connect();
+  joining.catch(() => {});
+  await until('alice about to bind', () => held);
+  await second.connect();
+  release();
+  await assert.rejects(joining, AlreadyConnected);
+  assert.equal(await boundTo(a), BOB.permissionId);
+  assert.equal(JSON.parse(p.storage.getItem('mael:sync-account') ?? 'null')?.id, BOB.permissionId);
+  assert.equal(packets(alice), 0);
+  await until('a follows', () => a.sync.view().account?.id === BOB.permissionId);
+});
+
+test('a preview that replaces one still counting undoes both sign-ins when it fails', async () => {
+  accounts();
+  const p = profile();
+  const tab = await p.tab();
+  tab.answer(alice, 'close');
+  // The first count waits until the second preview is over.
+  let release = () => {};
+  let held: Promise<void> | null = new Promise((r) => (release = r));
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const answer = await real(url, init);
+    const gate = held;
+    if (gate && String(url).startsWith(alice.origin + '/drive/v3/files')) {
+      held = null;
+      await gate;
+    }
+    return answer;
+  }) as typeof fetch;
+  try {
+    const first = tab.sync.preview();
+    first.catch(() => {});
+    await until('counting', () => held === null);
+    await assert.rejects(tab.sync.preview(), { name: 'AbortError' });
+    release();
+    // Replaced: it rejects, whichever way it ends.
+    await assert.rejects(first);
+  } finally {
+    globalThis.fetch = real;
+  }
+  assert.equal(p.storage.getItem('mael:google-account'), null);
+  assert.equal(await bound(tab), false);
+});
+
+test('no request leaves while a sign-in of this notebook changes the account', async () => {
+  accounts();
+  const p = profile();
+  const platform = desktop();
+  const tab = await p.tab(platform);
+  await connect(tab, alice);
+  // Bob's sign-in ends between the account check of a request and the request; refused, he stays a while.
+  let release = () => {};
+  const signedOut = new Promise<void>((r) => (release = r));
+  const signOut = platform.signIn.signOut;
+  platform.signIn.signOut = async () => {
+    await signedOut;
+    return signOut();
+  };
+  const account = platform.signIn.account;
+  let armed = true;
+  platform.signIn.account = async () => {
+    const answer = await account();
+    if (armed && answer?.id === ALICE.permissionId && tab.sync.view().status.state !== 'off') {
+      armed = false;
+      platform.answer(bob);
+      void tab.sync.signIn().catch(() => {});
+      await pause(20);
+    }
+    return answer;
+  };
+  await edit(tab, 'weekly', 'Секрет Алисы');
+  await until('checked', () => !armed);
+  await pause(500);
+  release();
+  assert.equal(exchanges(bob), 0);
+});
+
+test('typing in another tab never waits longer than a settle when the clock goes back', async () => {
+  accounts();
+  const p = profile();
+  let skew = 0;
+  const a = await p.tab(p.web(), { engine: { editDelay: 30, interval: 1e9, lockName: p.name, now: () => Date.now() + skew } });
+  const b = await p.tab();
+  await connect(a, alice);
+  await edit(b, 'weekly', '1');
+  await pause(300);
+  skew = -3600_000;
+  await edit(b, 'weekly', '2');
+  await until('uploaded', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('"title":"2"')));
 });

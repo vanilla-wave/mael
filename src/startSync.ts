@@ -29,6 +29,8 @@ export function startSync(backend: Backend): CloudSync {
       if (document.visibilityState === 'visible') wake();
     });
     globalThis.addEventListener?.('online', wake);
+    // A window another one covers stays "visible" on Windows and Linux: coming back to it is a focus.
+    globalThis.addEventListener?.('focus', wake);
   }
   // For the browser test, which connects through this object while no screen offers it; only in a
   // build made with the variable set, and absent from the bundle otherwise.

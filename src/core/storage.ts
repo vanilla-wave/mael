@@ -354,8 +354,8 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
   function listen(listener: (what: Written) => void): () => void {
     if (!writes && typeof BroadcastChannel === 'function') {
       writes = new BroadcastChannel(name + ':writes');
-      // Anything but a note write might have moved the binding: a newer version's message counts as a commit.
-      writes.onmessage = (event) => written.notify(event.data === 'edited' ? 'edited' : 'synced');
+      // Anything else might have moved the binding: a newer version's message counts as a commit.
+      writes.onmessage = (event) => written.notify(event.data === 'edited' || event.data === 'wake' ? event.data : 'synced');
       (writes as { unref?: () => void }).unref?.();
     }
     const stop = written.add(listener);
@@ -395,6 +395,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     commitSync,
     watch,
     written: listen,
+    nudge: () => tell('wake'),
     async load() {
       // A failed read must leave storage untouched, even when a journal exists.
       const data = await read();
