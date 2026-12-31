@@ -207,8 +207,9 @@ function prune(id: string, versions: Version[]): Version[] {
   const tombstones = versions.filter((x) => x.note === null);
   const keep = new Set<Version>([...v.heads, ...v.roots, ...tombstones]);
   for (const list of v.frontier.values()) for (const x of list) keep.add(x);
-  const purges = (v.frontier.get('deletedAt') ?? []).filter((d) => d.note === null);
-  const gone = (x: Version) => (x.root ? tombstones.length > 0 : purges.some((d) => before(x, d)));
+  // Everything a permanent deletion has seen is gone, whatever came after it: a device that applied the
+  // deletion dropped those versions then, so a join of two version lists must drop them too.
+  const gone = (x: Version) => (x.root ? tombstones.length > 0 : tombstones.some((d) => before(x, d)));
   return versions.filter((x) => keep.has(x) && !gone(x)).sort(rank);
 }
 

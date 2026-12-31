@@ -1335,3 +1335,17 @@ test('a snapshot that holds later packets of this very device is refused: its nu
   assert.throws(() => restored.takeIn(b.replica.snapshot()), /packets of this device/);
   assert.deepEqual(restored.materialize(), {});
 });
+
+test('taking in a snapshot after a purge and a page made again under its id keeps nothing the purge removed', () => {
+  const [a, b, t] = ['a', 'b', 't'].map((d) => Replica.create(d));
+  const first = a.commit({ x: page('x', { title: 'старый текст', deletedAt: 12, conflictOf: 'other' }) }).packet!;
+  b.receive([first]);
+  t.receive([first]);
+  const purge = a.commit({ x: null }).packet!;
+  const again = a.commit({ x: page('x') }).packet!;
+  t.receive([purge, again]);
+  b.takeIn(a.snapshot());
+  assert.deepEqual(b.materialize(), t.materialize());
+  assert.deepEqual(b.snapshot(), t.snapshot());
+  assert.ok(!encodeSnapshot(b.snapshot()).includes('старый текст'), 'the purged text is gone');
+});

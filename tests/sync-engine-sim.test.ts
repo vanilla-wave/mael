@@ -208,7 +208,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
         ever.add(name);
         uploaded.add(name + '\n' + new TextDecoder().decode(data));
-        if (name.startsWith('s.')) {
+        if (/^[sr]\./.test(name)) {
           for (const [dev, top] of Object.entries((JSON.parse(new TextDecoder().decode(data)) as { clock: Record<string, number> }).clock)) {
             for (let i = 1; i <= top; i++) if (!ever.has(`p.${dev}.${i}.json`)) problems.push(`${label}: snapshot ${name} covers p.${dev}.${i}, never uploaded`);
           }
@@ -633,7 +633,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     const out: Record<string, number> = {};
     const names = new Set([...cloud.values()].map((f) => f.name));
     const held = (dev: string, seq: number) => devices.some((d) => (stateOf(d)?.clock[dev] ?? 0) >= seq) ||
-      [...cloud.values()].some((f) => f.name.startsWith('s.') && ((JSON.parse(f.text) as { clock: Record<string, number> }).clock[dev] ?? 0) >= seq);
+      [...cloud.values()].some((f) => /^[sr]\./.test(f.name) && ((JSON.parse(f.text) as { clock: Record<string, number> }).clock[dev] ?? 0) >= seq);
     for (const name of ever) {
       const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(name);
       if (!m || names.has(name) || held(m[1], Number(m[2]))) continue;

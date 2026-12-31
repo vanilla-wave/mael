@@ -4,18 +4,21 @@
 //
 // Records (opaque to storage): 'state' (binding, clock, cursor, files still to read), 'page:<id>'
 // (retained versions of a page) and 'out:<device>.<seq>' (the bytes of a packet not uploaded yet).
-// Cloud files: 'p.<device>.<seq>.json' packets and 's.<total>.<device>.json' snapshots, where total
-// is the number of packets a snapshot covers. Names only say which files to read; identity is
-// what is inside, and a packet counts as delivered only once its upload was confirmed.
+// Cloud files: 'p.<device>.<seq>.json' packets, 's.<total>.<device>.json' snapshots written to spare a
+// new device the packets, and 'r.<total>.<device>.json' recovery snapshots, written only to give back
+// what the cloud lost; total is the number of packets a snapshot covers. Names only say which files to
+// read; identity is what is inside, and a packet counts as delivered only once its upload was confirmed.
 //
 // Files in the cloud can be lost: the person may delete the folder or single files. A loss never
-// deletes notes. What a new device needs is the newest snapshot that reads (by total, then name)
-// and every packet after it. The state keeps that snapshot (`base`) and, from the last full listing
-// that ran clean, the highest packet per device this device applied and the listing did not show
-// (`lost`). Whatever `lost` names beyond `base` only this device can give back: a snapshot is owed,
-// and written after the upload. A removal that the feed reports brings a full listing at once, and
-// a snapshot listed later than `base` is read and taken in when it holds what this device lacks. A
-// packet still missing after a full listing is looked for in older snapshots too: its maker may be gone.
+// deletes notes. A new device reads the newest snapshot, the recovery snapshots and the packets
+// listed. From the last full listing that ran clean, the state keeps the highest packet per device this
+// device applied and the listing did not show (`lost`). Whatever `lost` names beyond the recovery
+// snapshots only this device can give back: a recovery snapshot is owed, and written after the upload.
+// A device's snapshots only grow, so of each maker only the newest recovery snapshot that reads counts:
+// every device reads it once and takes it in when it holds what the device lacks. Other snapshots are
+// read only to join, or for a packet still missing after a full listing, against every such gap. With
+// nothing lost, no snapshot is read after joining. A removal that the feed reports brings a full
+// listing at once.
 
 import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../core';
 import { seed as examples } from '../seed';
@@ -76,8 +79,11 @@ export type SyncOptions = {
 /** A packet name listed and not applied yet: its copies, and how reading them went if it failed. */
 type Listed = { ids: string[]; failed?: 'missing' | 'broken' };
 
-/** A snapshot in the cloud that reads: its file and the packets it covers. */
-type Base = { id: string; name: string; clock: Clock };
+/**
+ * A snapshot listed in the cloud, by file id: the packets it covers once read, or that it is no snapshot
+ * (`broken`, for good), or that reading it failed (`failed`, tried again with the next full listing).
+ */
+type Snap = { name: string; clock?: Clock; broken?: true; failed?: true };
 
 type State = {
   account: string;
@@ -88,10 +94,12 @@ type State = {
   files: Record<string, Listed>;
   /** The most packets a snapshot in the cloud covers, as last listed. */
   snapshot: number;
-  /** The snapshot a new device starts from, as last seen: the newest listed that reads. */
-  base: Base | null;
+  /** Snapshots as last listed. */
+  snaps: Record<string, Snap>;
   /** Per device, the highest packet applied here that the last clean full listing did not show. */
   lost: Clock;
+  /** Packets waiting here that the last clean full listing did not show: lost too, once applied. */
+  held: string[];
   /** Pending pages that are not valid pages: they stay here as they are. */
   rejected: string[];
   /** Something listed gave no packet, or a packet is missing: list everything again at `relistAt`. */
@@ -115,8 +123,8 @@ type Pulled = {
   snapshot: number;
   full: boolean;
   racy: boolean;
-  /** A newer snapshot that reads; `take`: snapshots that hold packets not applied here, to take in. */
-  base?: Base | null;
+  /** Snapshots as listed now; `take`: those that hold packets not applied here, to take in. */
+  snaps: Record<string, Snap>;
   take: SyncSnapshot[];
   /** A clean full listing: per device, the packets it showed, and names that gave no packet left out. */
   present?: Record<string, Set<number>>;
@@ -151,7 +159,8 @@ const STATE = 'state';
 const PAGE = 'page:';
 const OUT = 'out:';
 const PACKET = /^p\.([A-Za-z0-9_-]{1,64})\.([1-9]\d{0,14})\.json$/;
-const SNAPSHOT = /^s\.(\d{1,15})\.([A-Za-z0-9_-]{1,64})\.json$/;
+const SNAPSHOT = /^[sr]\.(\d{1,15})\.([A-Za-z0-9_-]{1,64})\.json$/;
+const RECOVERY = /^r\./;
 const packetName = (device: string, seq: number) => `p.${device}.${seq}.json`;
 const outKey = (p: Packet) => `${OUT}${p.device}.${p.seq}`;
 const outKeys = (read: SyncRead) => read.records.map(([key]) => key).filter((key) => key.startsWith(OUT));
@@ -197,20 +206,45 @@ function text(bytes: Uint8Array): string {
 
 function readState(read: SyncRead): State | null {
   const raw = read.records.find(([key]) => key === STATE)?.[1];
-  return raw ? { base: null, lost: {}, ...(JSON.parse(raw) as Partial<State>) } as State : null;
+  return raw ? { snaps: {}, lost: {}, held: [], ...(JSON.parse(raw) as Partial<State>) } as State : null;
 }
 
-/** Whatever this device applied that the cloud lost and its newest snapshot does not cover: only this device has it. */
-const owes = (state: State) => Object.entries(state.lost).some(([d, s]) => s > (state.base?.clock[d] ?? 0));
-
-/** Snapshots newest first, as a new device picks them: by the packets covered, then by name. */
-function newestFirst(files: CloudFile[]): CloudFile[] {
-  const key = (f: CloudFile) => Number(SNAPSHOT.exec(f.name)![1]);
-  return [...files].sort((a, b) => key(b) - key(a) || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+/** Snapshots newest first: by the packets covered, then by name, then by file id. */
+function newestFirst<T extends { id: string; name: string }>(files: T[]): T[] {
+  const key = (f: T) => Number(SNAPSHOT.exec(f.name)![1]);
+  const order = (a: string, b: string) => (a < b ? 1 : a > b ? -1 : 0);
+  return [...files].sort((a, b) => key(b) - key(a) || order(a.name, b.name) || order(a.id, b.id));
 }
 
-/** True when `a` is picked before `b`. */
-const beats = (a: CloudFile, b: Base | null) => !b || (a.name !== b.name && newestFirst([a, { id: b.id, name: b.name, size: 0 }])[0] === a);
+const byNewest = (snaps: Record<string, Snap>) => newestFirst(Object.entries(snaps).map(([id, s]) => ({ id, name: s.name })));
+
+/**
+ * Per maker, the newest recovery snapshot that may read counts: a maker's snapshots only grow, so an older
+ * one never holds more. `read`: those still to read, failed ones too, since until then the cloud may hold
+ * more than this device. `clock`: what the recovery snapshots read cover.
+ */
+function recoveries(snaps: Record<string, Snap>): { read: string[]; clock: Clock } {
+  const read: string[] = [];
+  const clock: Clock = {};
+  const done = new Set<string>();
+  for (const { id, name } of byNewest(snaps)) {
+    if (!RECOVERY.test(name)) continue;
+    const snap = snaps[id];
+    for (const [d, s] of Object.entries(snap.clock ?? {})) clock[d] = Math.max(clock[d] ?? 0, s);
+    const maker = SNAPSHOT.exec(name)![2];
+    if (done.has(maker) || snap.broken) continue;
+    done.add(maker);
+    if (!snap.clock) read.push(id);
+  }
+  return { read, clock };
+}
+
+/** Whatever this device applied that the cloud lost and no recovery snapshot covers: only this device has it. */
+const owes = (state: State) => {
+  const { clock } = recoveries(state.snaps);
+  const held = state.held.map((key) => key.split('.')).filter(([d, s]) => Number(s) <= (state.clock[d] ?? 0));
+  return [...Object.entries(state.lost), ...held].some(([d, s]) => Number(s) > (clock[d] ?? 0));
+};
 
 const covers = (clock: Clock, other: Clock) => Object.entries(other).every(([d, s]) => (clock[d] ?? 0) >= s);
 
@@ -280,16 +314,22 @@ function paced(provider: CloudProvider, now: () => number) {
 /** An error that halts the engine (signing in, an app update): it wins over an error met after it. */
 const halts = (e: unknown) => e instanceof UpdateNeeded || (e instanceof CloudError && e.kind === 'auth');
 
-/** The first packet a device is known to have made that is neither applied nor here, if any. */
-function hole(clock: Clock, packets: readonly Packet[]): string | undefined {
+/** Per device, the first packet it is known to have made that is neither applied nor here. */
+function holes(clock: Clock, packets: readonly Packet[]): string[] {
   const have = new Set(packets.map((p) => p.device + '.' + p.seq));
   const top = tops(packets);
+  const out: string[] = [];
   for (const d of Object.keys(top).sort()) {
     let s = (clock[d] ?? 0) + 1;
     while (have.has(d + '.' + s)) s++;
-    if (s <= top[d]) return packetName(d, s);
+    if (s <= top[d]) out.push(packetName(d, s));
   }
-  return undefined;
+  return out;
+}
+
+/** The first packet a device is known to have made that is neither applied nor here, if any. */
+function hole(clock: Clock, packets: readonly Packet[]): string | undefined {
+  return holes(clock, packets)[0];
 }
 
 /**
@@ -343,7 +383,8 @@ export class SyncEngine {
   private halt: 'auth' | 'account' | 'update' | null = null;
   /** A full exchange not stored yet: the time is stored at most once an hour. */
   private full: number | null = null;
-  private snapshotAt = 0; // No snapshot before this: one failed.
+  // No snapshot before this: one failed. An owed one keeps its own time: a housekeeping failure never holds it.
+  private snapshotAt = { housekeeping: 0, owed: 0 };
 
   /** One job at a time; at most one exchange and one look wait, asking again joins the waiting one. */
   private readonly jobs = new Jobs(() => this.next());
@@ -664,8 +705,9 @@ export class SyncEngine {
         due: outbox > 0 || read.pending.some((id) => !state.rejected.includes(id)),
         page: read.pending.find((id) => state.rejected.includes(id)),
         file: names.find((name) => state.files[name].failed) ?? (gap && !state.files[gap] ? gap : undefined),
-        // A snapshot owed is as open as a file to read: the cloud cannot serve a new device yet.
-        open: state.suspect || owes(state) || names.some((name) => !state.files[name].failed),
+        // A snapshot owed or to read is as open as a file to read: the cloud cannot serve a new device yet,
+        // or this device does not hold what the cloud has.
+        open: state.suspect || owes(state) || recoveries(state.snaps).read.length > 0 || names.some((name) => !state.files[name].failed),
         synced: state.synced,
       };
     }
@@ -781,17 +823,24 @@ export class SyncEngine {
         // An example page equal to its seed reads as untouched (accepted): only shipped text can lose.
         const own = Replica.create(device).commit(changes as Record<string, Note | null>, this.seed);
         const replica = cloud.snapshot ? Replica.fromSnapshot(device, cloud.snapshot) : Replica.create(device);
+        // Other makers' snapshots, as if their packets arrived with the rest; their copies go with the others.
+        const took = cloud.rest.map((t) => replica.takeIn(t).packet).filter((p): p is Packet => !!p);
         const made = replica.receive([...(own.packet ? [own.packet] : []), ...cloud.packets]);
         const notes = replica.materialize();
         const left = new Set(own.rejected);
         const gen = newId();
+        const outbox = [own.packet, ...took, made.packet].filter((p): p is Packet => !!p);
+        // What this device holds that the cloud does not list is judged as on every other device.
+        const present = cloud.present;
         const state = this.settle({
-          account: this.account, device, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
-          base: cloud.base, lost: {}, rejected: [...left].sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
+          account: this.account, device, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total, snaps: cloud.snaps,
+          lost: present ? lostFrom(replica.applied(), present, outbox.map(outKey)) : {},
+          held: present ? replica.waiting().filter((p) => !present[p.device]?.has(p.seq)).map((p) => p.device + '.' + p.seq) : [],
+          rejected: [...left].sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
         }, replica, cloud.files, true, cloud.racy);
         const putRecords: Array<[string, string]> = [
           ...replica.snapshot().pages.map(([id, versions]) => [PAGE + id, JSON.stringify(versions.map(wireVersion))] as [string, string]),
-          ...[own.packet, made.packet].filter((p): p is Packet => !!p).map((p) => [outKey(p), encodePacket(p)] as [string, string]),
+          ...outbox.map((p) => [outKey(p), encodePacket(p)] as [string, string]),
           [STATE, JSON.stringify(state)],
         ];
         const kept = new Set(putRecords.map(([key]) => key));
@@ -855,7 +904,7 @@ export class SyncEngine {
       const state = this.check(read);
       // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
       if (!this.replica || this.gen !== state.gen) this.rebuild(read, state);
-      const pulled = await this.pull(state, this.replica!, signal);
+      const pulled = await this.pull(state, this.replica!, outKeys(read).filter((key) => !this.sent.has(key)), signal);
       met = pulled.error;
       const done = await this.store(pulled, signal);
       // Storage moved: the old picture goes, but an error met on the way still counts.
@@ -932,7 +981,8 @@ export class SyncEngine {
     }));
     const gap = hole(clock, waiting);
     // Only a full listing that finds nothing missing clears it.
-    const suspect = (state.suspect && !full) || racy || (!!gap && !files[gap]) || Object.values(files).some((f) => f.failed);
+    const suspect = (state.suspect && !full) || racy || (!!gap && !files[gap]) || Object.values(files).some((f) => f.failed) ||
+      Object.values(state.snaps).some((f) => f.failed);
     let { relistAt, relistDelay } = state;
     if (!suspect) relistAt = relistDelay = 0;
     else if (full || !state.suspect) {
@@ -1008,29 +1058,43 @@ export class SyncEngine {
   }
 
   /**
-   * The newest snapshot listed that reads, if any; `known` is not read again. A broken one is skipped:
-   * a new device skips it too.
+   * Reads one listed snapshot into `snaps`: what it covers, or that it is broken, or that the request
+   * failed (read again after the next full listing). Returns it if it reads.
    */
-  private async newestSnapshot(listed: CloudFile[], known: Base | null, signal: AbortSignal): Promise<{ base: Base; snapshot?: SyncSnapshot } | null> {
-    for (const f of newestFirst(listed)) {
-      if (f.id === known?.id) return { base: known };
-      const text = await this.read(f.id, signal).catch((e: unknown) => {
-        if (e instanceof UpdateNeeded || ofConnection(e) || signal.aborted) throw e;
-        return null;
-      });
-      if (text === null) continue;
-      const parsed = parseSnapshot(text);
-      if (parsed.ok) return { base: { id: f.id, name: f.name, clock: parsed.value.clock }, snapshot: parsed.value };
-      if (parsed.error === 'newer') throw new UpdateNeeded();
+  private async readSnapshot(snaps: Record<string, Snap>, id: string, signal: AbortSignal): Promise<SyncSnapshot | null> {
+    const { name } = snaps[id];
+    const text = await this.read(id, signal).catch((e: unknown) => {
+      if (e instanceof UpdateNeeded || ofConnection(e) || signal.aborted) throw e;
+      return null;
+    });
+    if (text === null) {
+      snaps[id] = { name, failed: true };
+      return null;
     }
-    return null;
+    const parsed = parseSnapshot(text);
+    if (!parsed.ok && parsed.error === 'newer') throw new UpdateNeeded();
+    snaps[id] = parsed.ok ? { name, clock: parsed.value.clock } : { name, broken: true };
+    return parsed.ok ? parsed.value : null;
+  }
+
+  /** Reads the recovery snapshots that count and are not read yet; a broken one gives way to the maker's next older one. */
+  private async readRecoveries(snaps: Record<string, Snap>, signal: AbortSignal): Promise<SyncSnapshot[]> {
+    const got: SyncSnapshot[] = [];
+    const next = () => recoveries(snaps).read.filter((id) => !snaps[id].failed);
+    for (let ids = next(); ids.length; ids = next()) {
+      for (const id of ids) {
+        const snapshot = await this.readSnapshot(snaps, id, signal);
+        if (snapshot) got.push(snapshot);
+      }
+    }
+    return got;
   }
 
   /**
    * One pass: incremental, or full when there is no cursor, it expired, a listing is due, or the feed
    * reports a removal. Then the newest snapshot, if it is new, and a batch of reads.
    */
-  private async pull(state: State, replica: Replica, signal: AbortSignal): Promise<Pulled> {
+  private async pull(state: State, replica: Replica, outbox: string[], signal: AbortSignal): Promise<Pulled> {
     const clock = replica.applied();
     // A due time further away than the longest delay comes from a wrong clock: list now.
     let full = state.cursor === null || (state.suspect && (this.now() >= state.relistAt || state.relistAt - this.now() > MAX_RELIST));
@@ -1042,14 +1106,17 @@ export class SyncEngine {
       full = true;
       feed = await this.drain(null, signal);
     }
-    // Something was deleted: whatever it was, only a full listing tells what the cloud still holds.
+    // Something was deleted: whatever it was, only a full listing tells what the cloud still holds. Search
+    // may still list what the feed reported removed; a file id never comes back.
+    let reported: string[] = [];
     if (!full && feed.removed.length) {
       full = true;
+      reported = feed.removed;
       feed = await this.drain(null, signal);
     }
     const files: Record<string, Listed> = full ? {} : Object.fromEntries(Object.entries(state.files).map(([n, f]) => [n, { ...f, ids: [...f.ids] }]));
-    const removed = new Set(feed.removed);
-    const racy = full && removed.size > 0;
+    const racy = full && feed.removed.length > 0;
+    const removed = new Set([...reported, ...feed.removed]);
     for (const [name, f] of Object.entries(files)) {
       f.ids = f.ids.filter((id) => !removed.has(id));
       if (!f.ids.length) delete files[name];
@@ -1057,13 +1124,15 @@ export class SyncEngine {
     let snapshot = full ? 0 : state.snapshot;
     const listed: Clock = {};
     const present: Record<string, Set<number>> = {};
-    const snapshots: CloudFile[] = [];
+    // A full listing shows every snapshot; a feed only new ones. What is known of one is kept.
+    const snaps: Record<string, Snap> = {};
+    if (!full) for (const [id, snap] of Object.entries(state.snaps)) if (!removed.has(id)) snaps[id] = snap;
     for (const f of feed.files) {
       if (removed.has(f.id)) continue;
       const s = SNAPSHOT.exec(f.name);
       if (s) {
         snapshot = Math.max(snapshot, Number(s[1]));
-        snapshots.push(f);
+        snaps[f.id] = state.snaps[f.id] ?? { name: f.name };
       }
       const p = PACKET.exec(f.name);
       if (!p || !isDevice(p[1])) continue;
@@ -1080,50 +1149,73 @@ export class SyncEngine {
         this.behind.add(f.name);
       }
     }
-    // A clean full listing says which snapshot a new device starts from; anything else can only show a newer one.
     const clean = full && !racy;
-    const newest = await this.newestSnapshot(clean ? snapshots : snapshots.filter((f) => beats(f, state.base)), state.base, signal);
-    const base = newest ? newest.base : clean ? null : undefined;
-    const take = newest?.snapshot && !covers(clock, newest.snapshot.clock) ? newest.snapshot : undefined;
+    // Every recovery snapshot that counts is read once. A snapshot that was needed and failed to read is
+    // read again with each full listing. One that holds what this device lacks is taken in.
+    const read: SyncSnapshot[] = [];
+    if (full) for (const [id, snap] of Object.entries(snaps)) if (snap.failed) read.push(...[await this.readSnapshot(snaps, id, signal)].filter((t) => !!t));
+    read.push(...await this.readRecoveries(snaps, signal));
+    // Something this device applied is gone and no recovery snapshot has it: before paying, the newest
+    // snapshot of every maker is read once, so that what is paid holds all the cloud still has.
+    if (clean) {
+      const lost = [...Object.entries(lostFrom(clock, present, outbox)), ...replica.waiting().filter((p) => !present[p.device]?.has(p.seq)).map((p) => [p.device, p.seq] as const)];
+      const paid = recoveries(snaps).clock;
+      if (lost.some(([d, s]) => s > (paid[d] ?? 0))) {
+        const makers = new Set<string>();
+        for (const { id, name } of byNewest(snaps)) {
+          const maker = SNAPSHOT.exec(name)![2];
+          if (makers.has(maker) || snaps[id].broken || snaps[id].failed) continue;
+          if (snaps[id].clock) {
+            makers.add(maker);
+            continue;
+          }
+          const t = await this.readSnapshot(snaps, id, signal);
+          if (!t) continue;
+          makers.add(maker);
+          read.push(t);
+        }
+      }
+    }
+    const takes = read.filter((t) => !covers(clock, t.clock));
     const got = new Map<string, Packet>();
     const skip = new Set(replica.waiting().map((p) => p.device + '.' + p.seq));
-    // What the snapshot covers needs no reading.
-    if (take) for (const [name] of Object.entries(files)) {
+    // What a snapshot taken in covers needs no reading.
+    for (const [name] of Object.entries(files)) {
       const m = PACKET.exec(name)!;
-      if (Number(m[2]) <= (take.clock[m[1]] ?? 0)) skip.add(m[1] + '.' + m[2]);
+      if (takes.some((t) => Number(m[2]) <= (t.clock[m[1]] ?? 0))) skip.add(m[1] + '.' + m[2]);
     }
     const error = await this.readPackets(files, skip, got, BATCH, signal);
-    const takes = take ? [take] : [];
     if (clean && !error) {
-      // A packet still missing may be in an older snapshot, whose maker may be gone: read them, newest
-      // first, until one covers it. Taken in, it is lost here too, so this device owes the next snapshot.
+      // Packets still missing may be in other snapshots, whose makers may be gone: newest first, each read
+      // once, until none is missing. One that holds any of them is taken in.
       const known = { ...clock };
       const raise = (c: Clock) => Object.entries(c).forEach(([d, s]) => (known[d] = Math.max(known[d] ?? 0, s)));
-      if (take) raise(take.clock);
-      const missing = () => {
-        const gap = hole(known, [...replica.waiting(), ...got.values()]);
-        return gap && !(files[gap] && !files[gap].failed) ? PACKET.exec(gap)! : null;
-      };
-      for (const f of newestFirst(snapshots)) {
-        const gap = missing();
-        if (!gap) break;
-        if (f.id === newest?.base.id) continue;
-        const text = await this.read(f.id, signal).catch((e: unknown) => {
-          if (e instanceof UpdateNeeded || ofConnection(e) || signal.aborted) throw e;
-          return null;
-        });
-        const parsed = text === null ? null : parseSnapshot(text);
-        if (parsed && !parsed.ok && parsed.error === 'newer') throw new UpdateNeeded();
-        if (!parsed?.ok || (parsed.value.clock[gap[1]] ?? 0) < Number(gap[2])) continue;
-        takes.push(parsed.value);
-        raise(parsed.value.clock);
+      takes.forEach((t) => raise(t.clock));
+      const gaps = () => [
+        ...holes(known, [...replica.waiting(), ...got.values()]).filter((gap) => !(files[gap] && !files[gap].failed)),
+        ...Object.keys(files).filter((name) => files[name].failed),
+      ].map((name) => PACKET.exec(name)!).filter((m) => Number(m[2]) > (known[m[1]] ?? 0));
+      const holds = (c: Clock) => gaps().some((m) => (c[m[1]] ?? 0) >= Number(m[2]));
+      // A maker's older snapshots hold no more than its newer one: one that holds none of the gaps rules them out.
+      const none = new Set<string>();
+      for (const { id, name } of byNewest(snaps)) {
+        if (!gaps().length) break;
+        const maker = SNAPSHOT.exec(name)![2];
+        const snap = snaps[id];
+        if (none.has(maker) || snap.broken || snap.failed) continue;
+        const t = snap.clock && !holds(snap.clock) ? null : await this.readSnapshot(snaps, id, signal);
+        const clock = t?.clock ?? snaps[id].clock;
+        if (clock && !holds(clock)) none.add(maker);
+        if (!t || !holds(t.clock)) continue;
+        takes.push(t);
+        raise(t.clock);
       }
     }
     // A name that gave no packet holds nothing a new device could read.
     if (clean) for (const [name, f] of Object.entries(files)) if (f.failed) present[PACKET.exec(name)![1]]?.delete(Number(PACKET.exec(name)![2]));
     return {
       device: state.device, cursor: feed.cursor, files, packets: [...got.values()], listed, snapshot, full, racy, error,
-      take: takes, ...(base !== undefined ? { base } : {}), ...(clean ? { present } : {}),
+      snaps, take: takes, ...(clean ? { present } : {}),
     };
   }
 
@@ -1177,9 +1269,10 @@ export class SyncEngine {
       const gen = newId();
       const next = this.settle({
         ...state, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen,
-        base: pulled.base === undefined ? state.base : pulled.base,
-        // Packets still to upload are not lost: they are on their way.
-        lost: pulled.present ? lostFrom(replica.applied(), pulled.present, [...stored, ...putRecords].map(([key]) => key)) : state.lost,
+        snaps: pulled.snaps,
+        // Packets still to upload are not lost: they are on their way. One whose upload was confirmed leaves the outbox now.
+        lost: pulled.present ? lostFrom(replica.applied(), pulled.present, [...stored.map(([key]) => key).filter((key) => !arrived.includes(key)), ...putRecords.map(([key]) => key)]) : state.lost,
+        held: pulled.present ? replica.waiting().filter((p) => !pulled.present![p.device]?.has(p.seq)).map((p) => p.device + '.' + p.seq) : state.held,
       }, replica, pulled.files, pulled.full, pulled.racy);
       // A snapshot may have filled what was missing: the listing that tells is due now.
       if (pulled.take.length && next.suspect && !pulled.full) next.relistAt = this.now();
@@ -1264,8 +1357,10 @@ export class SyncEngine {
     const replica = this.replica!;
     const count = total(replica.applied());
     const owed = owes(now);
-    if ((owed || count - state.snapshot >= this.snapshotEvery) && time >= this.snapshotAt) {
-      const name = `s.${count}.${replica.device}.json`;
+    const kind = owed ? 'owed' : 'housekeeping';
+    if ((owed || count - state.snapshot >= this.snapshotEvery) && time >= this.snapshotAt[kind]) {
+      // What is owed goes in a recovery snapshot: every device reads it, a new device too.
+      const name = `${owed ? 'r' : 's'}.${count}.${replica.device}.json`;
       const clock = replica.applied();
       const bytes = new TextEncoder().encode(encodeSnapshot(replica.snapshot()));
       let file: CloudFile;
@@ -1273,11 +1368,11 @@ export class SyncEngine {
         file = await this.cloud.create(name, bytes, signal);
       } catch (e) {
         if (signal.aborted || (owed && ofConnection(e))) throw e;
-        this.snapshotAt = time + HOUR;
+        this.snapshotAt[kind] = time + HOUR;
         return true;
       }
       this.alive(signal);
-      // It is what a new device starts from now. Not stored (storage moved): the next pull lists it.
+      // It covers what this device holds now. Not stored (storage moved): the next pull lists and reads it.
       const read = await this.load(signal);
       this.alive(signal);
       const state = this.check(read);
@@ -1286,7 +1381,7 @@ export class SyncEngine {
       try {
         await this.write({
           revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-          putRecords: [[STATE, JSON.stringify({ ...state, gen, snapshot: Math.max(state.snapshot, count), base: { id: file.id, name, clock } })]],
+          putRecords: [[STATE, JSON.stringify({ ...state, gen, snapshot: Math.max(state.snapshot, count), snaps: { ...state.snaps, [file.id]: { name, clock } } })]],
         });
       } catch (e) {
         this.alive(signal);
@@ -1311,24 +1406,34 @@ export class SyncEngine {
       if (!feed.removed.length || tries >= 2) break;
     }
     const files: Record<string, Listed> = {};
-    const snapshots: CloudFile[] = [];
+    const snaps: Record<string, Snap> = {};
+    const present: Record<string, Set<number>> = {};
     for (const f of feed.files) {
       if (feed.removed.includes(f.id)) continue;
-      if (SNAPSHOT.test(f.name)) snapshots.push(f);
-      else if (isDevice(PACKET.exec(f.name)?.[1])) (files[f.name] ??= { ids: [] }).ids.push(f.id);
+      const p = PACKET.exec(f.name);
+      if (SNAPSHOT.test(f.name)) snaps[f.id] = { name: f.name };
+      else if (p && isDevice(p[1])) {
+        (files[f.name] ??= { ids: [] }).ids.push(f.id);
+        (present[p[1]] ??= new Set()).add(Number(p[2]));
+      }
     }
-    const newest = await this.newestSnapshot(snapshots, null, signal);
-    const snapshot = newest?.snapshot ?? null;
-    const covered = snapshot?.clock ?? {};
+    // The newest snapshot that reads starts the replica; the recovery snapshots are taken in.
+    let snapshot: SyncSnapshot | null = null;
+    for (const { id } of byNewest(snaps)) if ((snapshot = await this.readSnapshot(snaps, id, signal))) break;
+    const rest = (await this.readRecoveries(snaps, signal)).filter((t) => t !== snapshot && !(snapshot && covers(snapshot.clock, t.clock)));
+    const covered: Clock = {};
+    for (const t of [snapshot, ...rest]) for (const [d, s] of Object.entries(t?.clock ?? {})) covered[d] = Math.max(covered[d] ?? 0, s);
     for (const name of Object.keys(files)) {
       const m = PACKET.exec(name)!;
       if (Number(m[2]) <= (covered[m[1]] ?? 0)) delete files[name];
     }
     const got = new Map<string, Packet>();
     const error = await this.readPackets(files, new Set(), got, Infinity, signal);
+    // A name that gave no packet holds nothing a new device could read.
+    for (const [name, f] of Object.entries(files)) if (f.failed) present[PACKET.exec(name)![1]]?.delete(Number(PACKET.exec(name)![2]));
     return {
-      snapshot, base: newest?.base ?? null, packets: [...got.values()], cursor: feed.cursor, files, error,
-      total: Math.max(0, ...snapshots.map((f) => Number(SNAPSHOT.exec(f.name)![1]))), racy: feed.removed.length > 0,
+      snapshot, rest, snaps, present: feed.removed.length ? undefined : present, packets: [...got.values()], cursor: feed.cursor, files, error,
+      total: Math.max(0, ...Object.values(snaps).map((f) => Number(SNAPSHOT.exec(f.name)![1]))), racy: feed.removed.length > 0,
     };
   }
 }

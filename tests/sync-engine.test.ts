@@ -3073,7 +3073,8 @@ test('packets read back exactly as stored', () => {
 async function lose(c: Cloud, which: (f: CloudFile & { text: string }) => boolean = () => true) {
   for (const f of await c.files()) if (which(f)) await c.inner.remove(f.id);
 }
-const snapshotsIn = async (c: Cloud) => (await c.files()).filter((f) => f.name.startsWith('s.')).length;
+/** Recovery snapshots in the cloud. */
+const snapshotsIn = async (c: Cloud) => (await c.files()).filter((f) => f.name.startsWith('r.')).length;
 
 /** A device that connects now, with no notes of its own, and what it ends with. */
 async function newcomer(c: Cloud): Promise<Device> {
@@ -3092,7 +3093,7 @@ test('the folder deleted: a device that has the notes puts them back, and says s
   const notes = stored(a.backend);
   await lose(c);
   // The snapshot is refused at first: the status stays at working, through a restart too.
-  c.fault((x) => (x.op === 'create' && x.name?.startsWith('s.') ? new CloudError('other', 'Too large') : undefined));
+  c.fault((x) => (x.op === 'create' && x.name?.startsWith('r.') ? new CloudError('other', 'Too large') : undefined));
   await a.engine.sync();
   assert.equal(await snapshotsIn(c), 0);
   assert.equal(a.engine.status().state, 'working', 'the cloud cannot serve a new device');
@@ -3161,7 +3162,7 @@ test('some files deleted: a device waiting for a lost packet takes in the snapsh
   assert.equal(await snapshotsIn(c), 1, 'the device that has the packet owes a snapshot and writes it');
   c.calls.length = 0;
   await b.engine.sync();
-  assert.ok(c.calls.some((x) => x.op === 'read' && x.name?.startsWith('s.')), 'the snapshot is read');
+  assert.ok(c.calls.some((x) => x.op === 'read' && x.name?.startsWith('r.')), 'the snapshot is read');
   assert.deepEqual([noteOf(b, 'weekly')?.title, noteOf(b, 'weekly')?.icon], ['Первая', 'Звезда']);
   assert.deepEqual([noteOf(b, 'travel')?.title, noteOf(b, 'travel')?.favorite], ['Вторая', true]);
   await settle(c, [a, b]);
@@ -3265,4 +3266,348 @@ test('a packet only an older snapshot covers, its maker gone: a device takes tha
   const fresh = await newcomer(c);
   assert.equal(stored(fresh.backend), stored(b.backend), 'a new device now gets it all from the newest snapshot');
   await settle(c, [b, fresh]);
+});
+
+// ---- Losses that only the snapshots of every maker, or a careful listing, can heal ----
+
+const plain = (id: string): Note => ({ ...seedNotes(1).weekly, id, title: id, parentId: null });
+const namesOf = (d: Device) => [...d.backend.data.notes.keys()].sort();
+/** Exchanges hours apart, so every listing and retry that is due runs. */
+async function hours(d: Device, n = 6) {
+  for (let i = 0; i < n; i++) {
+    clock.now += 5 * 3600_000;
+    await d.engine.sync();
+  }
+}
+const total = (r: Replica) => Object.values(r.applied()).reduce((s, a) => s + a, 0);
+const putSnapshot = (c: Cloud, r: Replica, kind: 'r' | 's' = 'r') => c.inner.create(`${kind}.${total(r)}.${r.device}.json`, bytes(encodeSnapshot(r.snapshot())));
+const putPacket = (c: Cloud, p: Packet) => c.inner.create(`p.${p.device}.${p.seq}.json`, bytes(encodePacket(p)));
+const made = (r: Replica, id: string) => r.commit({ [id]: plain(id) }).packet!;
+
+test('a packet whose upload was confirmed while it was still stored, then deleted, is owed in a snapshot', async () => {
+  const c = cloud();
+  const a = await device(c, {}, { mine: plain('mine') });
+  c.fault((x) => (x.op === 'create' ? 'reject' : undefined));
+  await a.engine.connect();
+  await edit(a, (s) => s.update('mine', { title: 'новое' }));
+  // The first packet goes up, the second does not: both are still stored when the loss is listed.
+  c.fault((x) => (x.op === 'create' && x.name?.endsWith('.2.json') ? 'reject' : undefined));
+  await a.engine.sync();
+  await lose(c);
+  await hours(a);
+  const fresh = await newcomer(c);
+  assert.equal(stored(fresh.backend), stored(a.backend));
+  await settle(c, [a, fresh]);
+});
+
+test('case 1: two devices that each pay their own loss read each other\'s recovery snapshot, also when one then goes away', async () => {
+  const c = cloud();
+  const a = await device(c, {}, { one: plain('one') });
+  const b = await device(c, {}, { two: plain('two') });
+  // They connect at once: neither has read the other's packet when the folder goes.
+  await Promise.all([a.engine.connect(), b.engine.connect()]);
+  await lose(c);
+  await Promise.all([a.engine.sync(), b.engine.sync()]);
+  assert.equal(await snapshotsIn(c), 2, 'each pays its own loss');
+  // Both online: each takes in the other's.
+  await a.engine.sync();
+  assert.deepEqual(namesOf(a), ['one', 'two']);
+  // b goes away before it has read a's: a and a new device still get b's note.
+  b.engine.stop();
+  await hours(a);
+  const fresh = await newcomer(c);
+  assert.deepEqual(namesOf(fresh), ['one', 'two']);
+  assert.equal(fresh.engine.status().state, 'synced');
+  await settle(c, [a, fresh]);
+  assert.equal(await snapshotsIn(c), 2, 'and nobody writes another');
+});
+
+test('case 2: a packet lost before another device saw it reaches that device through the recovery snapshot', async () => {
+  const c = cloud();
+  const l = await device(c, {}, { mine: plain('mine') });
+  const z = await device(c, {}, { other: plain('other') });
+  await l.engine.connect();
+  await z.engine.connect();
+  await settle(c, [l, z]);
+  // Only l's next packet is deleted, before z read it; l makes nothing after it. z misses nothing it knows of.
+  await edit(l, (s) => s.update('mine', { title: 'только у l' }));
+  await l.engine.sync();
+  await lose(c, (f) => f.name.startsWith(`p.${JSON.parse(l.backend.data.records.get('state')!).device}.`) && f.name.endsWith('.2.json'));
+  await hours(l, 2);
+  assert.equal(await snapshotsIn(c), 1);
+  await z.engine.sync();
+  assert.equal(noteOf(z, 'mine')?.title, 'только у l');
+  await settle(c, [l, z]);
+});
+
+test('case 3: a new device reads every recovery snapshot, not only the newest by total', async () => {
+  const c = cloud();
+  const [x, y] = [Replica.create('X'), Replica.create('Y')];
+  made(x, 'x1');
+  made(x, 'x2');
+  made(y, 'y1');
+  // The newest by total is X's; Y's holds what X's does not.
+  await putSnapshot(c, x);
+  await putSnapshot(c, y);
+  const fresh = await newcomer(c);
+  assert.deepEqual(namesOf(fresh), ['x1', 'x2', 'y1']);
+  assert.equal(fresh.engine.status().state, 'synced');
+});
+
+/** A device's own view of the cloud: the snapshots it read, by name. */
+function tapped(c: Cloud, names: Map<string, string>) {
+  const reads: string[] = [];
+  const provider: CloudProvider = {
+    ...c.provider,
+    read: (id, signal) => {
+      reads.push(names.get(id) ?? id);
+      return c.provider.read(id, signal);
+    },
+    create: async (name, data, signal) => {
+      const file = await c.provider.create(name, data, signal);
+      names.set(file.id, name);
+      return file;
+    },
+  };
+  return { cloud: { ...c, provider } as Cloud, snapshots: () => reads.filter((n) => /^[sr]\./.test(n)) };
+}
+
+test('three devices, 1000 packets, nothing lost: no snapshot is read after joining', async () => {
+  const c = cloud(memoryProvider({ pageSize: 1000 }));
+  const names = new Map<string, string>();
+  const taps = ['a', 'b', 'c'].map(() => tapped(c, names));
+  const devices = await Promise.all(taps.map((t, i) => device(t.cloud, {}, { ['n' + i]: plain('n' + i) })));
+  const work = async (from: number, to: number, on: Device[]) => {
+    for (let i = from; i < to; i++) {
+      const d = on[i % on.length];
+      await edit(d, (s) => s.update(Object.keys(JSON.parse(stored(d.backend)))[0], { title: 'правка ' + i }));
+      await d.engine.sync();
+    }
+  };
+  // The first device works alone long enough to write snapshots; the others join from one.
+  await devices[0].engine.connect();
+  await work(0, 300, devices.slice(0, 1));
+  assert.ok((await c.files()).some((f) => f.name.startsWith('s.')));
+  for (const d of devices.slice(1)) await d.engine.connect();
+  assert.deepEqual(taps.map((t) => t.snapshots().length), [0, 1, 1], 'joining reads the newest snapshot');
+  const joined = taps.map((t) => t.snapshots().length);
+  await work(0, 1000, devices);
+  await settle(c, devices);
+  for (const d of devices) await hours(d, 4);
+  assert.ok((await c.files()).filter((f) => f.name.startsWith('s.')).length >= 5, 'housekeeping snapshots were written');
+  assert.deepEqual(taps.map((t) => t.snapshots().length), joined, 'no snapshot read after joining');
+});
+
+test('a device that joins between two snapshots of different makers serves both, and a new device gets both', async () => {
+  const c = cloud();
+  const [x, y] = [Replica.create('X'), Replica.create('Y')];
+  made(x, 'one');
+  made(y, 'two');
+  await putSnapshot(c, x);
+  const joining = await newcomer(c);
+  await putSnapshot(c, y);
+  await hours(joining);
+  assert.deepEqual(namesOf(joining), ['one', 'two']);
+  const fresh = await newcomer(c);
+  assert.deepEqual(namesOf(fresh), ['one', 'two']);
+});
+
+test('a hole nobody can fill does not keep another device\'s snapshot from filling its own', async () => {
+  const c = cloud();
+  const [x, y, z] = [Replica.create('X'), Replica.create('Y'), Replica.create('Z')];
+  made(x, 'x1');
+  made(y, 'y1');
+  made(z, 'z1');
+  made(z, 'z2');
+  await putSnapshot(c, y, 's');
+  await putSnapshot(c, z, 's');
+  await putPacket(c, made(x, 'x2'));
+  await putPacket(c, made(y, 'y2'));
+  const fresh = await newcomer(c);
+  await hours(fresh);
+  assert.deepEqual(namesOf(fresh), ['y1', 'y2', 'z1', 'z2']);
+  assert.equal(fresh.engine.status().state, 'damaged');
+  assert.equal(fresh.engine.status().file, 'p.X.1.json');
+});
+
+test('a snapshot whose read failed once is read again: the notes only it holds arrive', async () => {
+  const c = cloud();
+  const d = await newcomer(c);
+  const x = Replica.create('X');
+  made(x, 'one');
+  await putSnapshot(c, x);
+  c.fault((call) => (call.op === 'read' ? new CloudError('other', 'Refused once') : undefined));
+  await d.engine.sync();
+  assert.equal(d.engine.status().state, 'working', 'a snapshot not read yet may hold more');
+  await hours(d);
+  assert.deepEqual(namesOf(d), ['one']);
+  assert.equal(d.engine.status().state, 'synced');
+});
+
+test('a waiting packet deleted from the cloud is owed in a snapshot once it can be applied', async () => {
+  const c = cloud();
+  const x = Replica.create('X');
+  await putPacket(c, made(x, 'one'));
+  await putPacket(c, made(x, 'two'));
+  // The first read fails: X.2 waits for X.1.
+  c.fault((call) => (call.op === 'read' ? new CloudError('other', 'Refused once') : undefined));
+  const d = await newcomer(c);
+  await lose(c, (f) => f.name === 'p.X.2.json');
+  c.fault((call) => (call.op === 'read' ? 'reject' : undefined));
+  await d.engine.sync();
+  await hours(d);
+  assert.deepEqual(namesOf(d), ['one', 'two']);
+  const fresh = await newcomer(c);
+  assert.deepEqual(namesOf(fresh), ['one', 'two']);
+});
+
+test('a packet search still lists after the feed reported it removed is lost all the same', async () => {
+  const drive = await new FakeDrive().start();
+  try {
+    const c = cloud(googleDriveProvider({ fetch: drive.fetch }));
+    const d = await device(c, {}, { mine: plain('mine') });
+    await d.engine.connect();
+    await hours(d, 1);
+    drive.destroy(drive.tagged('sync-file')[0].id, { linger: true });
+    await d.engine.sync();
+    drive.lingering.clear();
+    await hours(d);
+    const fresh = await newcomer(c);
+    assert.deepEqual(namesOf(fresh), ['mine']);
+  } finally {
+    await drive.stop();
+  }
+});
+
+test('a housekeeping snapshot that failed does not hold back a snapshot owed after a loss', async () => {
+  const c = cloud();
+  const a = await device(c, { snapshotEvery: 1 }, { mine: plain('mine') });
+  c.fault((x) => (x.op === 'create' && x.name?.startsWith('s.') ? 'reject' : undefined));
+  await a.engine.connect();
+  assert.equal(await snapshotsIn(c), 0, 'housekeeping failed: tried again an hour later');
+  clock.now += 10_000;
+  await lose(c);
+  await a.engine.sync();
+  assert.equal(await snapshotsIn(c), 1, 'the owed snapshot goes up at once');
+  assert.equal(a.engine.status().state, 'synced');
+  const fresh = await newcomer(c);
+  assert.deepEqual(namesOf(fresh), ['mine']);
+});
+
+/** Three devices in step, each with a note of its own, each seeing the cloud through its own tap. */
+async function trio() {
+  const c = cloud();
+  const names = new Map<string, string>();
+  const taps = ['a', 'b', 'c'].map(() => tapped(c, names));
+  const devices = await Promise.all(taps.map((t, i) => device(t.cloud, {}, { ['n' + i]: plain('n' + i) })));
+  for (const d of devices) await d.engine.connect();
+  await settle(c, devices);
+  return { c, taps, devices };
+}
+
+test('after a loss every device reads each recovery snapshot once, then none however long it idles; a second loss the same', async () => {
+  const { c, taps, devices } = await trio();
+  for (const loss of [1, 2]) {
+    const before = taps.map((t) => t.snapshots().length);
+    await lose(c);
+    for (const d of devices) await d.engine.sync();
+    await settle(c, devices);
+    for (let i = 0; i < 10; i++) for (const d of devices) await hours(d, 1);
+    // The first to look pays for all: the others hold nothing beyond it.
+    assert.equal(await snapshotsIn(c), 1, `one recovery snapshot after loss ${loss}`);
+    const written = (await c.files()).find((f) => f.name.startsWith('r.'))!.name;
+    for (const [i, t] of taps.entries()) {
+      const read = t.snapshots().slice(before[i]);
+      const own = written.includes(JSON.parse(devices[i].backend.data.records.get('state')!).device);
+      assert.deepEqual(read, own ? [] : [written], 'each other device reads it once, and reads nothing else');
+    }
+    const fresh = await newcomer(c);
+    assert.equal(stored(fresh.backend), stored(devices[0].backend));
+  }
+});
+
+test('a recovery snapshot that is deleted itself, before or after the others read it, is written again once', async () => {
+  for (const when of ['before', 'after'] as const) {
+    const { c, devices } = await trio();
+    await lose(c);
+    await devices[0].engine.sync();
+    assert.equal(await snapshotsIn(c), 1);
+    if (when === 'after') for (const d of devices.slice(1)) await d.engine.sync();
+    await lose(c, (f) => f.name.startsWith('r.'));
+    for (const d of devices) await d.engine.sync();
+    await settle(c, devices);
+    for (const d of devices) await hours(d, 3);
+    assert.equal(await snapshotsIn(c), 1, `deleted ${when} the others read it: one again`);
+    const fresh = await newcomer(c);
+    assert.equal(stored(fresh.backend), stored(devices[0].backend));
+  }
+});
+
+test('devices that pay at once, in answer to each other, write one recovery snapshot each and stop', async () => {
+  const c = cloud();
+  const devices = await Promise.all(['a', 'b', 'c'].map((n) => device(c, {}, { [n]: plain(n) })));
+  // They connect at once and the folder goes: each holds a note nobody else has.
+  await Promise.all(devices.map((d) => d.engine.connect()));
+  await lose(c);
+  await Promise.all(devices.map((d) => d.engine.sync()));
+  for (let i = 0; i < 6; i++) await Promise.all(devices.map((d) => hours(d, 1)));
+  await settle(c, devices);
+  assert.deepEqual(namesOf(devices[0]), ['a', 'b', 'c']);
+  assert.equal(await snapshotsIn(c), 3, 'at most one per device that held something nobody else had');
+  const fresh = await newcomer(c);
+  assert.deepEqual(namesOf(fresh), ['a', 'b', 'c']);
+});
+
+for (const kind of ['missing', 'other'] as const) {
+  test(`a new device whose read of the only snapshot fails once (${kind}) is not synced until it has read it`, async () => {
+    const c = cloud();
+    const a = await device(c, {}, { mine: plain('mine') });
+    await a.engine.connect();
+    await lose(c);
+    await a.engine.sync();
+    assert.equal(await snapshotsIn(c), 1);
+    a.engine.stop();
+    c.fault((x) => (x.op === 'read' && x.name?.startsWith('r.') ? new CloudError(kind, 'Once') : undefined));
+    const fresh = await newcomer(c);
+    assert.notEqual(fresh.engine.status().state, 'synced', 'a snapshot it needs is not read yet');
+    await hours(fresh);
+    assert.deepEqual(namesOf(fresh), ['mine']);
+    assert.equal(fresh.engine.status().state, 'synced');
+  });
+}
+
+test('a device that joined from a snapshot whose packets are gone owes them: a larger snapshot without them changes nothing', async () => {
+  const c = cloud();
+  const x = Replica.create('X');
+  made(x, 'x');
+  await putSnapshot(c, x, 's');
+  const n = await newcomer(c);
+  await hours(n);
+  assert.equal(await snapshotsIn(c), 1, 'what only a housekeeping snapshot holds is paid in a recovery snapshot');
+  const y = Replica.create('Y');
+  for (let i = 0; i < 5; i++) made(y, 'y' + i);
+  await putSnapshot(c, y, 's');
+  await hours(n);
+  const m = await newcomer(c);
+  assert.ok(namesOf(m).includes('x'));
+});
+
+test('a hole nobody can fill costs no snapshot reads, however often it is looked for', async () => {
+  const c = cloud();
+  const h = Replica.create('H');
+  for (let i = 1; i <= 10; i++) {
+    await putPacket(c, made(h, 'h' + i));
+    await putSnapshot(c, h, 's');
+  }
+  const x = Replica.create('X');
+  made(x, 'x1');
+  await putPacket(c, made(x, 'x2'));
+  const b = await newcomer(c);
+  c.calls.length = 0;
+  for (let i = 0; i < 24 * 12; i++) {
+    clock.now += 300_000;
+    await b.engine.sync();
+  }
+  assert.equal(c.calls.filter((k) => k.op === 'read').length, 0);
+  assert.equal(b.engine.status().file, 'p.X.1.json');
 });
