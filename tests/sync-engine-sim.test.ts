@@ -291,11 +291,11 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       clearTimer: (t) => void timers.delete(t as object),
     });
     // What this tab's pulls brought from the cloud: listed to read, or read. "synced" must have applied it.
-    const engine = tab.engine as unknown as { pull: (...a: unknown[]) => Promise<{ files: Record<string, { ids: string[] }> }> };
+    const engine = tab.engine as unknown as { pull: (...a: unknown[]) => Promise<{ pull: { packets: Record<string, { ids: string[] }> } }> };
     const pull = engine.pull.bind(engine);
     engine.pull = async (...a) => {
       const pulled = await pull(...a);
-      for (const f of Object.values(pulled.files)) for (const id of f.ids) (tab.seen ??= new Set()).add(id);
+      for (const f of Object.values(pulled.pull.packets)) for (const id of f.ids) (tab.seen ??= new Set()).add(id);
       return pulled;
     };
     return tab;
@@ -329,7 +329,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const devices = [await makeDevice(1, false, 5), await makeDevice(2), await makeDevice(1, true)];
   const stateOf = (d: Device) => {
     const raw = d.backend.data.records.get('state');
-    return raw ? (JSON.parse(raw) as { device: string; clock: Record<string, number>; waiting: unknown[]; files: object }) : null;
+    return raw ? (JSON.parse(raw) as { device: string; clock: Record<string, number>; waiting: unknown[]; cloud: { packets: object } }) : null;
   };
   const live = (d: Device) => d.tabs.filter((t) => !t.dead);
   const bg = (p: Promise<unknown>) => void p.catch(() => {});
@@ -402,7 +402,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       if (d.backend.data.pending.size) problems.push(`${when}: synced with ${d.backend.data.pending.size} pending`);
       if (unsent.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unsent.length} packets not in the cloud`);
 
-      if (state && (state.waiting.length || Object.keys(state.files).length)) {
+      if (state && (state.waiting.length || Object.keys(state.cloud.packets).length)) {
         problems.push(`${when}: synced with packets missing or unread`);
       }
     }

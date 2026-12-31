@@ -1113,7 +1113,7 @@ test('an expired cursor is replaced however often the listing fails meanwhile', 
   await a.engine.connect();
   await b.engine.connect();
   await settle(c, [a, b]);
-  const cursorOf = (d: Device) => (JSON.parse(d.backend.data.records.get('state')!) as { cursor: string }).cursor;
+  const cursorOf = (d: Device) => (JSON.parse(d.backend.data.records.get('state')!) as { cloud: { cursor: string } }).cloud.cursor;
   const stale = cursorOf(a);
   const inner = c.provider;
   let failing = 3;
@@ -1481,7 +1481,7 @@ test('a pull during which another engine committed writes nothing: names that en
   c.fault((k) => (k.op === 'read' ? new CloudError('offline', 'Network unreachable') : undefined));
   await two.sync();
   const written = a.backend.data.records.get('state');
-  assert.match(written!, new RegExp(Object.keys(JSON.parse(written!).files)[0] ?? 'no name'), 'a name to read later');
+  assert.match(written!, new RegExp(Object.keys(JSON.parse(written!).cloud.packets)[0] ?? 'no name'), 'a name to read later');
   go();
   await syncing;
   assert.equal(a.backend.data.records.get('state'), written, 'what the other engine wrote stays');
@@ -2795,7 +2795,7 @@ test('after another engine committed during the upload, the next exchange follow
   const state = JSON.parse(read.records.find(([k]) => k === 'state')![1]);
   await a.backend.commitSync({
     revision: read.revision, syncRevision: read.syncRevision, nextRevision: 'other',
-    putRecords: [['state', JSON.stringify({ ...state, gen: 'other', suspect: true, relistAt: clock.now + 5000, relistDelay: 5000 })]],
+    putRecords: [['state', JSON.stringify({ ...state, gen: 'other', cloud: { ...state.cloud, suspect: true, relistAt: clock.now + 5000, relistDelay: 5000 } })]],
   });
   go();
   await syncing;
@@ -3660,9 +3660,9 @@ test('a state from before losses were tracked lists everything once: a removal i
   a.engine.stop();
   // As the engine before this change left it: the removal read and passed over, no loss fields.
   const old = JSON.parse(a.backend.data.records.get('state')!);
-  const { cursor } = await c.provider.changes(old.cursor);
-  for (const key of ['snaps', 'lost', 'held', 'gone']) delete old[key];
-  a.backend.data.records.set('state', JSON.stringify({ ...old, cursor }));
+  const { cursor } = await c.provider.changes(old.cloud.cursor);
+  const { cloud: files, ...rest } = old;
+  a.backend.data.records.set('state', JSON.stringify({ ...rest, cursor, files: files.packets, snapshot: files.total, suspect: false, relistAt: 0, relistDelay: 0 }));
   const again = engineFor(a.backend, c.provider);
   again.start();
   await tick();
@@ -3769,4 +3769,32 @@ test('a device that has just paid a loss and has nothing else open says when it 
   const n = await newcomer(c);
   assert.equal(n.engine.status().state, 'synced');
   assert.notEqual(n.engine.status().synced, null);
+});
+
+test('a full listing that is due reads the feed first: a removal reported there counts though search still lists the file', async () => {
+  const inner = memoryProvider({ pageSize: 50 });
+  let ghosts: CloudFile[] = [];
+  const c = cloud({ ...inner, changes: async (cursor, signal) => {
+    const page = await inner.changes(cursor, signal);
+    return cursor === null ? { ...page, files: [...page.files, ...ghosts] } : page;
+  } });
+  const d = await device(c, {}, { mine: plain('mine') });
+  await d.engine.connect();
+  // A hole keeps a full listing due.
+  const x = Replica.create('X');
+  const x1 = made(x, 'x1');
+  await putPacket(c, made(x, 'x2'));
+  await d.engine.sync();
+  assert.equal(d.engine.status().state, 'damaged');
+  // Its own packet goes while the full listing is due, and search still lists it.
+  ghosts = (await c.files()).filter((f) => f.name.startsWith('p.') && !f.name.includes('.X.')).map(({ text: _, ...f }) => f);
+  for (const f of ghosts) await inner.remove(f.id);
+  clock.now += 5 * 3600_000;
+  await d.engine.sync();
+  // The hole fills, and the listings that follow find nothing missing while search still lists the file.
+  await putPacket(c, x1);
+  await hours(d, 3);
+  ghosts = [];
+  await hours(d);
+  assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2']);
 });
