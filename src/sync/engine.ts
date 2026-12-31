@@ -8,12 +8,13 @@
 // is the number of packets a snapshot covers. Names only say which files to read; identity is
 // what is inside, and a packet counts as delivered only once its upload was confirmed.
 
-import { StaleWrite, newId, type Note, type SyncBackend, type SyncRead } from '../core';
+import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../core';
 import { seed as examples } from '../seed';
 import {
   FORMAT, Replica, encodePacket, encodeSnapshot, isDevice, parsePacket, parseSnapshot, same, wireVersion,
   type Clock, type Packet, type SyncSnapshot,
 } from './merge';
+import { Jobs } from './jobs';
 import { CloudError, abortError, untilAborted, type CloudFile, type CloudProvider } from './provider';
 
 /**
@@ -120,10 +121,10 @@ type Facts = {
 /** The cloud holds files of a newer version: update the app. */
 export class UpdateNeeded extends Error {}
 
-/** A read older than an announcement or an edit said "not connected": it decides nothing. */
-class Stale extends Error {}
-/** When a storage read began: its number, and the edits and announcements made by then. */
-type Mark = { n: number; edits: number; news: number };
+/** Storage shows no connection to this account: the job ends there, off or halted. */
+class Unbound extends Error {}
+
+
 
 const STATE = 'state';
 const PAGE = 'page:';
@@ -189,33 +190,24 @@ function tops(packets: readonly Packet[]): Clock {
   return top;
 }
 
-/** Per provider object, outliving engines and connections: the cloud's retry deadline, and the line of calls. */
-const WAITING = 'Waiting as the cloud asked';
-const deadlines = new WeakMap<CloudProvider, { at: number; line: Promise<void> }>();
+/** Per provider object, outliving engines and connections: the cloud's retry deadline. */
+const deadlines = new WeakMap<CloudProvider, { at: number }>();
 
 // The only way to the cloud: refuses every request before the cloud's retryAfter, and records a
 // retryAfter the moment it arrives, whatever the caller then does with the error. Only time clears it.
+// A call settles at once when its signal aborts, even if the provider never answers.
 function paced(provider: CloudProvider, now: () => number) {
-  const deadline = deadlines.get(provider) ?? { at: 0, line: Promise.resolve() };
+  const deadline = deadlines.get(provider) ?? { at: 0 };
   deadlines.set(provider, deadline);
-  // One call at a time, the deadline checked at its turn; a waiting call settles on its own abort.
   const call = async <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
-    const before = deadline.line;
-    let free = () => {};
-    const mine = new Promise<void>((resolve) => (free = resolve));
-    deadline.line = before.then(() => mine);
-    try {
-      await untilAborted(before, signal);
-      const left = deadline.at - now();
-      if (left > 0) throw new CloudError('rate', WAITING, Math.ceil(left / 1000));
-      return await run();
-    } catch (e) {
-      // Only the cloud's own answer sets the deadline, never this refusal.
-      if (e instanceof CloudError && e.retryAfter && e.message !== WAITING) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
-      throw e;
-    } finally {
-      free();
-    }
+    const left = deadline.at - now();
+    if (left > 0) throw new CloudError('rate', 'Waiting as the cloud asked', Math.ceil(left / 1000));
+    const answer = run();
+    // Recorded when the answer arrives, also when the caller stopped waiting for it.
+    answer.catch((e: unknown) => {
+      if (e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
+    });
+    return untilAborted(answer, signal);
   };
   const cloud: CloudProvider = {
     changes: (cursor, signal) => call(() => provider.changes(cursor, signal), signal),
@@ -238,6 +230,11 @@ function hole(clock: Clock, packets: readonly Packet[]): string | undefined {
   return undefined;
 }
 
+/**
+ * One job at a time: connect, disconnect, an exchange, a look (read storage and show it), a preview.
+ * Only the running job reads storage, calls the cloud, and changes the merge state, the binding and
+ * the facts. From outside come only flags and counters, scheduled or queued jobs, and aborts.
+ */
 export class SyncEngine {
   private readonly backend: SyncBackend;
   /** The cloud, behind its pace: the provider itself is kept nowhere else. */
@@ -266,36 +263,35 @@ export class SyncEngine {
 
   // The status: storage facts from the last read, and what only this engine knows.
   private facts: Facts | null = null;
-  /** Edits saved and announcements (start() calls); the edits the last observed read can show; reads begun. */
+  /** Edits saved, and how many the last observed read can show: counted when that read began. */
   private edits = 0;
-  private news = 0;
   private seen = 0;
-  private reads = 0;
-  private last = -1;
-  private readonly marks = new WeakMap<SyncRead, Mark>();
+  private readonly marks = new WeakMap<SyncRead, number>();
   private get dirty() { return this.edits > this.seen; }
   private busy = false;
+  private stale = false;
+  private joining = false;
   private error: 'offline' | 'full' | 'other' | null = null;
   private halt: 'auth' | 'account' | 'update' | null = null;
   /** A full exchange not stored yet: the time is stored at most once an hour. */
   private full: number | null = null;
   private snapshotAt = 0; // No snapshot before this: one failed.
 
-  // Pace: kick() schedules; the gate in run() decides whether an exchange may start.
-  private abort: AbortController | null = null;
-  private joining: AbortController | null = null;
-  private peek: AbortController | null = null;
-  private connecting: Promise<unknown> = Promise.resolve();
-  private leaving: Promise<unknown> = Promise.resolve();
+  /** One job at a time; at most one exchange and one look wait, asking again joins the waiting one. */
+  private readonly jobs = new Jobs();
+  /** The look that waits is to exchange at once: after a lock grant, or the first one of a start(). */
+  private eager = false;
+
+  // Pace: started by the app; the tab lock; kick() schedules, the gate in exchange() decides.
+  private on = false;
+  private lock: AbortController | null = null;
+  private held = false;
   /** Settles once this tab knows whether it holds the lock. */
   private ready: Promise<void> = Promise.resolve();
-  private held = false;
   /** No exchange before this, after a failure; the cloud's own deadline is kept by paced(). */
   private backoffAt = 0;
   private timer: Timer | undefined;
   private due = Infinity;
-  private running: Promise<void> | null = null;
-  private again = false;
 
   constructor(options: SyncOptions) {
     this.backend = options.backend;
@@ -323,49 +319,20 @@ export class SyncEngine {
     return () => void this.listeners.delete(listener);
   }
 
-
-  // Begins exchanging, if this notebook is connected to this account; does nothing while it runs. The
-  // caller calls it again on every write another tab announces: a tab that saw no connection stops.
+  // Begins exchanging, if this notebook is connected to this account. The caller calls it again on
+  // every write another tab announces: each call queues a look, and the look decides.
   start(): void {
-    this.news++;
-    if (this.abort) return;
-    const abort = (this.abort = new AbortController());
-    // Only sync() ends a wait for signing in, only a new app version one for an update.
-    if (this.halt === 'account') this.halt = null;
-    // The status tells the truth also in a tab that waits for the lock, and in one that just got it.
-    const look = () => {
-      this.facts = null;
-      this.report();
-      this.load().then((read) => this.abort === abort && this.observe(read), () => {});
-    };
-    look();
-    let known = () => {};
-    this.ready = new Promise<void>((resolve) => (known = resolve));
-    const hold = () => new Promise<void>((release) => {
-      known();
-      if (abort.signal.aborted) return release();
-      this.held = true;
-      look();
-      abort.signal.addEventListener('abort', () => release());
-      this.kick(0);
-    });
-    const locks = this.locks;
-    if (!locks) return void hold();
-    // Granted later, as Web Locks are; a second tab waits in line without holding up its callers.
-    locks.request(this.lockName, { ifAvailable: true }, (lock) => {
-      if (lock) return hold();
-      known();
-      if (!abort.signal.aborted) locks.request(this.lockName, { signal: abort.signal }, hold).catch(() => {});
-    }).catch(() => known());
+    void this.look(!this.on);
+    this.on = true;
   }
 
   /** Stops exchanging and ignores every answer still on its way. Records stay. */
   stop(): void {
-    this.peek?.abort();
-    this.joining?.abort();
-    this.joining = null;
-    this.pause();
-    this.report();
+    this.on = false;
+    this.abort();
+    this.release();
+    // The status then shows storage as it is.
+    void this.look();
   }
 
   /** A local edit was saved. */
@@ -383,29 +350,32 @@ export class SyncEngine {
 
   /** Exchanges now, also after signing in again or during a backoff. Resolves when that exchange is over. */
   async sync(): Promise<void> {
-    if (this.halt === 'auth') {
-      this.halt = null;
-      this.start();
-    }
+    if (this.halt === 'auth') this.halt = null;
     this.backoffAt = 0;
+    if (!this.on) return;
+    if (!this.held) await this.look();
     await this.ready;
-    if (!this.abort || !this.held || this.halt) return;
+    if (!this.held || this.halt) return;
     this.clear();
-    await this.run();
+    await this.exchange();
   }
 
   /** Counts pages here and in the cloud without writing anything. */
   async preview(): Promise<SyncPreview> {
-    const cloud = await this.fetchCloud((this.peek = new AbortController()).signal);
-    if (cloud.error) throw cloud.error;
-    const replica = cloud.snapshot ? Replica.fromSnapshot('preview', cloud.snapshot) : Replica.create('preview');
-    replica.receive(cloud.packets);
-    const read = await this.load('all');
-    const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
-    return {
-      here: read.notes.filter(([, raw]) => live(parseRaw(raw))).length,
-      cloud: Object.values(replica.materialize()).filter(live).length,
-    };
+    const counted = await this.jobs.add(async (signal) => {
+      const cloud = await this.fetchCloud(signal);
+      if (cloud.error) throw cloud.error;
+      const replica = cloud.snapshot ? Replica.fromSnapshot('preview', cloud.snapshot) : Replica.create('preview');
+      replica.receive(cloud.packets);
+      const read = await this.load(signal, 'all');
+      const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
+      return {
+        here: read.notes.filter(([, raw]) => live(parseRaw(raw))).length,
+        cloud: Object.values(replica.materialize()).filter(live).length,
+      };
+    });
+    if (!counted) throw abortError();
+    return counted;
   }
 
   /**
@@ -413,62 +383,140 @@ export class SyncEngine {
    * starts and runs the first exchange. Already connected: just starts. Rejects when the cloud cannot be
    * listed, writing nothing; stopped meanwhile, resolves.
    */
-  connect(): Promise<void> {
-    this.peek?.abort();
-    this.joining?.abort();
-    const joining = (this.joining = new AbortController());
-    const done = this.join(joining.signal).finally(() => {
-      if (this.joining === joining) this.joining = null;
-      this.report();
-    });
-    this.connecting = Promise.all([this.connecting, done.catch(() => {})]).then(() => {});
-    return done;
+  async connect(): Promise<void> {
+    this.abort();
+    if (!(await this.jobs.add((signal) => this.join(signal)))) return;
+    // The first exchange uploads this device's pages; with a lock, once the lock is granted.
+    await this.ready;
+    if (this.held) await this.exchange();
   }
 
   /** Stops, and forgets the connection: every note stays here and every file stays in the cloud. */
-  disconnect(): Promise<void> {
-    const done = this.leave();
-    this.leaving = Promise.all([this.leaving, done.catch(() => {})]).then(() => {});
-    return done;
+  async disconnect(): Promise<void> {
+    this.on = false;
+    this.abort();
+    this.release();
+    await this.jobs.add(async () => {
+      for (let attempt = 1; ; attempt++) {
+        const read = await this.load();
+        if (!read.records.length) break;
+        try {
+          await this.write({
+            revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(),
+            removeRecords: read.records.map(([key]) => key),
+          });
+          break;
+        } catch (e) {
+          if (!(e instanceof StaleWrite) || attempt >= ATTEMPTS) throw e;
+        }
+      }
+      this.reset();
+      this.report();
+    }, { lasting: true });
   }
 
-  private async leave(): Promise<void> {
-    this.stop();
-    // A commit of connect() in progress is waited for, and an exchange, whose last read shows storage.
-    await this.connecting;
-    await this.running;
-    for (let attempt = 1; ; attempt++) {
-      const read = await this.load();
-      if (!read.records.length) break;
-      try {
-        await this.backend.commitSync({
-          revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(),
-          removeRecords: read.records.map(([key]) => key),
-        });
-        break;
-      } catch (e) {
-        if (!(e instanceof StaleWrite) || attempt >= ATTEMPTS) throw e;
-      }
-    }
-    this.reset();
+
+  /** Aborts the running and waiting jobs: the facts are then old until the next read, never "synced". */
+  private abort() {
+    this.jobs.abort();
+    this.stale = true;
     this.report();
   }
 
+  /**
+   * Queues a look, or joins the one waiting: read storage, show it, and decide. Bound and not halted:
+   * the lock, and an exchange at once when `now` (after a lock grant, or the first of a start()); an
+   * announcement in a tab that holds the lock only refreshes the facts, and keeps the usual pace.
+   */
+  private look(now = false): Promise<void> {
+    this.eager ||= now;
+    return this.jobs.add(async (signal) => {
+      const eager = this.eager;
+      this.eager = false;
+      const read = await this.load(signal);
+      const state = readState(read);
+      if (this.on && (!state || state.account !== this.account)) {
+        // Not connected, or connected to another account: off, ready for the next announcement.
+        this.release();
+        if (state) this.halt = 'account';
+        else this.reset();
+      } else if (this.on && this.halt === 'account') this.halt = null;
+      this.observe(read);
+      // Waiting for a sign-in or an app update: the facts only, never the lock.
+      if (!this.on || !state || state.account !== this.account || this.halt) return;
+      this.ask();
+      if (eager) this.kick(0);
+      else if (this.dirty || this.facts?.due) this.kick(this.editDelay);
+    }, { name: 'look' }).then(() => {}, () => {});
+  }
 
-  /** The only way to read storage: every read is marked with when it began. */
-  private async load(ids?: readonly string[] | 'all'): Promise<SyncRead> {
-    const mark: Mark = { n: this.reads++, edits: this.edits, news: this.news };
-    return this.backend.readSync(ids).then((read) => (this.marks.set(read, mark), read));
+  /** Queues an exchange, or joins the one waiting. The gate: the lock, no halt, the cloud's permission. */
+  private exchange(): Promise<void> {
+    return this.jobs.add(async (signal) => {
+      if (!this.on || !this.held || this.halt) return;
+      if (this.now() < Math.max(this.deadline.at, this.backoffAt)) return this.kick(0);
+      this.busy = true;
+      try {
+        await this.cycle(signal);
+      } finally {
+        this.busy = false;
+        this.report();
+      }
+    }, { name: 'exchange' }).then(() => {}, () => {});
+  }
+
+  /** Asks for the tab lock once; a second tab waits in line without holding up its callers. */
+  private ask() {
+    if (this.lock) return;
+    const lock = (this.lock = new AbortController());
+    let known = () => {};
+    this.ready = new Promise<void>((resolve) => (known = resolve));
+    const hold = () => new Promise<void>((release) => {
+      known();
+      if (lock.signal.aborted) return release();
+      this.held = true;
+      lock.signal.addEventListener('abort', () => release());
+      // Granted: a fresh look decides, and exchanges at once.
+      void this.look(true);
+    });
+    const locks = this.locks;
+    if (!locks) return void hold();
+    // Granted later, as Web Locks are.
+    locks.request(this.lockName, { ifAvailable: true }, (granted) => {
+      if (granted) return hold();
+      known();
+      if (!lock.signal.aborted) locks.request(this.lockName, { signal: lock.signal }, hold).catch(() => {});
+    }).catch(() => known());
+  }
+
+  /** Lets go of the lock (or the place in its line), and of a scheduled exchange. */
+  private release() {
+    this.lock?.abort();
+    this.lock = null;
+    this.held = false;
+    this.clear();
+  }
+
+
+  /** A storage read for the running job, marked with the edits saved when it began. */
+  private async load(signal?: AbortSignal, ids?: readonly string[] | 'all'): Promise<SyncRead> {
+    const mark = this.edits;
+    const read = await untilAborted(this.backend.readSync(ids), signal);
+    this.marks.set(read, mark);
+    return read;
+  }
+
+  /** A commit is always waited for, also by an aborted job: storage answers, and what it wrote must be known. */
+  private write(commit: SyncCommit) {
+    return this.backend.commitSync(commit);
   }
 
   /** Replaces every storage fact from one read; none: they are unknown. */
   private observe(read: SyncRead | null) {
     const state = read && readState(read);
     // An edit is news until a read that began after it shows it.
-    const mark = read && this.marks.get(read)!;
-    // A read that began before the last one taken shows an older storage: it changes nothing.
-    if (mark && mark.n < this.last) return;
-    if (mark) [this.last, this.seen] = [mark.n, Math.max(this.seen, mark.edits)];
+    if (read) this.seen = Math.max(this.seen, this.marks.get(read) ?? 0);
+    this.stale = false;
     if (!read) this.facts = null;
     else if (!state || state.account !== this.account) {
       this.facts = { bound: state ? 'other' : 'none', unsent: 0, due: false, open: false, synced: null };
@@ -497,10 +545,10 @@ export class SyncEngine {
     const state: SyncState = this.halt === 'update' ? 'update'
       : f?.bound === 'other' || (this.halt === 'account' && f?.bound !== 'none') ? 'account'
       : this.halt === 'auth' && f?.bound !== 'none' ? 'signin'
-      : !bound ? (this.joining || (this.abort && !f) ? 'working' : 'off')
+      : !bound ? (this.joining || (this.on && !f) ? 'working' : 'off')
       : this.error === 'full' || this.error === 'offline' ? this.error
       : f.file || f.page ? 'damaged'
-      : unsent || f.open || this.busy || this.error ? 'working' : 'synced';
+      : unsent || f.open || this.busy || this.stale || this.error ? 'working' : 'synced';
     const next: SyncStatus = { state, synced: bound ? Math.max(f.synced ?? 0, this.full ?? 0) || null : null, unsent };
     if (bound && f.file) next.file = f.file;
     if (bound && f.page) next.page = f.page;
@@ -521,14 +569,6 @@ export class SyncEngine {
     this.backoffAt = 0;
   }
 
-  /** Stops the loop of this connection and lets go of the lock; a connect() in progress goes on. */
-  private pause() {
-    this.abort?.abort();
-    this.abort = null;
-    this.held = false;
-    this.clear();
-  }
-
   private clear() {
     if (this.timer !== undefined) this.clearTimer(this.timer);
     this.timer = undefined;
@@ -537,7 +577,7 @@ export class SyncEngine {
 
   /** Schedules an exchange in `ms`, or when the cloud allows, unless one is due sooner. */
   private kick(ms: number) {
-    if (!this.abort || !this.held || this.halt) return;
+    if (!this.on || !this.held || this.halt) return;
     const now = this.now();
     const at = Math.max(now + ms, this.deadline.at, this.backoffAt);
     if (this.timer !== undefined && this.due <= at) return;
@@ -546,38 +586,8 @@ export class SyncEngine {
     // Timers hold at most 2^31-1 ms; a longer wait comes back here when that one fires.
     this.timer = this.setTimer(() => {
       this.clear();
-      void this.run();
+      void this.exchange();
     }, Math.min(at - now, 2 ** 31 - 1));
-  }
-
-  /** Runs exchanges until none is asked for. The gate: each pass needs the lock, no halt, the cloud's permission. */
-  private run(): Promise<void> {
-    if (this.running) {
-      this.again = true;
-      return this.running;
-    }
-    // Started after this call returns, so `running` is set before the loop can end.
-    this.running = Promise.resolve().then(async () => {
-      try {
-        do {
-          this.again = false;
-          const signal = this.abort?.signal;
-          if (!signal || !this.held || this.halt) break;
-          if (this.now() < Math.max(this.deadline.at, this.backoffAt)) {
-            this.kick(0);
-            break;
-          }
-          this.busy = true;
-          await this.cycle(signal);
-          this.busy = false;
-        } while (this.again);
-      } finally {
-        this.running = null;
-        this.busy = false;
-        this.report();
-      }
-    });
-    return this.running;
   }
 
   private backoff() {
@@ -597,7 +607,7 @@ export class SyncEngine {
       this.backoff();
     }
     // A halted tab lets go of the lock, so another tab, an updated one say, can go on.
-    if (this.halt) this.pause();
+    if (this.halt) this.release();
     this.report();
   }
 
@@ -606,23 +616,25 @@ export class SyncEngine {
     if (signal.aborted) throw abortError();
   }
 
-  private async join(signal: AbortSignal): Promise<void> {
+  /** The connect job. True when the first exchange should follow. */
+  private async join(signal: AbortSignal): Promise<boolean> {
     let error: unknown;
+    this.joining = true;
     try {
-      await this.leaving;
-      const existing = readState(await this.load());
+      // Nothing of this engine runs meanwhile: the job alone decides from what storage shows.
+      const existing = readState(await this.load(signal));
       this.alive(signal);
-      if (existing) return this.start();
-      this.pause();
+      if (existing) return (this.start(), false);
+      this.release();
       this.reset();
       this.report();
       const cloud = await this.fetchCloud(signal);
       error = cloud.error;
       const device = newId().replace(/-/g, '');
       for (let attempt = 1; ; attempt++) {
-        const read = await this.load('all');
+        const read = await this.load(signal, 'all');
         this.alive(signal);
-        if (readState(read)) return this.start();
+        if (readState(read)) return (this.start(), false);
         const local = new Map(read.notes.map(([id, raw]) => [id, parseRaw(raw)]));
         const changes: Record<string, unknown> = Object.fromEntries(local);
         for (const id of read.pending) if (!local.has(id)) changes[id] = null;
@@ -646,7 +658,7 @@ export class SyncEngine {
         const kept = new Set(putRecords.map(([key]) => key));
         this.alive(signal);
         try {
-          await this.backend.commitSync({
+          await this.write({
             revision: read.revision,
             syncRevision: read.syncRevision,
             nextRevision: gen,
@@ -662,61 +674,67 @@ export class SyncEngine {
           if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
           throw e;
         }
-        // Stopped while the commit ran: disconnect() waits for this and removes what it wrote.
+        // Stopped while the commit ran: what it wrote stays, and the job that follows finds it.
         this.alive(signal);
         this.replica = replica;
         this.gen = gen;
         break;
       }
     } catch (e) {
-      if (signal.aborted) return;
+      if (signal.aborted) return false;
       this.reset();
       if (e instanceof UpdateNeeded) this.halt = 'update';
       throw e;
+    } finally {
+      this.joining = false;
+      this.report();
     }
-    this.start();
+    this.on = true;
+    this.ask();
     // A read that failed while joining: the rest is read by the next exchanges, at the cloud's pace.
-    if (error) {
-      if (!signal.aborted) this.fail(error);
-      return this.observe(await this.load().catch(() => null));
-    }
-    // The first exchange uploads this device's pages; with a lock, once the lock is granted.
-    await this.ready;
-    if (this.held && !signal.aborted) {
-      this.clear();
-      await this.run();
-    }
+    if (!error) return true;
+    this.fail(error);
+    this.observe(await this.load(signal).catch(() => null));
+    return false;
   }
-
 
   private async cycle(signal: AbortSignal) {
     let stored: Stored | null = null;
     let failure: unknown = null;
+    let met: unknown = null;
     let moved = false;
     try {
-      const read = await this.load();
-      this.alive(signal);
+      const read = await this.load(signal);
       this.observe(read);
       const state = this.check(read);
-      if (state) {
-        // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
-        if (!this.replica || this.gen !== state.gen) this.rebuild(read, state);
-        const pulled = await this.pull(state, this.replica!, signal);
-        const done = await this.store(pulled, signal);
-        // Storage moved: the old picture goes, but an error met on the way still counts.
-        moved = !done;
-        if (pulled.error) throw pulled.error;
-        if (done) await this.upload((stored = done).outbox, signal);
-      }
+      // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
+      if (!this.replica || this.gen !== state.gen) this.rebuild(read, state);
+      const pulled = await this.pull(state, this.replica!, signal);
+      met = pulled.error;
+      const done = await this.store(pulled, signal);
+      // Storage moved: the old picture goes, but an error met on the way still counts.
+      moved = !done;
+      if (met) throw met;
+      if (done) await this.upload((stored = done).outbox, signal);
     } catch (e) {
-      failure = e;
+      // Not connected any more: the job ends, and only an error met on the way still counts.
+      failure = e instanceof Unbound ? met : e;
+      if (e instanceof Unbound && !met) return;
     }
-    // However it ended (done, failed, stopped, halted), one fresh read is what the status shows.
-    const read = await this.load().catch(() => null);
+    // Aborted: nothing more. Otherwise one fresh read is what the status shows, however it ended.
+    if (signal.aborted) return;
+    const read = await this.load(signal).catch(() => null);
+    if (signal.aborted) return;
     this.observe(read);
-    if (stored && !failure) moved = !(await this.finish(read, stored, signal).catch((e: unknown) => ((failure = e), true)));
-    if (failure instanceof Stale) [failure, moved] = [null, true];
-    if (failure && !signal.aborted && !this.halt) this.fail(failure);
+    if (stored && !failure) {
+      try {
+        moved = !(await this.finish(read, stored, signal));
+      } catch (e) {
+        if (!(e instanceof Unbound)) failure = e;
+      }
+    }
+    if (signal.aborted) return;
+    if (failure) this.fail(failure);
     // Storage moved under it (another connection or engine): nothing more on the old picture; the next starts now.
     if (moved) {
       this.replica = null;
@@ -731,21 +749,20 @@ export class SyncEngine {
     const unread = Object.values(next.files).some((f) => !f.failed);
     let ms = unread ? 0 : this.dirty || this.facts?.due ? this.editDelay : this.interval;
     if (next.suspect) ms = Math.min(ms, Math.max(0, next.relistAt - this.now()));
+    // An exchange just ran: its own next one replaces any scheduled before.
+    this.clear();
     this.kick(ms);
   }
 
-  /** The state of a notebook connected to this account, or null. */
-  private check(read: SyncRead): State | null {
+  /** The state of a notebook connected to this account; otherwise the job ends, off or halted. */
+  private check(read: SyncRead): State {
     const state = readState(read);
     if (state?.account === this.account) return state;
-    const mark = this.marks.get(read)!;
-    // Begun before the last announcement or edit, "not connected" or "another account" decides nothing.
-    if (mark.news < this.news || mark.edits < this.edits) throw new Stale();
-    this.pause();
+    this.release();
     if (state) this.halt = 'account';
     else this.reset();
     this.observe(read);
-    return null;
+    throw new Unbound();
   }
 
   private rebuild(read: SyncRead, state: State) {
@@ -903,10 +920,9 @@ export class SyncEngine {
   // between makes it stale: the replica is rebuilt from the records just read and the attempt repeats.
   private async store(pulled: Pulled, signal: AbortSignal): Promise<Stored | null> {
     for (let attempt = 1; ; attempt++) {
-      const read = await this.load();
+      const read = await this.load(signal);
       this.alive(signal);
       const state = this.check(read);
-      if (!state) throw abortError();
       // Pulled under a connection that is gone: it ends the exchange, or it would drop names the new one still reads.
       if (state.device !== pulled.device) return null;
       if (this.gen !== state.gen || !this.replica) {
@@ -960,7 +976,7 @@ export class SyncEngine {
       if (quiet) return { state, outbox };
       this.alive(signal);
       try {
-        await this.backend.commitSync({
+        await this.write({
           revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
           put, remove, putRecords: [...putRecords, [STATE, JSON.stringify(next)]], removeRecords: arrived,
           clear,
@@ -994,7 +1010,6 @@ export class SyncEngine {
     if (!read) throw new Error('Storage could not be read');
     this.alive(signal);
     const now = this.check(read);
-    if (!now) throw abortError();
     if (now.device !== state.device || now.gen !== this.gen) return false;
     const time = this.now();
     // Storage, as last read, holds nothing unsent, missing or damaged.
@@ -1006,7 +1021,7 @@ export class SyncEngine {
     if (done.length || stamp) {
       const gen = newId();
       try {
-        await this.backend.commitSync({
+        await this.write({
           revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
           putRecords: [[STATE, JSON.stringify({ ...now, gen, synced: complete ? time : now.synced })]],
           removeRecords: done,

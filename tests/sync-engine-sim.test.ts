@@ -57,7 +57,10 @@ function webLocks() {
   } as unknown as LockManager;
 }
 
-type Tab = { engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number; lateRead?: boolean };
+type Tab = {
+  engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number;
+  lateRead?: boolean; hang?: boolean; future?: boolean; stuck?: number; hung?: number;
+};
 type Device = {
   backend: ReturnType<typeof memoryBackend>; store: Store; tabs: Tab[]; locks: LockManager | null; clock: Record<string, number>; id: string;
   /** Its cloud never takes a snapshot. */
@@ -114,8 +117,16 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   let racy = false;
 
   function providerFor(tab: Tab, refusesSnapshots: boolean): CloudProvider {
-    async function call<T>(op: string, run: () => Promise<T>): Promise<T> {
+    async function call<T>(op: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
       if (tab.dead) return new Promise<T>(() => {});
+      // A request that never answers, and stops on abort as every provider does.
+      if (tab.stuck && tab.stuck-- > 0) {
+        tab.hung = (tab.hung ?? 0) + 1;
+        return new Promise<T>((_, reject) => signal?.addEventListener('abort', () => {
+          tab.hung!--;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        }));
+      }
       tab.calls++;
       if (clock.now < tab.notBefore) problems.push(`${label}: ${op} ${tab.notBefore - clock.now} ms before retryAfter`);
       if (tab.killAt > 0 && --tab.killAt === 0) {
@@ -149,6 +160,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         const page = await inner.changes(cursor, signal);
         // A new listing hands out cursors that work, even one that looks like an expired one.
         if (cursor === null || cursor.startsWith('["list"')) expired.delete(page.cursor);
+        // An app of an older version sees the file of a newer format that the others skip.
+        if (tab.future) return { ...page, files: [...page.files, { id: 'future', name: 'p.Future.1.json', size: 60 }] };
         const packets = page.files.filter((f) => f.name.startsWith('p.'));
         if (racy && cursor === null && packets.length) {
           racy = false;
@@ -156,12 +169,18 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
           return { ...page, files: page.files.filter((f) => f.id !== missed), removed: ['ghost'] };
         }
         return page;
-      }),
+      }, signal),
       read: (id, signal) => call('read', async () => {
+        // The file of a newer format: an old app cannot read it; an updated one reads its packet.
+        if (id === 'future') {
+          return new TextEncoder().encode(tab.future
+            ? '{"format":2,"kind":"packet","device":"Future","seq":1,"pages":[]}'
+            : '{"format":1,"kind":"packet","device":"Future","seq":1,"pages":[]}');
+        }
         if (missingOnce.delete(id)) throw new CloudError('missing', 'Not found');
         if (faults && unreadable.has(id)) throw new CloudError('other', 'Forbidden for this file');
         return inner.read(id, signal);
-      }),
+      }, signal),
       create: (name, data, signal) => call('create', async () => {
         if (refusesSnapshots && name.startsWith('s.')) throw new CloudError('other', 'Too large');
         const file = await inner.create(name, data, signal);
@@ -174,8 +193,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
           }
         }
         return file;
-      }),
-      remove: (id, signal) => call('remove', () => inner.remove(id, signal)),
+      }, signal),
+      remove: (id, signal) => call('remove', () => inner.remove(id, signal), signal),
     };
   }
 
@@ -192,6 +211,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     };
     // Typing lands between a read and its commit.
     const commitSync: SyncBackend['commitSync'] = async (commit) => {
+      await hold();
       if (faults && rnd() < 0.08) {
         typing.add(d);
         const ids = Object.keys(d.store.getSnapshot().notes);
@@ -209,12 +229,19 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         t.engine.edited();
       }
     };
-    // A read whose answer comes long after: the next one of this tab, when asked to.
+    // A read whose answer comes long after, or a storage call that hangs until the late answers are
+    // released: the next one of this tab, when asked to.
+    const hold = async () => {
+      if (!tab.hang) return;
+      tab.hang = false;
+      await new Promise<void>((resolve) => late.push(resolve));
+    };
     const readSync: SyncBackend['readSync'] = async (ids) => {
-      const late = tab.lateRead;
+      const slowly = tab.lateRead;
       tab.lateRead = false;
+      await hold();
       const read = await backend.readSync(ids);
-      if (late) await ticks(80);
+      if (slowly) await ticks(80);
       return read;
     };
     return { ...backend, readSync: wrap(readSync), commitSync: wrap(commitSync) };
@@ -291,7 +318,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       // last read count as one: never zero, never more than storage holds.
       const only = d.tabs.length === 1 ? d.tabs[0] : null;
       // Skipped while storage is empty: a disconnect that emptied it has not reported yet.
-      if (state && only && !only.dead && !only.engine['running'] && !only.engine['joining'] && only.engine['facts']?.bound === 'this') {
+      if (state && only && !only.dead && !(only.engine['jobs'] as { busy?: boolean } | undefined)?.busy && !only.engine['joining'] && only.engine['facts']?.bound === 'this') {
         const sent = only.engine['sent'] as Set<string>;
         const expected = d.backend.data.pending.size + [...d.backend.data.records.keys()].filter((k) => k.startsWith('out:') && !sent.has(k)).length;
         const shown = only.engine.status().unsent;
@@ -405,9 +432,35 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       what = 'unreadable file';
       const ids = [...cloud.keys()].filter((id) => cloud.get(id)!.name.startsWith('p.'));
       if (ids.length) unreadable.add(pick(ids));
-    } else if (roll < 0.99 || d.tabs.length < 2) {
+    } else if (roll < 0.985) {
       what = 'racy listing';
       racy = true;
+    } else if (roll < 0.99) {
+      // An old version of the app in one tab of a device with two: it halts for an update.
+      what = 'old app';
+      if (d.tabs.length > 1 && !d.tabs.some((t) => t.future)) pick(d.tabs).future = true;
+      // That file is in the cloud for everyone: a snapshot may cover its packet.
+      ever.add('p.Future.1.json');
+    } else if (roll < 0.995 || d.tabs.length < 2) {
+      // Calls on top of each other, none awaited, and a storage call that hangs for a while.
+      what = 'storm';
+      tab.hang = rnd() < 0.5;
+      for (let i = 0, n = 2 + Math.floor(rnd() * 4); i < n; i++) {
+        const call = pick(['connect', 'disconnect', 'preview', 'sync', 'stop', 'start'] as const);
+        if (call === 'stop') tab.engine.stop();
+        else if (call === 'start') tab.engine.start();
+        else bg(tab.engine[call]());
+      }
+      // The app goes on running in that tab.
+      tab.engine.start();
+      // Now and then: two previews beside requests that never answer, then a connect().
+      if (rnd() < 0.3) {
+        tab.stuck = 2;
+        bg(tab.engine.preview());
+        bg(tab.engine.preview());
+        await ticks(3);
+        bg(tab.engine.connect());
+      }
     } else {
       // The other tab disconnects; the exchanging tab's next read, of no connection, answers only after
       // the other tab connected again.
@@ -417,11 +470,13 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       if (one && other) {
         await Promise.race([other.engine.disconnect().catch(() => {}), ticks(200)]);
         one.lateRead = true;
-        bg(one.engine.sync());
+        // The late read is an exchange's, or the first read of a connect().
+        bg(rnd() < 0.5 ? one.engine.sync() : one.engine.connect());
         await ticks(3);
         await Promise.race([other.engine.connect().catch(() => {}), ticks(200)]);
-        // That tab is then closed: the exchanging one alone goes on.
+        // That tab is then closed, and later opened again as a new one.
         other.engine.stop();
+        other.dead = true;
       }
     }
     // A killed tab is gone, its lock too: the app starts again on the same storage.
@@ -447,8 +502,17 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     cloud.set(file.id, { name: f.name, text: new TextDecoder().decode(f.data) });
   }
   gone.clear();
+  for (const d of devices) {
+    for (const t of d.tabs) {
+      [t.killAt, t.hang, t.lateRead, t.stuck] = [0, false, false, 0];
+      // A request that never answers ends when the app starts again.
+      if (t.hung) {
+        t.engine.stop();
+        t.engine.start();
+      }
+    }
+  }
   late.splice(0).forEach((release) => release());
-  for (const d of devices) for (const t of d.tabs) t.killAt = 0;
   await ticks();
   for (const d of devices) {
     for (let i = 0; i < d.tabs.length; i++) {
@@ -461,7 +525,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   for (const d of devices) {
     if (!stateOf(d)) {
       for (let i = 0; i < 20 && !stateOf(d); i++) {
-        await live(d)[0].engine.connect().catch(() => {});
+        await Promise.race([(live(d).find((t) => !t.future) ?? live(d)[0]).engine.connect().catch(() => {}), ticks(2000)]);
         clock.now += INTERVAL;
       }
     }
@@ -470,12 +534,13 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   for (let before = -1; ; rounds++) {
     if (rounds >= 60 || problems.length) break;
     label = `seed ${seed} end round ${rounds}`;
+    late.splice(0).forEach((release) => release());
     clock.now += INTERVAL + 1;
     fire();
     await ticks();
     for (const d of devices) {
       // A disconnect that was still running when the faults stopped may have the last word.
-      if (!stateOf(d)) await live(d)[0].engine.connect().catch(() => {});
+      if (!stateOf(d)) await Promise.race([(live(d).find((t) => !t.future) ?? live(d)[0]).engine.connect().catch(() => {}), ticks(2000)]);
       // Signed in again: a halted tab asks for the lock again.
       for (const t of live(d)) if (t.engine.status().state === 'signin') await Promise.race([t.engine.sync(), ticks(400)]);
       const tab = holder(d);
@@ -525,6 +590,23 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   // With slow storage a read may answer long after: give the exchange time to reach the cloud.
   await ticks(slow ? 400 : 40);
   assert.deepEqual(devices.map((d) => d.tabs.reduce((n, t) => n + t.calls, 0)), devices.map(() => 1), `seed ${seed}: one check per idle device`);
+  // Typing in the other tab is announced on every save: the tab with the lock keeps the usual pace.
+  const two = devices.find((d) => d.tabs.length > 1)!;
+  const lead = holder(two);
+  if (lead) {
+    lead.calls = 0;
+    for (let i = 0; i < 30; i++) {
+      lead.engine.start();
+      lead.engine.edited();
+      clock.now += 100;
+      fire();
+      await ticks(10);
+    }
+    clock.now += EDIT;
+    fire();
+    await ticks(slow ? 400 : 40);
+    assert.ok(lead.calls <= 2, `seed ${seed}: ${lead.calls} requests for 30 announcements`);
+  }
 }
 
 for (const slow of [false, true]) {
