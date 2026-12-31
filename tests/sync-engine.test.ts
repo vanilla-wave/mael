@@ -3611,3 +3611,104 @@ test('a hole nobody can fill costs no snapshot reads, however often it is looked
   assert.equal(c.calls.filter((k) => k.op === 'read').length, 0);
   assert.equal(b.engine.status().file, 'p.X.1.json');
 });
+
+test('a device joining with notes of its own keeps them when the snapshots it takes in make copies', async () => {
+  const c = cloud();
+  const [x, y] = [Replica.create('X'), Replica.create('Y')];
+  y.receive([made(x, 'shared')]);
+  x.commit({ shared: { ...plain('shared'), title: 'слева' } });
+  y.commit({ shared: { ...plain('shared'), title: 'справа' } });
+  await putSnapshot(c, x);
+  await putSnapshot(c, y);
+  const d = await device(c, {}, { mine: plain('mine') });
+  assert.equal((await d.engine.preview()).cloud, 2, 'the preview takes the recovery snapshots in too');
+  await d.engine.connect();
+  await hours(d);
+  assert.ok(namesOf(d).includes('mine'));
+  assert.ok(namesOf(d).some((id) => id.startsWith('shared~')), 'the conflict copy is made');
+  const fresh = await newcomer(c);
+  assert.equal(stored(fresh.backend), stored(d.backend));
+});
+
+test('a removal the feed reported stays heeded when the listing after it is cut short and search still lists the file', async () => {
+  const drive = await new FakeDrive().start();
+  try {
+    const c = cloud(googleDriveProvider({ fetch: drive.fetch }));
+    const d = await device(c, {}, { mine: plain('mine') });
+    await d.engine.connect();
+    await hours(d, 1);
+    const other = drive.add({ name: 'unrelated' });
+    drive.destroy(drive.tagged('sync-file')[0].id, { linger: true });
+    // Another file goes while the listing that the removal brings runs: that listing does not count.
+    drive.after((r) => r.path === '/drive/v3/files', () => drive.destroy(other.id));
+    await d.engine.sync();
+    clock.now += 5100;
+    await d.engine.sync();
+    drive.lingering.clear();
+    await hours(d, 12);
+    assert.deepEqual(namesOf(await newcomer(c)), ['mine']);
+  } finally {
+    await drive.stop();
+  }
+});
+
+test('a state from before losses were tracked lists everything once: a removal it let pass is not missed', async () => {
+  const c = cloud();
+  const a = await device(c, {}, { mine: plain('mine') });
+  await a.engine.connect();
+  await lose(c);
+  a.engine.stop();
+  // As the engine before this change left it: the removal read and passed over, no loss fields.
+  const old = JSON.parse(a.backend.data.records.get('state')!);
+  const { cursor } = await c.provider.changes(old.cursor);
+  for (const key of ['snaps', 'lost', 'held', 'gone']) delete old[key];
+  a.backend.data.records.set('state', JSON.stringify({ ...old, cursor }));
+  const again = engineFor(a.backend, c.provider);
+  again.start();
+  await tick();
+  for (let i = 0; i < 6; i++) {
+    clock.now += 5 * 3600_000;
+    await again.sync();
+  }
+  assert.equal(await snapshotsIn(c), 1);
+  assert.deepEqual(namesOf(await newcomer(c)), ['mine']);
+});
+
+test('a recovery snapshot that failed to read stops counting once a newer one of its maker reads', async () => {
+  const c = cloud();
+  const d = await newcomer(c);
+  const x = Replica.create('X');
+  made(x, 'x1');
+  const first = await putSnapshot(c, x);
+  let tries = 0;
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === first.id ? (tries++, Promise.reject(new CloudError('other', 'Refused'))) : read(id, signal));
+  await d.engine.sync();
+  assert.equal(tries, 1);
+  made(x, 'x2');
+  await putSnapshot(c, x);
+  await hours(d, 12);
+  assert.deepEqual(namesOf(d), ['x1', 'x2']);
+  assert.equal(d.engine.status().state, 'synced');
+  assert.equal(tries, 1, 'not read again');
+});
+
+test('a gap search takes a maker\'s newest snapshot and leaves its older ones alone', async () => {
+  const c = cloud();
+  const [x, y] = [Replica.create('X'), Replica.create('Y')];
+  const d = await newcomer(c);
+  made(x, 'x1');
+  const older = await putSnapshot(c, x, 's');
+  made(x, 'x2');
+  await putSnapshot(c, x, 's');
+  await putPacket(c, made(x, 'x3'));
+  made(y, 'y1');
+  await putPacket(c, made(y, 'y2'));
+  const read = c.provider.read;
+  let reads = 0;
+  c.provider.read = (id, signal) => ((reads += id === older.id ? 1 : 0), read(id, signal));
+  await hours(d, 3);
+  assert.equal(reads, 0, 'the newer X snapshot already says what X can give');
+  assert.deepEqual(namesOf(d), ['x1', 'x2', 'x3']);
+  assert.equal(d.engine.status().file, 'p.Y.1.json');
+});
