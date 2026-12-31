@@ -15,7 +15,7 @@ for _ in $(seq 1 60); do
   sleep 5
   adb shell uiautomator dump /sdcard/screen.xml >/dev/null 2>&1 || continue
   adb exec-out cat /sdcard/screen.xml > screen.xml
-  if grep -qaE 'Планы на неделю|Новая страница|Поиск' screen.xml; then
+  if grep -qaE 'Сохранено локально|Показать боковую панель' screen.xml; then
     shown=yes
     break
   fi
