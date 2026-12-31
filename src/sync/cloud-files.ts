@@ -12,7 +12,9 @@
 // - `fed` on an entry: the feed added that file and no full listing has shown it yet. Such an entry stays
 //   through full listings until the feed removes it; one that only a listing showed goes with the first full
 //   listing that does not show it.
-// - `gone`: a file the feed reported removed, until a clean full listing no longer shows it.
+// - `gone`: a file the feed reported removed, with when, until a clean full listing an hour later or more no
+//   longer shows it: search that has not shown a new file yet may still show it after it went. That listing
+//   is due an hour after the removal; one that still shows the file starts the hour again.
 // - `lost` and `held`: recomputed by every clean full listing.
 // - `checkAt`: a full listing with no feed from an old cursor after it (on joining, or when the cursor
 //   expired) is checked by another an hour later, and no listing before that hour clears it. Without a feed
@@ -60,7 +62,8 @@ export type CloudFiles = {
   cursor: string | null;
   packets: Record<string, Listed>;
   snaps: Record<string, Snap>;
-  gone: string[];
+  /** Files the feed reported removed, by id: when it did. */
+  gone: Record<string, number>;
   /** Per device, the highest packet applied here that the last clean full listing did not show. */
   lost: Clock;
   /** Packets waiting here that the last clean full listing did not show: lost too, once applied. */
@@ -85,7 +88,7 @@ export type Why = 'base' | 'recovery' | 'retry' | 'newest' | 'before-paying' | '
 export type Read = { id: string; name: string; why: Why };
 export type Result = { packet: Packet } | { snapshot: SyncSnapshot } | 'gone' | 'broken' | 'failed';
 
-export const emptyFiles = (): CloudFiles => ({ cursor: null, packets: {}, snaps: {}, gone: [], lost: {}, held: [], suspect: false, relistAt: 0, relistDelay: 0, total: 0 });
+export const emptyFiles = (): CloudFiles => ({ cursor: null, packets: {}, snaps: {}, gone: {}, lost: {}, held: [], suspect: false, relistAt: 0, relistDelay: 0, total: 0 });
 
 export const covers = (clock: Clock, other: Clock) => Object.entries(other).every(([d, s]) => (clock[d] ?? 0) >= s);
 const raise = (clock: Clock, other: Clock) => Object.entries(other).forEach(([d, s]) => (clock[d] = Math.max(clock[d] ?? 0, s)));
@@ -194,6 +197,10 @@ function owes(files: CloudFiles, clock: Clock): boolean {
   return [...Object.entries(files.lost), ...held].some(([d, s]) => Number(s) > (covered[d] ?? 0));
 }
 
+/** When a full listing is due next: a relist, the check of a listing, or the hour after a removal. */
+const due = (files: CloudFiles) => Math.min(files.suspect ? files.relistAt : Infinity, files.checkAt || Infinity,
+  ...Object.values(files.gone).map((at) => at + CHECK));
+
 /** For the status, the schedule and housekeeping. */
 export function facts(files: CloudFiles, holding: Holding, now: number) {
   const gap = holes(holding.clock, holding.waiting)[0];
@@ -209,7 +216,7 @@ export function facts(files: CloudFiles, holding: Holding, now: number) {
     /** Something to read, list or pay: this device does not hold what the cloud has, or the cloud cannot serve a new device yet. */
     open: files.suspect || owed || unread || recoveries(files.snaps, holding.clock).length > 0,
     /** In ms: 0 when packets wait to be read, the time to the next full listing, or null. */
-    dueIn: unread ? 0 : files.suspect || files.checkAt ? Math.max(0, Math.min(files.suspect ? files.relistAt : Infinity, files.checkAt || Infinity) - now) : null,
+    dueIn: unread ? 0 : due(files) === Infinity ? null : Math.max(0, due(files) - now),
     total: files.total,
     listed: (name: string) => !!files.packets[name],
   };
@@ -225,7 +232,8 @@ export function nextListing(files: CloudFiles, feeds: readonly Feed[], now: numb
   if (listed < 0) {
     // A due time further away than the longest delay comes from a wrong clock: list now.
     const due = old === null || (files.suspect && (now >= files.relistAt || files.relistAt - now > MAX_RELIST)) ||
-      (!!files.checkAt && (now >= files.checkAt || files.checkAt - now > CHECK));
+      (!!files.checkAt && (now >= files.checkAt || files.checkAt - now > CHECK)) ||
+      Object.values(files.gone).some((at) => now >= at + CHECK || at - now > CHECK);
     if (!feeds.length) return { from: due ? null : old };
     // Something was deleted, or the cursor expired: only a full listing tells what the cloud still holds.
     const last = feeds[feeds.length - 1];
@@ -248,7 +256,7 @@ export function startPull(files: CloudFiles, feeds: readonly Feed[], holding: Ho
   // The feed from the old cursor, read after the listing: what was added or removed meanwhile.
   const tail = full ? feeds.slice(at + 1).filter((f) => !f.expired) : [];
   const racy = full && !tail.length && listing.removed.length > 0;
-  const removed = new Set([...files.gone, ...feeds.flatMap((f) => f.removed)]);
+  const removed = new Set([...Object.keys(files.gone), ...feeds.flatMap((f) => f.removed)]);
   const shown = new Set(listing.files.map((f) => f.id));
   const seenIds = new Set<string>();
   const listedFiles = (full ? [listing, ...tail] : feeds.filter((f) => !f.expired)).flatMap((f) => f.files).filter((f) => !seenIds.has(f.id) && seenIds.add(f.id));
@@ -308,8 +316,12 @@ export function startPull(files: CloudFiles, feeds: readonly Feed[], holding: Ho
     total: full ? Math.max(0, ...Object.values(snaps).map((x) => Number(SNAPSHOT.exec(x.name)![1]))) : most,
     /** A full listing with no feed from an old cursor after it: on joining, or when the cursor expired. */
     unchecked: full && !tail.length,
-    // Only a clean full listing that no longer shows a removed file lets it go.
-    gone: [...removed].filter((id) => !(full && !racy) || shown.has(id)).sort(),
+    // Only a clean full listing that no longer shows a removed file lets it go, and only an hour after the
+    // feed reported it: search may not have shown it yet, and show it later.
+    gone: Object.fromEntries([...removed].sort().map((id) => [id, files.gone[id] ?? options.began] as const)
+      .filter(([id, at]) => !(full && !racy) || shown.has(id) || options.began - at < CHECK)
+      // Still shown after an hour, or dated by a wrong clock: the hour starts again.
+      .map(([id, at]) => [id, full && !racy && (options.began - at >= CHECK || at - options.began > CHECK) ? options.began : at] as const)),
     present: full && !racy ? present : null,
     stage: (options.joining ? 'base' : 'recovery') as 'base' | 'recovery' | 'newest' | 'packet' | 'gap' | 'before-paying' | 'done',
     tried: new Set<string>(),
@@ -322,6 +334,8 @@ export function startPull(files: CloudFiles, feeds: readonly Feed[], holding: Ho
     paid: new Set<string>(),
     contents: new Map<string, SyncSnapshot>(),
     cut: false,
+    /** A snapshot or packet read failed for the line: no more snapshot reads, and nothing is paid. */
+    blind: false,
   };
 }
 
@@ -385,6 +399,7 @@ function stageReads(p: Pull): Read[] {
       return next ? [snapshot(next.id, 'base')] : [];
     }
     case 'recovery': {
+      if (p.blind) return [];
       const clock = { ...p.holding.clock };
       if (p.base) raise(clock, p.base.clock);
       const reads = recoveries(p.snaps, clock).filter((id) => untried(id) && !p.snaps[id].failed).map((id) => snapshot(id, 'recovery'));
@@ -392,6 +407,7 @@ function stageReads(p: Pull): Read[] {
       return reads.length || !p.full ? reads : stuck(p.snaps, known(p)).filter(untried).map((id) => snapshot(id, 'retry'));
     }
     case 'newest': {
+      if (p.blind) return [];
       // The newest snapshot, which a new device starts from, holds more than this device has applied: a
       // clean full listing reads it once, so that a device here holds what a new one would.
       if (!p.clean || p.joining) return [];
@@ -407,7 +423,7 @@ function stageReads(p: Pull): Read[] {
       // snapshot of every maker is read, so that what is paid holds all the cloud still has. A device that
       // joins judges what it holds the same way.
       const present = shown(p);
-      if (!present) return [];
+      if (!present || p.blind) return [];
       // What the pull ends up holding, the packets it read included.
       const holds = known(p);
       for (const got of p.got.values()) raise(holds, { [got.device]: got.seq });
@@ -421,13 +437,18 @@ function stageReads(p: Pull): Read[] {
       for (const { id, name } of byNewest(p.snaps)) {
         const maker = makerOf(name);
         const snap = p.snaps[id];
-        if (p.paid.has(maker) || asked.has(maker) || snap.broken || snap.failed) continue;
+        if (p.paid.has(maker) || asked.has(maker) || snap.broken) continue;
         if (!need(id)) p.paid.add(maker);
         // Read in this pull for something else: what it holds is taken in now.
         else if (p.contents.has(id)) p.takes.push(p.contents.get(id)!), p.paid.add(maker);
-        else if (untried(id)) asked.add(maker), reads.push(snapshot(id, 'before-paying'));
-        // A gap asked for it and the read failed: now it is needed, and is read again with the next listing.
-        else if (!snap.clock) p.snaps[id] = { ...snap, failed: true };
+        else if (untried(id) && !snap.failed) asked.add(maker), reads.push(snapshot(id, 'before-paying'));
+        else {
+          // The maker's newest could not be read: an older one may hold less, so the payment waits for it,
+          // and it is read again with the next listing.
+          p.snaps[id] = { ...snap, failed: true };
+          asked.add(maker);
+          p.blind = true;
+        }
       }
       return reads;
     }
@@ -452,7 +473,7 @@ function stageReads(p: Pull): Read[] {
     case 'gap': {
       // Packets still missing may be in other snapshots, whose makers may be gone: newest first. A maker's
       // older snapshots hold no more than its newer one, so the first known of a maker rules out the rest.
-      if (!p.clean || p.cut || p.joining || !gaps(p).length) return [];
+      if (!p.clean || p.blind || p.joining || !gaps(p).length) return [];
       for (const { id, name } of byNewest(p.snaps)) {
         const maker = makerOf(name);
         const snap = p.snaps[id];
@@ -507,10 +528,17 @@ export function done(p: Pull, read: Read, result: Result) {
 }
 
 /** A request failed for want of a connection: what was read stays, the rest waits for the next pull. */
-export function cut(p: Pull) {
-  p.cut = true;
-  // What was read before the packets is taken in all the same.
-  if (p.stage === 'base' || p.stage === 'recovery' || p.stage === 'newest') p.takes = taking(p);
+/**
+ * A request failed for want of a connection. On a packet the reads end there; on a snapshot only the snapshot
+ * reads end, what was read is taken in and the packets are still read. Either way nothing is paid.
+ */
+export function cut(p: Pull, read?: Read) {
+  if (!read || read.why === 'packet') p.cut = true;
+  p.blind = true;
+  if (p.stage === 'base' || p.stage === 'recovery' || p.stage === 'newest') {
+    p.takes = taking(p);
+    p.stage = 'packet';
+  }
 }
 
 /** The files state once the pull is stored: `after` is what storage holds then. */
@@ -531,14 +559,15 @@ export function endPull(p: Pull, after: Holding, now: number): CloudFiles {
   const snaps = keep(p.snaps, after.clock);
   const gap = holes(after.clock, after.waiting)[0];
   // A clean full listing judges a payment only when its pull ran every stage to the end.
-  const unswept = present ? p.stage !== 'done' : !!files.unswept;
+  const unswept = present ? p.stage !== 'done' || p.blind : !!files.unswept;
   // Only a full listing that finds nothing missing clears it.
   const suspect = (files.suspect && !p.full) || p.racy || unswept || (!!gap && !packets[gap]) ||
     Object.values(packets).some((f) => f.failed) || stuck(snaps, after.clock).length > 0;
   let { relistAt, relistDelay } = files;
   if (!suspect) relistAt = relistDelay = 0;
   else if (p.full || !files.suspect) {
-    relistDelay = p.full && files.suspect ? Math.min(MAX_RELIST, Math.max(FIRST_RELIST, relistDelay * 2)) : FIRST_RELIST;
+    // A pull cut short says nothing new: it does not stretch the delay.
+    relistDelay = p.blind ? Math.max(FIRST_RELIST, relistDelay) : p.full && files.suspect ? Math.min(MAX_RELIST, Math.max(FIRST_RELIST, relistDelay * 2)) : FIRST_RELIST;
     relistAt = now + relistDelay;
   }
   // A snapshot may have filled what was missing: the listing that tells is due now.
@@ -554,9 +583,9 @@ export function endPull(p: Pull, after: Holding, now: number): CloudFiles {
 }
 
 /**
- * The snapshot entries worth keeping, per maker: the newest recovery snapshot that is no broken file and no
- * failed read, the newest ordinary one whose clock is known, broken files newer than these, and failed
- * reads still needed. A maker's older snapshots hold no more; a full listing shows them again if needed.
+ * The snapshot entries worth keeping, per maker: the newest recovery snapshot and the newest ordinary one
+ * whose clock is known, recovery snapshots newer than that not read yet, broken files newer than these,
+ * failed reads still needed, and whatever the feed added and search does not show yet. A maker's older snapshots hold no more; a full listing shows them again if needed.
  */
 function keep(snaps: Record<string, Snap>, holds: Clock): Record<string, Snap> {
   const need = needs(snaps, holds);
@@ -571,9 +600,12 @@ function keep(snaps: Record<string, Snap>, holds: Clock): Record<string, Snap> {
       if (need(id)) out[id] = snap;
     } else if (!settled.has(kind)) {
       if (snap.broken) out[id] = snap;
-      else if (RECOVERY.test(name) || snap.clock) (out[id] = snap), settled.add(kind);
+      // A recovery snapshot not read yet is kept to be read; only one whose clock is known rules out older ones,
+      // since what they cover is what the cloud is known to give back.
+      else if (snap.clock) (out[id] = snap), settled.add(kind);
+      else if (RECOVERY.test(name)) out[id] = snap;
     }
-    if (snap.fed && !snap.broken && !snap.failed && (RECOVERY.test(name) || snap.clock)) settled.add(kind);
+    if (snap.fed && snap.clock) settled.add(kind);
   }
   return out;
 }

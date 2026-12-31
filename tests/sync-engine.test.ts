@@ -4168,11 +4168,13 @@ test('the files state stays small however many losses are paid', async () => {
   const a = await device(c, {}, { mine: plain('mine') });
   await a.engine.connect();
   for (let i = 1; i <= 200; i++) {
+    clock.now += 10 * 60_000;
     await edit(a, (s) => s.update('mine', { title: 't' + i }));
     await a.engine.sync();
     await lose(c, (f) => f.name.startsWith('p.'));
     await a.engine.sync();
   }
+  await hours(a, 2);
   const size = a.backend.data.records.get('state')!.length;
   assert.ok(size < 1500, `${size} bytes after 200 losses`);
 });

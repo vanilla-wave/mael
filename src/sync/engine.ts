@@ -902,10 +902,12 @@ export class SyncEngine {
   }
 
   /**
-   * Reads what the pull asks for, every copy of a packet name. A failed request about the connection stops
-   * the packets and is returned, the rest stays listed; for a snapshot it ends the job.
+   * Reads what the pull asks for, every copy of a packet name. A request that fails for the line is returned
+   * after the pull: on a snapshot the snapshot reads end and the packets are still read, on a packet the reads
+   * end and the rest stays listed. A new device that cannot read a snapshot does not join.
    */
   private async readAll(pull: Pull, signal: AbortSignal): Promise<unknown> {
+    let met: unknown;
     for (let reads = nextReads(pull); reads.length; reads = nextReads(pull)) {
       for (const read of reads) {
         let text: string | null;
@@ -917,10 +919,13 @@ export class SyncEngine {
             done(pull, read, 'failed');
             continue;
           }
-          // A new device needs its snapshots; an exchange stores what it read and goes on to upload.
+          // A new device needs its snapshots. An exchange stores what it read: a snapshot that cannot be had
+          // ends the snapshot reads, and the packets are still read; a packet ends the reads.
           if (pull.joining && read.why !== 'packet') throw e;
-          cut(pull);
-          return e;
+          cut(pull, read);
+          met ??= e;
+          if (read.why === 'packet') return met;
+          break;
         }
         if (text === null) {
           done(pull, read, 'gone');
@@ -931,8 +936,9 @@ export class SyncEngine {
         done(pull, read, !parsed.ok ? 'broken' : read.why === 'packet' ? { packet: parsed.value as Packet } : { snapshot: parsed.value as SyncSnapshot });
       }
     }
-    return undefined;
+    return met;
   }
+
 
   /** One pass: the listing and the reads the files state asks for, a batch of packets at most. */
   private async pull(state: State, replica: Replica, outbox: string[], signal: AbortSignal): Promise<Pulled> {
