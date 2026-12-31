@@ -23,7 +23,7 @@ import { Jobs } from './jobs';
 import { CloudError, abortError, untilAborted, type CloudFile, type CloudProvider } from './provider';
 import {
   PACKET, cut, done, emptyFiles, endPull, facts, nextListing, nextReads, packetName, pulled, snapshotName, startPull,
-  storedFiles, tops, wrote, type CloudFiles, type Feed, type Holding, type Pull,
+  tops, wrote, type CloudFiles, type Feed, type Holding, type Pull,
 } from './cloud-files';
 
 /**
@@ -165,8 +165,9 @@ function text(bytes: Uint8Array): string {
 function readState(read: SyncRead): State | null {
   const raw = read.records.find(([key]) => key === STATE)?.[1];
   if (!raw) return null;
-  const state = JSON.parse(raw) as State & Record<string, unknown>;
-  return { ...state, cloud: storedFiles(state) };
+  const state = JSON.parse(raw) as State;
+  // A state from before this version is not read: nothing was released with it, and a device connects again.
+  return state.cloud ? state : null;
 }
 
 const holding = (state: State): Holding => ({ clock: state.clock, waiting: state.waiting });
@@ -880,20 +881,17 @@ export class SyncEngine {
     return text(bytes);
   }
 
-  /** Lists the cloud as the files state says: incremental, full, or both when the feed reports a removal. */
+  /** Lists the cloud as the files state says: a full listing, the feed from a cursor, or both. */
   private async listing(files: CloudFiles, joining: boolean, signal: AbortSignal): Promise<Feed[]> {
     const feeds: Feed[] = [];
     for (let next = nextListing(files, feeds, this.now(), joining); next; next = nextListing(files, feeds, this.now(), joining)) {
-      let from = next.from;
-      let feed;
       try {
-        feed = await this.drain(from, signal);
+        feeds.push({ start: next.from === null, ...(await this.drain(next.from, signal)) });
       } catch (e) {
-        // An expired cursor: everything from the start.
-        if (from === null || !(e instanceof CloudError && e.kind === 'cursor')) throw e;
-        feed = await this.drain((from = null), signal);
+        // An expired cursor: the files state decides what follows.
+        if (next.from === null || !(e instanceof CloudError && e.kind === 'cursor')) throw e;
+        feeds.push({ start: false, files: [], removed: [], cursor: '', expired: true });
       }
-      feeds.push({ start: from === null, ...feed });
     }
     return feeds;
   }
@@ -1075,7 +1073,7 @@ export class SyncEngine {
     // or, when owed, after the backoff of an error about the connection.
     const replica = this.replica!;
     const count = total(replica.applied());
-    const owed = facts(now.cloud, holding(now), time).owes;
+    const owed = facts(now.cloud, holding(now), time).pay;
     const kind = owed ? 'owed' : 'housekeeping';
     if ((owed || count - state.cloud.total >= this.snapshotEvery) && time >= this.snapshotAt[kind]) {
       // What is owed goes in a recovery snapshot: every device reads it, a new device too.

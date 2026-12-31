@@ -9,8 +9,8 @@ export type CloudChanges = { files: CloudFile[]; removed: string[]; cursor: stri
 export type CloudProvider = {
   /**
    * null: from the beginning. Lists existing files, then reports everything changed since the
-   * listing began. A file may be missed only if files were deleted while the listing ran; the
-   * engine heals that. `removed` may name files never reported, even ones that were never sync files.
+   * listing began. A listing may lag in both directions; the feed is complete and in order from its
+   * cursor on. `removed` may name files never reported, even ones that were never sync files.
    */
   changes(cursor: string | null, signal?: AbortSignal): Promise<CloudChanges>;
   read(id: string, signal?: AbortSignal): Promise<Uint8Array>;

@@ -1,14 +1,16 @@
 // The cloud files module alone, against a cloud and devices that are plain clocks: random packets,
-// snapshots and losses; listings that lag behind, show removed files for a while, or are cut short by a
-// removal; reads that fail. Search lags one way at a time, for less than an hour: a removed file stays
-// listed until it is gone for good, and a file just made may be missing from a full listing. Devices join on the way, and
-// some leave for good with their packets only in the cloud. A device that pays a loss after a clean full
-// listing holds what the newest snapshot of every maker listed there holds. The law: once nothing is due and nothing is open on any device, a newcomer
-// driven only by the module holds every packet any device holds. No merge, no storage, no engine.
+// snapshots and losses; reads that fail. Search lags one way at a time, for less than an hour: a removed
+// file stays listed until it is gone for good, and a file just made may be missing from a full listing.
+// Files go while a listing runs and at every point between the listing and the feed, cursors expire, and
+// a pull is cut short at any read: on a packet the rest waits, on a snapshot nothing of the pull is
+// stored. Devices join on the way, and some leave for good with their packets only in the cloud.
+// A device that pays a loss after a clean full listing holds what the newest snapshot of every maker
+// listed there holds. The law: once nothing is due and nothing is open on any device, a newcomer driven
+// only by the module holds every packet any device still here holds. No merge, no storage, no engine.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  done, emptyFiles, endPull, facts, nextListing, nextReads, packetName, pulled, snapshotName, startPull, wrote,
+  cut, done, emptyFiles, endPull, facts, nextListing, nextReads, packetName, pulled, snapshotName, startPull, wrote,
   type CloudFiles, type Feed, type Result,
 } from '../src/sync/cloud-files';
 import type { Clock, Packet, SyncSnapshot } from '../src/sync/merge';
@@ -103,9 +105,23 @@ function readFile(cloud: Cloud, id: string, rnd: () => number): Result {
 function exchange(cloud: Cloud, d: Device, now: number, rnd: () => number, joining = false) {
   cloud.now = now;
   const feeds: Feed[] = [];
-  for (let next = nextListing(d.files, feeds, now, joining); next; next = nextListing(d.files, feeds, now, joining)) feeds.push(drain(cloud, next.from, rnd));
+  for (let next = nextListing(d.files, feeds, now, joining); next; next = nextListing(d.files, feeds, now, joining)) {
+    feeds.push(next.from !== null && rnd() < 0.03 ? { start: false, files: [], removed: [], cursor: '', expired: true } : drain(cloud, next.from, rnd));
+    // Something goes between this drain and the next.
+    if (rnd() < 0.1 && cloud.files.size) remove(cloud, [...cloud.files.keys()][Math.floor(rnd() * cloud.files.size)], rnd() < 0.5);
+  }
   const pull = startPull(d.files, feeds, holdingOf(d), { joining, limit: joining ? Infinity : 50 });
-  for (let reads = nextReads(pull); reads.length; reads = nextReads(pull)) for (const r of reads) done(pull, r, readFile(cloud, r.id, rnd));
+  reading: for (let reads = nextReads(pull); reads.length; reads = nextReads(pull)) {
+    for (const r of reads) {
+      // The connection goes: on a packet the pull is stored as far as it got; on a snapshot it is dropped.
+      if (rnd() < 0.03) {
+        if (r.why !== 'packet') return;
+        cut(pull);
+        break reading;
+      }
+      done(pull, r, readFile(cloud, r.id, rnd));
+    }
+  }
   const got = pulled(pull);
   if (got.base) apply(d, [], [got.base]);
   apply(d, got.packets, got.takes);
@@ -117,7 +133,7 @@ function exchange(cloud: Cloud, d: Device, now: number, rnd: () => number, joini
   }
   const f = facts(d.files, holdingOf(d), now);
   // What is paid holds all the cloud still has: the newest snapshot of every maker the listing showed.
-  if (f.owes && pull.clean) {
+  if (f.pay && pull.clean) {
     const seen = new Set<string>();
     const desc = (a: string, b: string) => (a < b ? 1 : a > b ? -1 : 0);
     const order = Object.entries(pull.snaps).sort(([a, x], [b, y]) => Number(y.name.split('.')[1]) - Number(x.name.split('.')[1]) || desc(x.name, y.name) || desc(a, b));
@@ -129,8 +145,8 @@ function exchange(cloud: Cloud, d: Device, now: number, rnd: () => number, joini
       assert.ok(snap.clock && Object.entries(snap.clock).every(([k, n]) => (d.clock[k] ?? 0) >= n), `${d.id} pays without what ${snap.name} holds`);
     }
   }
-  if (f.owes || rnd() < 0.05) {
-    const file = create(cloud, snapshotName(f.owes, d.clock, d.id), { snapshot: snapshot(d.clock) });
+  if (f.pay || (!f.owes && rnd() < 0.05)) {
+    const file = create(cloud, snapshotName(f.pay, d.clock, d.id), { snapshot: snapshot(d.clock) });
     d.files = wrote(d.files, file, { ...d.clock });
   }
 }
@@ -198,8 +214,10 @@ function simulate(seed: number) {
       return;
     }
     now += 5 * 3600_000;
+    // Quiet: a whole round in which nothing changed in the cloud, and nothing is due or open anywhere.
+    const before = cloud.log.length;
     for (const d of present) exchange(cloud, d, now, () => 0.5);
-    if (present.every((d) => quiet(d, now))) break;
+    if (cloud.log.length === before && present.every((d) => quiet(d, now))) break;
   }
   const newcomer: Device = { id: 'N', files: emptyFiles(), clock: {}, waiting: [], outbox: [], away: false };
   exchange(cloud, newcomer, now, () => 0.5, true);
