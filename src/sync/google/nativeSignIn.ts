@@ -25,8 +25,11 @@ export type NativeGrant = { token: string; scopes: string[]; login: string | nul
 
 /** What a platform gives. Rejections carry a NativeCode in `code`. */
 export type NativeGoogle = {
-  /** Asks the user for Drive access with any account on the phone. Null when the user closed the window. */
-  authorize(): Promise<NativeGrant | null>;
+  /**
+   * Asks the user for Drive access with any account on the phone. Null when the user closed the
+   * window, or when `wanted` says no right before a window would open.
+   */
+  authorize(wanted: () => boolean): Promise<NativeGrant | null>;
   /** A current access token for `login`, renewed when needed. Never opens a window. */
   token(login: string): Promise<string>;
   /** Forgets a token Google refused, so the next `token` asks for a new one. */
@@ -123,11 +126,28 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
     }
   }
 
-  /** The account `value` belongs to. Null when Drive refuses the token itself (401): expired or revoked early. */
+  /** Drops a token Drive refused, here and in the native cache, so the next `token` renews it. */
+  async function refuse(value: string) {
+    if (checked?.value === value) checked = null;
+    await layer!.clearToken(value).catch(() => {});
+  }
+
+  /** Every request with a token goes through here: a 401 drops that token everywhere, whoever sent it. */
+  async function sendWith(value: string, url: string, init: RequestInit): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set('Authorization', 'Bearer ' + value);
+    // React Native's networking drops Authorization on a redirect to another host (OkHttp) or
+    // on any redirect (iOS, which rebuilds the headers from cookies).
+    const response = await send(url, { ...init, headers });
+    if (response.status === 401) await refuse(value);
+    return response;
+  }
+
+  /** The account `value` belongs to. Null when Drive refuses the token itself (401): it is dropped. */
   async function whoIs(value: string, signal?: AbortSignal | null): Promise<GoogleAccount | null> {
     let response: Response;
     try {
-      response = await send(ABOUT, { headers: { Authorization: 'Bearer ' + value }, signal });
+      response = await sendWith(value, ABOUT, { signal });
     } catch {
       if (signal?.aborted) throw abortError();
       throw new CloudError('offline', 'Google Drive is unreachable');
@@ -147,21 +167,12 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
     return { id, email };
   }
 
-  /** Drops a token Drive refused, here and in the native cache, so the next `token` renews it. */
-  async function refuse(value: string) {
-    if (checked?.value === value) checked = null;
-    await layer!.clearToken(value).catch(() => {});
-  }
-
   /** A token for `account`, confirmed by about.get when it is new. Null when Drive refused it; it is dropped. */
   async function tokenFor(account: Remembered, signal?: AbortSignal | null): Promise<string | null> {
     const value = await native(() => layer!.token(account.login));
     if (checked?.value !== value || checked.account !== account.id) {
       const owner = await whoIs(value, signal);
-      if (!owner) {
-        await refuse(value);
-        return null;
-      }
+      if (!owner) return null;
       if (owner.id !== account.id) throw new CloudError('auth', 'Google answered for another account');
       // Signed out or switched while waiting: this token belongs to nobody now.
       if (stored()?.id !== account.id) throw new CloudError('auth', 'Sign in to Google again');
@@ -183,17 +194,39 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
       if (signal?.aborted) throw abortError();
       const mine = ++generation;
       const stale = () => mine !== generation;
-      const grant = await untilAborted(native(() => layer.authorize()), signal);
+      const wanted = () => !stale() && !signal?.aborted;
+      // On iOS a grant is also a GoogleSignIn session, saved in the Keychain before mael sees it.
+      // One mael does not keep is dropped, through the same queue, unless a newer sign-in or a
+      // sign-out came meanwhile: they own the session now. GoogleSignIn holds one session, so an
+      // account connected before then needs a new sign-in too. On Android there is no session.
+      const drop = () => {
+        if (!stale()) void layer.signOut().catch(() => {});
+      };
+      const authorizing = native(() => layer.authorize(wanted));
+      let grant: NativeGrant | null;
+      try {
+        grant = await untilAborted(authorizing, signal);
+      } catch (error) {
+        // Aborted with the window open: an answer that still comes is not kept.
+        authorizing.then((late) => late && drop(), () => {});
+        throw error;
+      }
       if (!grant || stale()) throw abortError();
-      // Granular consent lets the user untick Drive; without it there is nothing to connect.
-      if (!grant.scopes.includes(DRIVE_SCOPE)) throw new CloudError('auth', 'Google Drive access was not granted');
-      const account = await untilAborted(whoIs(grant.token, signal), signal);
-      // A sign-out or a newer sign-in came first; this answer belongs to nobody now.
-      if (stale()) throw abortError();
-      if (!account) throw new CloudError('auth', 'Google refused the new sign-in');
-      remember({ ...account, login: grant.login || account.email });
-      checked = { value: grant.token, account: account.id };
-      return account;
+      try {
+        // Granular consent lets the user untick Drive; without it there is nothing to connect.
+        if (!grant.scopes.includes(DRIVE_SCOPE)) throw new CloudError('auth', 'Google Drive access was not granted');
+        const account = await untilAborted(whoIs(grant.token, signal), signal);
+        // A sign-out or a newer sign-in came first; this answer belongs to nobody now.
+        if (stale()) throw abortError();
+        // Drive refused the new token; it is dropped, so the next sign-in gets a fresh one.
+        if (!account) throw new CloudError('auth', 'Google refused the new sign-in');
+        remember({ ...account, login: grant.login || account.email });
+        checked = { value: grant.token, account: account.id };
+        return account;
+      } catch (error) {
+        drop();
+        throw error;
+      }
     },
 
     async signOut() {
@@ -203,13 +236,18 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
       // This device only: revoking would cut off the user's other devices of the same project.
       remember(null);
       if (!layer) return;
-      await layer.signOut().catch(() => {});
-      if (last) await layer.clearToken(last).catch(() => {});
+      // Forgotten above, at once. The native side follows in its own order and is not waited for:
+      // on iOS it queues behind any open GoogleSignIn call, which may be a window nobody answers.
+      void layer
+        .signOut()
+        .catch(() => {})
+        .then(() => (last ? layer.clearToken(last) : undefined))
+        .catch(() => {});
     },
 
     async fetch(url, init) {
-      // Not `new URL`: React Native's own approximates parsing and adds a slash to the path. With the
-      // first slash right after the host, the host can only be www.googleapis.com.
+      // A prefix check, not a parser: with the first slash right after the host, the host can only be
+      // www.googleapis.com, and the URL is sent exactly as given.
       if (typeof url !== 'string' || !url.startsWith(API_ORIGIN + '/')) throw new CloudError('other', 'Not a Google API address');
       const account = stored();
       if (!account) throw new CloudError('auth', 'Sign in to Google again');
@@ -221,14 +259,9 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
           if (attempt > 0) throw new CloudError('auth', 'Sign in to Google again');
           continue;
         }
-        const headers = new Headers(init?.headers);
-        headers.set('Authorization', 'Bearer ' + value);
-        // React Native's networking drops Authorization on a redirect to another host (OkHttp) or
-        // on any redirect (iOS, which rebuilds the headers from cookies).
-        const response = await send(url, { ...init, headers });
+        // Expired or revoked early: sendWith dropped it; renew once. A 401 was never carried out.
+        const response = await sendWith(value, url, init ?? {});
         if (response.status !== 401 || attempt > 0) return response;
-        // Expired or revoked early: drop it everywhere and renew once. A 401 was never carried out.
-        await refuse(value);
       }
     },
   };
@@ -259,10 +292,12 @@ function grantOf(value: unknown): NativeGrant {
 
 export function androidGoogle(module: GoogleAuthModule): NativeGoogle {
   return {
-    authorize: async () => grantOf(await module.authorize(DRIVE_SCOPE)),
+    authorize: async (wanted) => (wanted() ? grantOf(await module.authorize(DRIVE_SCOPE)) : null),
     token: async (login) => grantOf(await module.token(DRIVE_SCOPE, login)).token,
     clearToken: (token) => module.clearToken(token),
-    // Play services keep only the grant, which stays, and the cached token, cleared by the caller.
+    // Play services keep the grant, which stays, and their own short-lived token cache. Sign-out
+    // drops the token mael last checked; one it never held after a restart stays there until it
+    // expires. Nothing asks for it once the account is forgotten, and a new sign-in is checked.
     signOut: async () => {},
   };
 }
@@ -285,6 +320,16 @@ function nitroFailure(error: unknown, renewing: boolean): unknown {
   return { code: 'failed' };
 }
 
+// GoogleSignIn is one per process and keeps one pending operation: a second call replaces the first
+// one's completion, which then never settles (GIDSignIn.m, `_currentOptions`). So every call into
+// it, from any instance, waits for the one before, a sign-out after a sign-in included.
+let googleSignInTail: Promise<unknown> = Promise.resolve();
+function inGoogleSignInQueue<T>(run: () => Promise<T>): Promise<T> {
+  const result = googleSignInTail.then(run);
+  googleSignInTail = result.catch(() => {});
+  return result;
+}
+
 /**
  * iOS only: on Android nitro's signIn opens Credential Manager and its getTokens may show consent.
  * `load` is called on first use, never before, so a build without a client id never touches it.
@@ -300,24 +345,19 @@ export function iosGoogle(load: () => Promise<NitroSignIn>, ids: { ios: string; 
     }
     return nitro;
   };
-  // GoogleSignIn keeps one pending operation: a second call replaces the first one's completion,
-  // which then never settles (GIDSignIn.m, `_currentOptions`). So every call into it waits for the
-  // one before, a sign-out after a sign-in included.
-  let tail: Promise<unknown> = Promise.resolve();
-  const call = <T>(renewing: boolean, run: (nitro: NitroSignIn) => Promise<T>): Promise<T> => {
-    const result = tail.then(async () => {
+  const call = <T>(renewing: boolean, run: (nitro: NitroSignIn) => Promise<T>): Promise<T> =>
+    inGoogleSignInQueue(async () => {
       try {
         return await run(await ready());
       } catch (error) {
         throw nitroFailure(error, renewing);
       }
     });
-    tail = result.catch(() => {});
-    return result;
-  };
   return {
-    authorize: () =>
+    authorize: (wanted) =>
       call(false, async (nitro) => {
+        // Waited behind another call: the caller may have given up meanwhile; then no window.
+        if (!wanted()) return null;
         const response = await nitro.presentExplicitSignIn();
         if (response.type === 'cancelled') return null;
         if (response.type !== 'success' || !response.data) throw { code: 'failed' };

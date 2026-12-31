@@ -44,6 +44,8 @@ test('native sign-in libraries are pinned, and nitro is left out of Android', ()
   assert.equal(pkg.dependencies['react-native-nitro-google-signin'], '2.4.0');
   assert.equal(pkg.dependencies['react-native-nitro-modules'], '0.37.2');
   assert.deepEqual(pkg.expo.autolinking.android.exclude, ['react-native-nitro-google-signin', 'react-native-nitro-modules']);
+  // nativeSignIn.ts relies on GoogleSignIn's one pending operation and AppAuth's error text.
+  assert.deepEqual((appConfig as any).GOOGLE_SIGN_IN_PODS, { GoogleSignIn: '10.1.0', AppAuth: '3.0.0' });
   const gradle = read('modules/mael-google-auth/android/build.gradle');
   assert.match(gradle, /play-services-auth:\d+\.\d+\.\d+"/);
 });

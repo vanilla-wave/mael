@@ -4,7 +4,7 @@
 // https://developer.android.com/identity/authorization
 // https://developers.google.com/identity/sign-in/ios/reference
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import { CloudError } from '../src/sync/provider';
 import { DRIVE_SCOPE } from '../src/sync/google/drive';
 import {
@@ -33,9 +33,12 @@ class FakeDrive {
   narrow = new Set<string>();
   offline = false;
   refuseAll = false;
+  /** While set, requests wait for it, as a slow network would. */
+  hold: Promise<void> | null = null;
   sent: { url: string; authorization: string | null; body?: BodyInit | null }[] = [];
 
   fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    if (this.hold) await this.hold;
     const url = String(input);
     const authorization = new Headers(init?.headers).get('authorization');
     this.sent.push({ url, authorization, body: init?.body });
@@ -275,6 +278,9 @@ test('a refused token is dropped and renewed once', async () => {
   const before = env.drive.sent.length;
   await assert.rejects(env.signIn.fetch(FILES), isKind('auth'));
   assert.equal(env.drive.sent.length - before, 2);
+  // The last refused token is dropped too, so the next request starts with a fresh one.
+  const lastRefused = env.drive.sent.at(-1)!.authorization!.replace('Bearer ', '');
+  assert.ok(env.play.cleared.includes(lastRefused));
 });
 
 test('after a restart, a cached token Drive refuses at about.get is dropped and renewed once', async () => {
@@ -356,6 +362,14 @@ test('closing the window or aborting is an AbortError and connects nothing', asy
   await assert.rejects(env.signIn.signIn(AbortSignal.abort()), isAbort);
 });
 
+test('a new grant Drive refuses at sign-in is dropped, so the next sign-in gets a fresh token', async () => {
+  const env = android();
+  env.drive.revoked.add(`ya29.${ALICE.id}-1`);
+  await assert.rejects(connect(env, ALICE), isKind('auth'));
+  assert.deepEqual(env.play.cleared, [`ya29.${ALICE.id}-1`]);
+  assert.equal(await env.signIn.account(), null);
+});
+
 test('partial consent is auth and connects nothing', async () => {
   const env = android();
   await assert.rejects(connect(env, ALICE, ['openid', 'email']), isKind('auth'));
@@ -377,6 +391,8 @@ test('signing out forgets locally, never revokes, and the next sign-in may pick 
   await env.signIn.signOut();
   assert.equal(await env.signIn.account(), null);
   assert.equal(env.storage.map.size, 0);
+  // The native side follows sign-out without being waited for.
+  await tick();
   assert.deepEqual(env.play.cleared, [token]);
   assert.equal(env.play.revocations, 0);
   const before = env.drive.sent.length;
@@ -435,8 +451,17 @@ class FakeNitro implements NitroSignIn {
     });
   };
   choose(choice: { account: typeof ALICE; scopes?: string[] } | 'cancel') {
-    this.answer!(choice);
+    const answer = this.answer!;
+    this.answer = null;
+    answer(choice);
   }
+  /** After each test: GoogleSignIn's queue is one per process, so nothing may stay open in it. */
+  close() {
+    if (this.answer) this.choose('cancel');
+    this.hold = null;
+    this.release?.();
+  }
+  release: (() => void) | null = null;
   restores = 0;
   /** GIDSignIn's `_currentOptions`: a second operation replaces the first one's completion. */
   private pending: ((value: any) => void) | null = null;
@@ -460,7 +485,10 @@ class FakeNitro implements NitroSignIn {
     });
   };
   getCurrentUser = (): any => (this.current && this.keychain ? this.success(this.keychain.account, this.keychain.scopes).data : null);
+  /** While set, token requests wait for it, as a slow refresh would. */
+  hold: Promise<void> | null = null;
   getTokens = async () => {
+    if (this.hold) await this.hold;
     if (!this.current) throw Object.assign(new Error('No signed-in Google user.'), { code: 'SIGN_IN_REQUIRED' });
     if (this.refresh === 'offline') throw Object.assign(new Error('The Internet connection appears to be offline.'), { code: 'ONE_TAP_START_FAILED' });
     if (this.refresh === 'revoked') {
@@ -477,9 +505,15 @@ class FakeNitro implements NitroSignIn {
   revokeAccess = async () => void this.revocations++;
 }
 
+const nitros: FakeNitro[] = [];
+afterEach(() => {
+  for (const nitro of nitros.splice(0)) nitro.close();
+});
+
 function ios() {
   const drive = new FakeDrive();
   const nitro = new FakeNitro(drive);
+  nitros.push(nitro);
   const storage = new MemoryStorage();
   const make = () => nativeGoogleSignIn({ native: iosGoogle(async () => nitro, { ios: 'ios-1.apps.googleusercontent.com', web: '' }), storage, fetch: drive.fetch });
   return { drive, nitro, storage, make, signIn: make() };
@@ -518,10 +552,148 @@ test('iOS: requests at once after a restart restore the session once and all set
   env.nitro.choose({ account: ALICE });
   await signing;
   env.nitro.current = null;
-  const restarted = env.make();
-  const responses = await Promise.all([restarted.fetch(FILES), restarted.fetch(FILES), restarted.fetch(FILES)]);
-  assert.deepEqual(responses.map((r) => r.status), [200, 200, 200]);
+  // Two instances over the one GoogleSignIn of the process.
+  const [a, b] = [env.make(), env.make()];
+  const responses = await Promise.all([a.fetch(FILES), b.fetch(FILES), a.fetch(FILES), b.fetch(FILES)]);
+  assert.deepEqual(responses.map((r) => r.status), [200, 200, 200, 200]);
   assert.equal(env.nitro.restores, 1);
+});
+
+test('iOS: a sign-in waiting behind another call opens no window once aborted, signed out or replaced', { timeout: 2000 }, async () => {
+  const env = ios();
+  env.storage.setItem('mael:google-account', JSON.stringify({ ...ALICE, login: ALICE.email }));
+  env.nitro.keychain = { account: ALICE, scopes: [DRIVE_SCOPE] };
+  const busy = () => {
+    let release!: () => void;
+    env.nitro.hold = new Promise<void>((resolve) => (release = env.nitro.release = resolve));
+    const request = env.signIn.fetch(FILES);
+    return async () => {
+      env.nitro.hold = null;
+      release();
+      // Signed out meanwhile, the waiting request is 'auth'; only its order matters here.
+      await request.catch(() => {});
+    };
+  };
+
+  let free = busy();
+  const controller = new AbortController();
+  const aborted = env.signIn.signIn(controller.signal);
+  controller.abort();
+  await assert.rejects(aborted, isAbort);
+  await free();
+  await tick();
+  assert.equal(env.nitro.windows, 0);
+
+  free = busy();
+  const signedOut = env.signIn.signIn().catch((e) => e);
+  await env.signIn.signOut();
+  await free();
+  assert.ok(isAbort(await signedOut));
+  assert.equal(env.nitro.windows, 0);
+
+  env.storage.setItem('mael:google-account', JSON.stringify({ ...ALICE, login: ALICE.email }));
+  env.nitro.keychain = { account: ALICE, scopes: [DRIVE_SCOPE] };
+  free = busy();
+  const replaced = env.signIn.signIn().catch((e) => e);
+  const newer = env.signIn.signIn();
+  await free();
+  assert.ok(isAbort(await replaced));
+  await tick();
+  assert.equal(env.nitro.windows, 1);
+  env.nitro.choose({ account: BOB });
+  assert.deepEqual(await newer, BOB);
+});
+
+async function iosConnected(account = ALICE) {
+  const env = ios();
+  const signing = env.signIn.signIn();
+  await tick();
+  env.nitro.choose({ account });
+  await signing;
+  return env;
+}
+
+test('iOS: a switch mael rejects leaves no session behind; the account before needs a new sign-in', { timeout: 2000 }, async () => {
+  // Drive unticked for Bob while Alice is connected.
+  const env = await iosConnected(ALICE);
+  const unticked = env.signIn.signIn();
+  await tick();
+  env.nitro.choose({ account: BOB, scopes: ['openid', 'email', 'profile'] });
+  await assert.rejects(unticked, isKind('auth'));
+  await tick();
+  assert.equal(env.nitro.keychain, null);
+  assert.deepEqual(await env.signIn.account(), ALICE);
+  await assert.rejects(env.signIn.fetch(FILES), isKind('auth'));
+  assert.equal(env.nitro.windows, 2);
+
+  // about.get fails for a first sign-in.
+  const fresh = ios();
+  fresh.drive.offline = true;
+  const offline = fresh.signIn.signIn();
+  await tick();
+  fresh.nitro.choose({ account: BOB });
+  await assert.rejects(offline, isKind('offline'));
+  await tick();
+  assert.equal(fresh.nitro.keychain, null);
+  assert.equal(await fresh.signIn.account(), null);
+});
+
+test('iOS: an aborted sign-in whose window still answers keeps no session', { timeout: 2000 }, async () => {
+  const env = ios();
+  const controller = new AbortController();
+  const signing = env.signIn.signIn(controller.signal);
+  await tick();
+  controller.abort();
+  await assert.rejects(signing, isAbort);
+  env.nitro.choose({ account: ALICE });
+  await tick();
+  await tick();
+  assert.equal(env.nitro.keychain, null);
+  assert.equal(await env.signIn.account(), null);
+});
+
+test('iOS: an older sign-in that fails after a newer one connected leaves the newer session', { timeout: 2000 }, async () => {
+  const env = ios();
+  let release!: () => void;
+  env.drive.hold = new Promise<void>((resolve) => (release = resolve));
+  const older = env.signIn.signIn().catch((e) => e);
+  await tick();
+  env.nitro.choose({ account: ALICE });
+  await tick();
+  const newer = env.signIn.signIn();
+  await tick();
+  env.nitro.choose({ account: BOB });
+  await tick();
+  // Both wait for about.get; Drive refuses the older one's token.
+  const [aliceToken] = env.drive.tokens();
+  env.drive.revoked.add(aliceToken);
+  env.drive.hold = null;
+  release();
+  assert.ok(isAbort(await older));
+  assert.deepEqual(await newer, BOB);
+  await tick();
+  assert.equal(env.nitro.keychain?.account, BOB);
+  assert.deepEqual(await env.signIn.account(), BOB);
+});
+
+test('iOS: sign-out forgets at once and does not hang behind a window nobody answers', { timeout: 2000 }, async () => {
+  const env = ios();
+  const signing = env.signIn.signIn();
+  await tick();
+  env.nitro.choose({ account: ALICE });
+  await signing;
+  const open = env.signIn.signIn();
+  await tick();
+  assert.equal(env.nitro.windows, 2);
+  // The window stays open; sign-out still returns and the account is gone.
+  await env.signIn.signOut();
+  assert.equal(await env.signIn.account(), null);
+  await assert.rejects(env.signIn.fetch(FILES), isKind('auth'));
+  // Once the window closes, the queued native sign-out runs after it.
+  env.nitro.choose({ account: ALICE });
+  await assert.rejects(open, isAbort);
+  await tick();
+  assert.equal(env.nitro.keychain, null);
 });
 
 test('iOS: cancel is AbortError, partial consent is auth, sign-out never revokes', async () => {
@@ -542,6 +714,7 @@ test('iOS: cancel is AbortError, partial consent is auth, sign-out never revokes
   env.nitro.choose({ account: ALICE });
   await signing;
   await env.signIn.signOut();
+  await tick();
   assert.equal(env.nitro.keychain, null);
   assert.equal(env.nitro.revocations, 0);
   await assert.rejects(env.signIn.fetch(FILES), isKind('auth'));

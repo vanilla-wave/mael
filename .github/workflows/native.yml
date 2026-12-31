@@ -114,6 +114,8 @@ jobs:
           app=build/ios/Build/Products/Release-iphonesimulator/mael.app
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = app.listy.notes
           grep -q NitroGoogleSignin ios/Podfile.lock
+          grep -q 'GoogleSignIn (10.1.0)' ios/Podfile.lock
+          grep -q 'AppAuth (3.0.0)' ios/Podfile.lock
           (cd "$(dirname "$app")" && zip -qry "$GITHUB_WORKSPACE/mael-ios-simulator.zip" mael.app)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -8,6 +8,11 @@ const GOOGLE_SIGN_IN = 'react-native-nitro-google-signin';
 // GoogleSignIn for iOS pulls AppCheckCore, GoogleUtilities and RecaptchaInterop, which need modular
 // headers with Expo's static pods. The library's plugin adds these lines under this tag, but only
 // together with a client id; nitro is linked in every iOS build, so they are added here too.
+// nitro asks for GoogleSignIn ~> 10.0 and there is no Podfile.lock in the repository, so the two pods
+// nativeSignIn.ts relies on are pinned: GoogleSignIn (one pending operation at a time) and AppAuth
+// (invalid_grant in its error text). Raise them together with a native build and a look at both.
+const GOOGLE_SIGN_IN_PODS = { GoogleSignIn: '10.1.0', AppAuth: '3.0.0' };
+
 const withGooglePods = (config) =>
   withPodfile(config, (config) => {
     const result = mergeContents({
@@ -17,6 +22,7 @@ const withGooglePods = (config) =>
         "  pod 'AppCheckCore', :modular_headers => true",
         "  pod 'GoogleUtilities', :modular_headers => true",
         "  pod 'RecaptchaInterop', :modular_headers => true",
+        ...Object.entries(GOOGLE_SIGN_IN_PODS).map(([pod, version]) => `  pod '${pod}', '${version}'`),
       ].join('\n'),
       anchor: /use_native_modules/,
       offset: 0,
@@ -33,9 +39,9 @@ function reversedClientId(clientId) {
   return `com.googleusercontent.apps.${match[1]}`;
 }
 
-module.exports = ({ config }) => {
+module.exports = Object.assign(({ config }) => {
   const iosClientId = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID;
   const plugins = [...(config.plugins ?? []), withGooglePods];
   if (iosClientId) plugins.push([GOOGLE_SIGN_IN, { iosUrlScheme: reversedClientId(iosClientId) }]);
   return { ...config, plugins };
-};
+}, { GOOGLE_SIGN_IN_PODS });
