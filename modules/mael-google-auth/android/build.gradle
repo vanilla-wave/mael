@@ -1,0 +1,20 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'app.listy.notes'
+version = '1.0.0'
+
+android {
+  namespace "expo.modules.maelgoogleauth"
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+  }
+}
+
+dependencies {
+  // AuthorizationClient and AuthorizationRequest.Prompt.SELECT_ACCOUNT.
+  implementation "com.google.android.gms:play-services-auth:22.0.0"
+}

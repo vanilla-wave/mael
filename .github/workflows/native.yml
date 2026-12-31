@@ -1,0 +1,124 @@
+name: Native builds
+
+# Started by hand. Builds without client ids, secrets or signing: an Android debug APK, started
+# once on an emulator without Google Play services, and an iOS simulator app.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  EXPO_NO_TELEMETRY: '1'
+  CI: '1'
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: mael-linux
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - run: npm ci --no-audit --no-fund
+      - run: npx expo prebuild --platform android --no-install
+      - name: Build the debug APK
+        working-directory: android
+        run: ./gradlew :app:assembleDebug -PreactNativeArchitectures=x86_64,arm64-v8a
+      - name: Check the package, backup and permissions
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          aapt2="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/aapt2"
+          "$aapt2" dump permissions "$apk"
+          "$aapt2" dump xmltree --file AndroidManifest.xml "$apk" > manifest.txt
+          grep -q 'package="app.listy.notes"' manifest.txt
+          grep -E 'android:allowBackup.*=false' manifest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mael-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 5
+      - name: Start Metro for the debug build
+        run: |
+          nohup npx expo start --port 8081 > metro.log 2>&1 &
+          for _ in $(seq 1 60); do curl -sf http://127.0.0.1:8081/status && break; sleep 2; done
+      - name: Allow the emulator to use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Open the app on an emulator without Google Play services
+        timeout-minutes: 20
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          disable-animations: true
+          script: bash scripts/android-smoke.sh android/app/build/outputs/apk/debug/app-debug.apk
+      - if: always()
+        run: tail -n 40 metro.log || true
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mael-android-smoke
+          path: |
+            screen.png
+            screen.xml
+            logcat.txt
+            metro.log
+          retention-days: 5
+          if-no-files-found: ignore
+
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+    concurrency:
+      group: mael-macos
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx expo prebuild --platform ios
+      - name: Build the simulator app
+        run: |
+          xcodebuild -workspace ios/mael.xcworkspace -scheme mael -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/ios CODE_SIGNING_ALLOWED=NO build | tail -n 60
+          exit "${PIPESTATUS[0]}"
+      - name: Check the bundle id and the linked sign-in
+        run: |
+          app=build/ios/Build/Products/Release-iphonesimulator/mael.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = app.listy.notes
+          grep -q NitroGoogleSignin ios/Podfile.lock
+          grep -q 'GoogleSignIn (10.1.0)' ios/Podfile.lock
+          grep -q 'AppAuth (3.0.0)' ios/Podfile.lock
+          (cd "$(dirname "$app")" && zip -qry "$GITHUB_WORKSPACE/mael-ios-simulator.zip" mael.app)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mael-ios-simulator
+          path: mael-ios-simulator.zip
+          retention-days: 5
