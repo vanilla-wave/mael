@@ -2536,11 +2536,51 @@ test('a retryAfter recorded just before a request goes out holds that request', 
   engine.stop();
   await first;
   await spin();
-  // The answer nobody waits for any more brings a retryAfter; a request asked for at once is held.
+  // The answer nobody waits for any more brings a retryAfter; a request asked for just before or just
+  // after it arrives is held.
+  for (const before of [true, false]) {
+    n = 1;
+    const second = before ? engine.preview() : null;
+    fail(new CloudError('rate', '429', 60));
+    await assert.rejects(second ?? engine.preview(), (e: unknown) => e instanceof CloudError && e.kind === 'rate');
+    assert.equal(n, 1, `no request before retryAt (asked ${before ? 'before' : 'after'})`);
+    engine.stop();
+    await advance(61_000);
+    // A new request that hangs, then is let go, for the next round.
+    const again = engine.preview().catch(() => {});
+    n = 0;
+    await spin();
+    engine.stop();
+    await again;
+    await spin();
+  }
+});
+
+test('two engines on one provider: a 429 that arrives as the other asks holds the other', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  a.engine.stop();
+  let fail = (_: unknown) => {};
+  let n = 0;
+  const provider: CloudProvider = {
+    ...c.provider,
+    changes: (cursor, signal) => {
+      n++;
+      if (n === 1) return new Promise((_, reject) => (fail = reject));
+      return c.provider.changes(cursor, signal);
+    },
+  };
+  const [one, two] = [engineFor(a.backend, provider), engineFor(a.backend, provider)];
+  const first = one.preview().catch(() => {});
+  await spin();
+  const second = two.preview();
   fail(new CloudError('rate', '429', 60));
-  await assert.rejects(engine.preview(), (e: unknown) => e instanceof CloudError && e.kind === 'rate');
+  await assert.rejects(second, (e: unknown) => e instanceof CloudError && e.kind === 'rate');
+  await first;
   assert.equal(n, 1, 'no request before retryAt');
-  engine.stop();
+  one.stop();
+  two.stop();
 });
 
 test('two engines without locks, a cursor new on every check: idle, they do not wake each other', async () => {
@@ -2705,6 +2745,87 @@ test('after a pull thrown away, "synced" waits for an exchange that stores one',
   one.stop();
   two.stop();
   x.engine.stop();
+});
+
+test('a waiting tab whose pull saw a packet is synced once the tab with the lock has stored it', async () => {
+  live.clear();
+  const c = cloud();
+  const locks = webLocks();
+  const [a, x] = [await device(c, { locks }), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  await edit(x, (s) => s.update('weekly', { title: 'Оттуда' }));
+  await x.engine.sync();
+  // a's pull sees x's packet; a stops while reading it, and another tab takes the lock.
+  let go = () => {};
+  c.fault((k) => (k.op === 'read' ? new Promise<void>((r) => (go = r)) : undefined));
+  const syncing = a.engine.sync();
+  await spin();
+  a.engine.stop();
+  await syncing;
+  const b = engineFor(a.backend, { ...c.provider }, { locks });
+  b.start();
+  await spin();
+  a.engine.start();
+  go();
+  await b.sync();
+  assert.equal(noteOf(a, 'weekly')?.title, 'Оттуда');
+  // b's commit is announced to a.
+  a.engine.start();
+  await spin();
+  assert.equal(a.engine['held'], false);
+  assert.equal(a.engine.status().state, 'synced');
+  a.engine.stop();
+  b.stop();
+  x.engine.stop();
+});
+
+test('after another engine committed during the upload, the next exchange follows what storage holds now', async () => {
+  live.clear();
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  await settle(c, [a]);
+  await edit(a, (s) => s.update('travel', { title: 'Отсюда' }));
+  let go = () => {};
+  c.fault((k) => (k.op === 'create' ? new Promise<void>((r) => (go = r)) : undefined));
+  const syncing = a.engine.sync();
+  await spin();
+  // Meanwhile another engine stores that a full listing is owed in 5 seconds.
+  const read = await a.backend.readSync();
+  const state = JSON.parse(read.records.find(([k]) => k === 'state')![1]);
+  await a.backend.commitSync({
+    revision: read.revision, syncRevision: read.syncRevision, nextRevision: 'other',
+    putRecords: [['state', JSON.stringify({ ...state, gen: 'other', suspect: true, relistAt: clock.now + 5000, relistDelay: 5000 })]],
+  });
+  go();
+  await syncing;
+  assert.ok(a.engine['due'] - clock.now <= 5000, `next exchange in ${a.engine['due'] - clock.now} ms`);
+  a.engine.stop();
+});
+
+test('a lock lost while held drops its timer: the next step asks for it again soon', async () => {
+  live.clear();
+  const c = cloud();
+  let lose = () => {};
+  // A lock that is granted, and later taken away (as with steal).
+  const locks = {
+    request: (_name: string, _options: unknown, run: (lock: object | null) => Promise<unknown>) => new Promise((resolve, reject) => {
+      lose = () => reject(new Error('Lock stolen'));
+      setImmediate(() => void run({}).then(resolve));
+    }),
+  } as unknown as LockManager;
+  const a = await device(c, { locks });
+  await a.engine.connect();
+  await spin();
+  assert.ok(a.engine['held']);
+  assert.ok(a.engine['due'] - clock.now > 2000, 'the usual interval');
+  lose();
+  await spin();
+  assert.equal(a.engine['held'], false);
+  assert.ok(a.engine['timer'] !== undefined && a.engine['due'] - clock.now <= 2000, 'asked for again within the first backoff');
+  a.engine.stop();
 });
 
 test('stopped while a commit runs, a job changes nothing more and calls no cloud', async () => {

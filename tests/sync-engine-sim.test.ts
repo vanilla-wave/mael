@@ -368,13 +368,17 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         const ok = only.engine['dirty'] ? shown > 0 && shown <= expected + 1 : shown === expected;
         if (!ok) problems.push(`${when}: unsent ${shown}, storage ${expected}`);
       }
+      // A tab that says synced (holding the lock or not) has applied every packet its pulls brought that is still
+      // in the cloud and readable.
+      for (const t of state ? live(d) : []) {
+        if (t.engine.status().state !== 'synced') continue;
+        const unapplied = [...(t.seen ?? [])].filter((id) => !unreadable.has(id)).map((id) => cloud.get(id)?.name ?? '').filter((name) => {
+          const [, dev, seq] = /^p\.([^.]+)\.(\d+)\.json$/.exec(name) ?? [];
+          return dev && Number(seq) > (state!.clock[dev] ?? 0);
+        });
+        if (unapplied.length) problems.push(`${when}: device ${devices.indexOf(d)} tab ${d.tabs.indexOf(t)} synced with ${unapplied[0]} seen and not applied`);
+      }
       if (!tab || tab.engine.status().state !== 'synced') continue;
-      // Every packet this tab's pulls brought and that is still in the cloud is applied.
-      const unapplied = state ? [...(tab.seen ?? [])].map((id) => cloud.get(id)?.name ?? '').filter((name) => {
-        const [, dev, seq] = /^p\.([^.]+)\.(\d+)\.json$/.exec(name) ?? [];
-        return dev && !unreadable.size && Number(seq) > (state.clock[dev] ?? 0);
-      }) : [];
-      if (unapplied.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unapplied[0]} seen and not applied`);
       // A disconnect that emptied storage and has not reported yet.
       if (!state) continue;
       // Uploaded, even if a step deleted the file later: the engine was right to count it sent.

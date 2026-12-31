@@ -200,20 +200,22 @@ function paced(provider: CloudProvider, now: () => number) {
   const deadline = deadlines.get(provider) ?? { at: 0 };
   deadlines.set(provider, deadline);
   const call = async <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
-    let refused = false;
     // Checked when the request goes out, not before: a deadline recorded meanwhile holds it too.
     const answer = Promise.resolve().then(() => {
       if (signal?.aborted) throw abortError();
       const left = deadline.at - now();
-      if (left > 0) {
-        refused = true;
-        throw new CloudError('rate', 'Waiting as the cloud asked', Math.ceil(left / 1000));
+      if (left > 0) throw new CloudError('rate', 'Waiting as the cloud asked', Math.ceil(left / 1000));
+      let sent: Promise<T>;
+      try {
+        sent = Promise.resolve(run());
+      } catch (e) {
+        sent = Promise.reject(e);
       }
-      return run();
-    });
-    // Recorded when the answer arrives, also when the caller stopped waiting for it; never our own refusal.
-    answer.catch((e: unknown) => {
-      if (!refused && e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
+      // Recorded on the provider's own answer, the moment it arrives (also when the caller stopped waiting).
+      sent.catch((e: unknown) => {
+        if (e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
+      });
+      return sent;
     });
     return untilAborted(answer, signal);
   };
@@ -283,8 +285,9 @@ export class SyncEngine {
   private readonly marks = new WeakMap<SyncRead, [edits: number, told: number]>();
   private get dirty() { return this.edits > this.seen; }
   private get stale() { return this.told > this.heard; }
-  /** A pull saw new files in the cloud: until an exchange stores a pull (or a join), no storage read shows them. */
-  private behind = false;
+  /** Packets a pull saw in the cloud that no storage read has shown yet: stored by an exchange or a join of
+   * this engine, or found in a later read (another tab stored them). */
+  private readonly behind = new Set<string>();
   private busy = false;
   private joining = false;
   private error: 'offline' | 'full' | 'other' | null = null;
@@ -551,6 +554,8 @@ export class SyncEngine {
       known();
       if (this.lock !== lock || lock.signal.aborted) return;
       [this.lock, this.held, this.stumbled] = [null, false, true];
+      // A timer of the lost lock goes too: the next step asks for the lock again soon.
+      this.clear();
       this.next();
     };
     const locks = this.locks;
@@ -597,6 +602,12 @@ export class SyncEngine {
     } else {
       const names = Object.keys(state.files).sort();
       const gap = hole(state.clock, state.waiting);
+      // Seen by a pull and now in storage (applied, waiting, or listed to read), by whichever engine stored it.
+      const waiting = new Set(state.waiting.map((p) => packetName(p.device, p.seq)));
+      for (const name of this.behind) {
+        const m = PACKET.exec(name);
+        if (!m || Number(m[2]) <= (state.clock[m[1]] ?? 0) || waiting.has(name) || state.files[name]) this.behind.delete(name);
+      }
       const outbox = outKeys(read).filter((key) => !this.sent.has(key)).length;
       this.facts = {
         bound: 'this',
@@ -622,7 +633,7 @@ export class SyncEngine {
       : !bound ? (this.joining || (this.on && !f) ? 'working' : 'off')
       : this.error === 'full' || this.error === 'offline' ? this.error
       : f.file || f.page ? 'damaged'
-      : unsent || f.open || this.busy || this.stale || this.behind || this.error ? 'working' : 'synced';
+      : unsent || f.open || this.busy || this.stale || this.behind.size || this.error ? 'working' : 'synced';
     const next: SyncStatus = { state, synced: bound ? Math.max(f.synced ?? 0, this.full ?? 0) || null : null, unsent };
     if (bound && f.file) next.file = f.file;
     if (bound && f.page) next.page = f.page;
@@ -757,7 +768,7 @@ export class SyncEngine {
         this.replica = replica;
         this.gen = gen;
         // What the cloud held is stored: nothing seen is left out.
-        this.behind = false;
+        this.behind.clear();
         break;
       }
     } catch (e) {
@@ -799,7 +810,7 @@ export class SyncEngine {
       const done = await this.store(pulled, signal);
       // Storage moved: the old picture goes, but an error met on the way still counts.
       moved = !done;
-      if (done) this.behind = false;
+      if (done) this.behind.clear();
       if (met) throw met;
       if (done) await this.upload((stored = done).outbox, signal);
     } catch (e) {
@@ -831,7 +842,8 @@ export class SyncEngine {
     this.backoffAt = 0;
     this.error = null;
     this.report();
-    const next = stored.state;
+    // As storage holds it now: another engine may have committed since, with a relist or files to read.
+    const next = (read && readState(read)) || stored.state;
     const unread = Object.values(next.files).some((f) => !f.failed);
     let ms = unread ? 0 : this.dirty || this.facts?.due ? this.editDelay : this.interval;
     if (next.suspect) ms = Math.min(ms, Math.max(0, next.relistAt - this.now()));
@@ -995,7 +1007,7 @@ export class SyncEngine {
         entry.ids.push(f.id);
         delete entry.failed;
         // Seen in the cloud and in no storage read yet, however this exchange ends.
-        this.behind = true;
+        this.behind.add(f.name);
       }
     }
     const got = new Map<string, Packet>();
