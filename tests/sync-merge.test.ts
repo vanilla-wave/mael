@@ -503,6 +503,43 @@ test('a trash elsewhere never fixes a loop cut, so a page returns when the loop 
   assert.equal(r.note('x')?.parentId, 'y');
 });
 
+test('a change states only the cut of the loop it touches', () => {
+  const a = Replica.create('a');
+  const pages = Object.fromEntries(['p', 'q', 'r', 's', 't'].map((id, i) => [id, page(id, { order: i })]));
+  const start = a.commit(pages).packet!;
+  const [b, d, e] = ['b', 'd', 'e'].map((n) => Replica.create(n));
+  for (const x of [b, d, e]) x.receive([start]);
+  const pa = a.commit({ p: { ...a.note('p')!, parentId: 'q' }, r: { ...a.note('r')!, parentId: 's' } }).packet!;
+  const pb = b.commit({ q: { ...b.note('q')!, parentId: 'p' }, s: { ...b.note('s')!, parentId: 'r' } }).packet!;
+  d.receive([pa, pb]);
+  // d trashes a page of the first loop, makes a new page and reorders another: none touches the second.
+  const pd = d.commit({ q: { ...d.note('q')!, deletedAt: 9 }, k: page('k', { order: 9 }), t: { ...d.note('t')!, order: 7 } }).packet!;
+  assert.ok(!pd.pages.some((c) => c.id === 'r'));
+  // e, which never saw the loops, moves s under t: r is back under s.
+  e.receive([pa]);
+  const pe = e.commit({ s: { ...e.note('s')!, parentId: 't' } }).packet!;
+  const x = Replica.create('x');
+  x.receive([start, pa, pb, pd, pe]);
+  assert.equal(x.note('r')?.parentId, 's');
+});
+
+test('a rejected page in a cut loop is not stated by the move that comes with it', () => {
+  const a = Replica.create('a');
+  const start = a.commit({ x: page('x'), y: page('y', { order: 1 }), z: page('z', { order: 2 }) }).packet!;
+  const b = Replica.create('b');
+  b.receive([start]);
+  const pa = a.commit({ x: { ...a.note('x')!, parentId: 'y' } }).packet!;
+  const pb = b.commit({ y: { ...b.note('y')!, parentId: 'x' } }).packet!;
+  const d = Replica.create('d');
+  d.receive([start, pa, pb]);
+  const cut = ['x', 'y'].find((id) => d.note(id)?.parentId === null)!;
+  const other = cut === 'x' ? 'y' : 'x';
+  // The cut page's note is damaged; the other page of the loop moves to the root in the same commit.
+  const { packet, rejected } = d.commit({ [cut]: { ...d.note(cut)!, parentId: '' }, [other]: { ...d.note(other)!, parentId: null } });
+  assert.deepEqual(rejected, [cut]);
+  assert.ok(!packet?.pages.some((c) => c.id === cut));
+});
+
 test('two loops cut at once both stay cut when an unrelated page arrives', () => {
   const a = Replica.create('a');
   const start = a.commit({ p: page('p'), q: page('q', { order: 1 }), r: page('r', { order: 2 }), s: page('s', { order: 3 }) }).packet!;
@@ -664,6 +701,18 @@ test('a change to a page in the trash against a permanent delete keeps its text 
   exchange([a, b], pa, pb);
   assert.equal(a.notes.n, undefined);
   assert.deepEqual(a.copies('n').map((n) => [n.title, n.deletedAt]), [['Поправил в корзине', 3]]);
+});
+
+test('an edit made together with a trash merges into the trashed page against another trash', () => {
+  const [a, b] = devices(['a', 'b'], page('n', { title: 'Тема' }));
+  a.edit('n', { title: 'Перед корзиной', deletedAt: 5 });
+  const pa = a.send();
+  b.edit('n', { deletedAt: 6 });
+  const pb = b.send();
+  exchange([a, b], pa, pb);
+  assert.notEqual(a.notes.n.deletedAt, null);
+  assert.equal(a.notes.n.title, 'Перед корзиной');
+  assert.deepEqual(a.copies('n'), []);
 });
 
 test('an edit its own device moved to the trash merges into the trashed page against another trash', () => {
@@ -1087,6 +1136,16 @@ test('a copy changed, trashed or deleted while the original showed a title keeps
   run((d, id) => d.purge(id));
   run((d, id) => d.edit(id, { title: 'другое' }));
   run((d, id) => d.edit(id, { deletedAt: 7 }));
+});
+
+test('an example page exactly as shipped is sent as its root alone', () => {
+  const seed = seedNotes(0);
+  const a = new Device('a', { weekly: seed.weekly });
+  const packet = a.send(seed);
+  assert.deepEqual(packet.pages.map((c) => ['root' in c, c.id]), [[true, 'weekly']]);
+  const b = new Device('b');
+  b.get(packet);
+  assert.deepEqual(b.notes.weekly, seed.weekly);
 });
 
 test('example pages on a second device are not duplicated, and an edited example is no conflict', () => {

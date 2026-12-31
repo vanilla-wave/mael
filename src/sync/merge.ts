@@ -21,6 +21,9 @@ export * from './merge-format';
  * the copy and its original never touch each other. Whoever overwrites a losing text has seen it, so
  * its copy came first; whoever saw only the conflict creates the copy itself.
  *
+ * A purged copy never returns under the same id; a title copy may appear beside it if the purge had
+ * not arrived yet (an extra copy after a race, not a loss).
+ *
  * Accepted limits, both of a copy changed while its original showed the same text again:
  * - The body of v loses first; someone retitles or deletes `n~v` while the original still shows v's
  *   title; the original then loses that title too. The title is gone.
@@ -351,20 +354,21 @@ export class Replica {
         add(id, ...root, ...(fields.length || !fromSeed ? [{ id, base: known ? this.pageClock(id) : {}, fields, note }] : []));
       }
     }
-    // A move, or a trash or restore of a page in a cut loop, builds on the tree as shown: pages shown
-    // at the root to break a loop stay there, wherever the loop would be cut now.
-    const looped = new Set<string>();
-    for (const b of this.broken) {
-      for (let cur: string | null = b; cur !== null && !looped.has(cur); cur = this.notes.get(cur)?.parentId ?? null) looped.add(cur);
-    }
+    // A move, trash or restore of a page in a cut loop builds on the tree as shown: the page shown at the
+    // root to break that loop stays there, wherever the loop would be cut now. Nothing else can change
+    // where a loop is cut, since no page outside a loop is an ancestor of its pages.
     const left = new Set(rejected);
-    if (pages.some((c) => 'fields' in c && c.fields.some((f) => groupOf(f) === 'parentId' || (f === 'deletedAt' && looped.has(c.id))))) {
-      for (const id of [...this.broken].sort()) {
-        if (left.has(id)) continue;
-        const change = pages.find((c) => c.id === id && !('root' in c));
-        if (!change) pages.push({ id, base: this.pageClock(id), fields: ['parentId'], note: this.output(id)! });
-        else if ('fields' in change && !change.fields.includes('parentId')) change.fields = [...change.fields, 'parentId'].sort();
-      }
+    const loop = (from: string) => {
+      const seen = new Set<string>();
+      for (let cur: string | null = from; cur !== null && !seen.has(cur); cur = this.notes.get(cur)?.parentId ?? null) seen.add(cur);
+      return seen;
+    };
+    const touched = (pagesOf: Set<string>) => pages.some((c) => 'fields' in c && pagesOf.has(c.id) &&
+      c.fields.some((f) => groupOf(f) === 'parentId' || f === 'deletedAt'));
+    for (const id of [...this.broken].sort().filter((b) => !left.has(b) && touched(loop(b)))) {
+      const change = pages.find((c) => c.id === id && !('root' in c));
+      if (!change) pages.push({ id, base: this.pageClock(id), fields: ['parentId'], note: this.output(id)! });
+      else if ('fields' in change && !change.fields.includes('parentId')) change.fields = [...change.fields, 'parentId'].sort();
     }
     const tx = this.begin();
     // Storage holds the local notes: return whatever the merge shows differently, such as a time alone.
