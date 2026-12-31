@@ -193,6 +193,8 @@ test('a build without a sign-in reads nothing and asks nobody', async () => {
   assert.equal(alice.requests.length + bob.requests.length, 0);
   assert.equal(state(tab), 'off');
   await assert.rejects(tab.sync.preview(), { name: 'CloudError' });
+  await assert.rejects(tab.sync.signIn(), { name: 'CloudError' });
+  assert.equal(tab.reads(), 0, 'not even then');
   // Desktop outside Electron and the phone without a client id are the same.
   assert.equal(desktopGoogleSignIn(undefined), null);
   assert.equal(nativeGoogleSignIn({ native: null, storage: null }).available, false);
@@ -397,7 +399,7 @@ test('signing in again with another account mixes nothing and keeps the notebook
   assert.ok(!JSON.stringify([...p.storage.map.values()]).includes(alice.token), 'no token in storage');
 });
 
-test('a disconnect that fails keeps the connection, the sign-in and a stopped engine, and tells the caller', async () => {
+test('a disconnect that fails leaves everything as it was, connected and syncing, and tells the caller', async () => {
   accounts();
   const p = profile();
   const tab = await p.tab();
@@ -410,11 +412,9 @@ test('a disconnect that fails keeps the connection, the sign-in and a stopped en
   assert.equal(await bound(tab), true);
   assert.ok(p.storage.getItem('mael:google-account'), 'still signed in');
   assert.notEqual(state(tab), 'off');
-  // Stopped: another tab's save does not start it again.
-  const requests = alice.requests.length;
+  // Syncing as before: another tab's save reaches the cloud.
   await edit(other, 'weekly', 'Пока не отключено');
-  await pause(500);
-  assert.equal(alice.requests.length, requests);
+  await until('sent', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('Пока не отключено')));
   await tab.sync.disconnect();
   assert.equal(await bound(tab), false);
   assert.equal(p.storage.getItem('mael:google-account'), null);
@@ -864,7 +864,7 @@ test('typing in another tab never waits longer than a settle when the clock goes
   await until('uploaded', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('"title":"2"')));
 });
 
-test('a disconnect whose read of the connection fails leaves sync stopped', async () => {
+test('a disconnect whose read of the connection fails leaves the notebook syncing', async () => {
   accounts();
   const p = profile();
   const tab = await p.tab();
@@ -875,11 +875,8 @@ test('a disconnect whose read of the connection fails leaves sync stopped', asyn
   await assert.rejects(tab.sync.disconnect());
   tab.backend.readSync = readSync;
   await edit(tab, 'weekly', 'После неудачного отключения');
-  await pause(500);
-  assert.equal(packets(alice), before);
+  await until('sent', () => packets(alice) > before);
   assert.equal(await boundTo(tab), ALICE.permissionId);
-  await tab.sync.sync();
-  await until('sent once asked', () => packets(alice) > before);
 });
 
 test('a preview replaced while its count hangs ends', async () => {
@@ -1013,7 +1010,6 @@ test('a cancel whose read of the binding fails afterwards leaves no account once
 // or two tabs, with storage and network faults or without, then checks:
 // - whenever no operation of any tab is under way, the sign-in holds the account storage binds the
 //   notebook to, or none;
-// - a failed disconnect keeps the tab from sending until sync();
 // - a bound notebook syncs: alone in its tab, signed in with the bound account, an edit reaches Drive.
 // MAEL_RANDOM=<sequences> runs more; MAEL_SEED=<n> starts elsewhere.
 
@@ -1032,7 +1028,7 @@ const sequences = Number(process.env.MAEL_RANDOM ?? 25);
 const firstSeed = Number(process.env.MAEL_SEED ?? 1);
 
 for (const [tabs, faults] of [[1, 0], [1, 0.1], [2, 0], [2, 0.1]] as const) {
-  test(`random sequences in ${tabs} tab(s), faults ${faults}: one sign-in rule, a stop that holds, and sync that goes on`, { timeout: 600_000 }, async () => {
+  test(`random sequences in ${tabs} tab(s), faults ${faults}: one sign-in rule, and sync that goes on`, { timeout: 600_000 }, async () => {
     const real = globalThis.fetch;
     const problems: string[] = [];
     try {
@@ -1063,7 +1059,8 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   const platforms = Array.from({ length: count }, () => (desk ? desktop() : p.web()));
   /** A tab whose storage fails now and then, like the network, while `faulty`. */
   async function open(platform: Platform) {
-    const tab = await p.tab(platform);
+    // As the app: the desktop window settles its sign-in at launch.
+    const tab = await p.tab(platform, { alone: desk });
     for (const name of ['readSync', 'commitSync'] as const) {
       const method = tab.backend[name] as (x: unknown) => Promise<unknown>;
       (tab.backend as unknown as Record<string, unknown>)[name] = async (x: unknown) => {
@@ -1080,8 +1077,6 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   const log: string[] = [];
   const pending = new Set<Promise<unknown>>();
   const offers = new Map<Promise<unknown>, { tab: number; offer: Awaited<ReturnType<CloudSync['preview']>> }>();
-  /** Tabs whose last disconnect failed (not only its sign-out), with nothing since that restarts them. */
-  const held = new Set<number>();
   const track = (name: string, run: Promise<unknown>, after?: (ok: boolean, e?: unknown) => void) => {
     log.push(name);
     const since = reloads;
@@ -1132,7 +1127,7 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
             // Reloaded meanwhile: the screen that would press went with the tab.
             if (tabs[t] !== tab) return;
             offers.delete(key);
-            track(`${t}.connect#${k}`, entry.offer.connect(), (ok) => ok && held.delete(t));
+            track(`${t}.connect#${k}`, entry.offer.connect());
           }, r() * 20);
         }
       }, () => {});
@@ -1142,23 +1137,21 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
       offers.delete(key);
       track(`${entry.tab}.cancel`, entry.offer.cancel());
     } else if (x < 0.55) {
-      track(`${t}.disconnect`, tab.sync.disconnect(), (ok, e) => {
-        if (ok || e instanceof NotSignedOut) held.delete(t);
-        else held.add(t);
-      });
-    } else if (x < 0.65) track(`${t}.sync`, tab.sync.sync(), () => held.delete(t));
+      track(`${t}.disconnect`, tab.sync.disconnect());
+    } else if (x < 0.65) track(`${t}.sync`, tab.sync.sync());
     else if (x < 0.7) tab.sync.wake();
     else if (x < 0.8) {
       const who = r() < 0.7 ? alice : bob;
       say(t, who);
-      track(`${t}.signIn(${who === alice ? 'a' : 'b'})`, tab.sync.signIn(), (ok) => ok && held.delete(t));
+      track(`${t}.signIn(${who === alice ? 'a' : 'b'})`, tab.sync.signIn());
     } else if (x < 0.88) {
       // A reload: the tab's operations and offers go with it; a desktop window keeps its sign-in.
       if (pending.size || [...offers.values()].some((entry) => entry.tab === t)) left = true;
       reloads++;
       for (const [key, entry] of [...offers]) if (entry.tab === t) offers.delete(key);
+      // Gone at once: a press timed for its screen never comes.
+      tabs[t] = undefined as unknown as Tab;
       tab.close();
-      held.delete(t);
       platforms[t] = desk ? platforms[t] : p.web();
       tabs[t] = await open(platforms[t]);
       log.push(`${t}.reload`);
@@ -1192,12 +1185,16 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   const binding = await boundTo(tab);
   if (binding && !found.length) {
     const drive = binding === ALICE.permissionId ? alice : bob;
-    const before = packets(drive);
-    if (held.has(t)) {
-      await edit(tab, 'weekly', `held ${seed}`);
-      await pause(300);
-      if (packets(drive) !== before) found.push('sent after a failed disconnect');
+    const sent = (text: string) => [...drive.files.values()].some((f) => new TextDecoder().decode(f.data).includes(text));
+    // As it is, before anything that repairs: it sends, or it says honestly that it needs a sign-in.
+    await edit(tab, 'weekly', `as is ${seed}`);
+    let arrived = await until('sent as is', () => sent(`as is ${seed}`), 1500).then(() => true, () => false);
+    if (!arrived && state(tab) === 'offline') {
+      // What the app does when the window comes back to the front.
+      tab.sync.wake();
+      arrived = await until('sent after wake', () => sent(`as is ${seed}`), 1500).then(() => true, () => false);
     }
+    if (!arrived && state(tab) !== 'signin') found.push('standstill as is: ' + JSON.stringify(tab.sync.view().status));
     // This tab may hold no token (on the web each tab has its own): sign in again in any case.
     say(t, drive);
     await tab.sync.signIn().catch((e: Error) => found.push('sign-in again: ' + e.message));
@@ -1210,3 +1207,24 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   for (const each of tabs) each.close();
   return found;
 }
+
+test('on the desktop a large file on a slow line gets the time its listed size needs', async () => {
+  accounts();
+  // Another device's packet waits in alice's Drive.
+  const other = await profile().tab();
+  await connect(other, alice);
+  await edit(other, 'weekly', 'С другого устройства');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  // The desktop bridge answers a file read only once its whole body is in, here after 300 ms; the
+  // plain limit for a read is 150 ms, a listed file of ~1 KB gets 100 + 1000 ms.
+  const platform = desktop();
+  const bridge = platform.signIn;
+  const fetch = bridge.fetch;
+  bridge.fetch = async (url, init) => {
+    if (/alt=media/.test(url)) await pause(300);
+    return fetch(url, init);
+  };
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 1000, read: 150 } });
+  await connect(tab, alice);
+  await until('arrived', () => title(tab, 'weekly') === 'С другого устройства');
+});

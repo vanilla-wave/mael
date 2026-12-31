@@ -430,8 +430,8 @@ export class SyncEngine {
 
   /**
    * Stops, and forgets the connection: every note stays here and every file stays in the cloud. When it
-   * rejects, the notebook is still connected and this engine stays stopped: the caller shows the error
-   * and offers to try again.
+   * rejects, the notebook is still connected and this engine stays stopped until start(): the caller
+   * decides whether it syncs on, shows the error and offers to try again.
    */
   async disconnect(): Promise<void> {
     this.on = false;

@@ -61,13 +61,13 @@ export type CloudSync = {
    */
   preview(signal?: AbortSignal): Promise<Offer>;
   /**
-   * Stops sync, forgets the connection whoever made it, also one being made, then signs out on this
-   * device. Notes and cloud files stay. Rejects with NotSignedOut when only the sign-out failed: the notebook is disconnected, and
-   * calling it again signs out again. Any other rejection: the notebook is still connected, sync stays
-   * stopped and the account stays signed in.
+   * Forgets the connection whoever made it, also one being made, then signs out on this device. Notes
+   * and cloud files stay. Rejects with NotSignedOut when only the sign-out failed: the notebook is
+   * disconnected, and calling it again signs out again. Any other rejection leaves everything as it was,
+   * connected and syncing: the screen shows the error and offers to try again.
    */
   disconnect(): Promise<void>;
-  /** Exchanges now, through whichever tab of this notebook exchanges; also starts again after a failed disconnect. */
+  /** Exchanges now, through whichever tab of this notebook exchanges. */
   sync(): Promise<void>;
   /** Call from a user gesture, when the status says signin. Rejects with WrongAccount, signed out again, for another account than the notebook's. */
   signIn(signal?: AbortSignal): Promise<void>;
@@ -149,11 +149,6 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   let bound: string | null = null;
   let engine: SyncEngine | null = null;
   let unlisten = () => {};
-  /**
-   * A disconnect failed: sync of this notebook stays stopped in this tab, whichever engine comes, until
-   * sync(), signIn(), a new connection, or a disconnect here or in another tab.
-   */
-  let stopped = false;
   /** The last read of the binding failed: what storage shows is not known, which is not "not connected". */
   let unknown = false;
   let known: GoogleAccount | null = null;
@@ -273,11 +268,33 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    * Sends one request, and reads its answer whole, within `limits`: a request that never answers ends
    * as 'offline', so the engine backs off and its queue goes on.
    */
+  const slow = (bytes: number) => limits.request + limits.per10KB * Math.ceil(bytes / 10_000);
+  /**
+   * Files a listing named that are too large for the plain read limit, by id, until they are read or
+   * removed: on desktop and phones the answer's length is known only once the whole body is in.
+   */
+  const large = new Map<string, number>();
+  function listed(text: string) {
+    let answer: { files?: unknown; changes?: unknown };
+    try {
+      answer = JSON.parse(text);
+    } catch {
+      return;
+    }
+    const changes = Array.isArray(answer?.changes) ? (answer.changes as { fileId?: unknown; removed?: unknown; file?: unknown }[]) : [];
+    for (const change of changes) if (change?.removed && typeof change.fileId === 'string') large.delete(change.fileId);
+    const files = [...(Array.isArray(answer?.files) ? answer.files : []), ...changes.map((change) => change?.file)];
+    for (const file of files as { id?: unknown; size?: unknown }[]) {
+      const bytes = Number(file?.size);
+      if (typeof file?.id === 'string' && slow(bytes) > limits.read) large.set(file.id, bytes);
+    }
+  }
+
   async function timed(url: string, init: RequestInit | undefined): Promise<Response> {
     const outer = init?.signal ?? undefined;
     if (outer?.aborted) throw abortError();
     const read = /[?&]alt=media(&|$)/.test(url);
-    const slow = (bytes: number) => limits.request + limits.per10KB * Math.ceil(bytes / 10_000);
+    const file = read ? decodeURIComponent(/\/files\/([^/?]+)/.exec(url)?.[1] ?? '') : '';
     const begun = now();
     const controller = new AbortController();
     const stop = () => controller.abort();
@@ -287,17 +304,20 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       late = true;
       controller.abort();
     };
-    let timeout = setTimer(expire, read ? limits.read : slow(size(init?.body)));
+    let timeout = setTimer(expire, read ? Math.max(limits.read, slow(large.get(file) ?? 0)) : slow(size(init?.body)));
     try {
       const response = await google!.fetch(url, { ...init, signal: controller.signal });
       // A long file on a slow line gets the time its length needs.
       const length = Number(response.headers.get('content-length'));
       if (read && length > 0 && slow(length) > limits.read) {
         clearTimer(timeout);
-        timeout = setTimer(expire, Math.max(0, begun + slow(length) - now()));
+        // A clock set back waits no longer than the length needs.
+        timeout = setTimer(expire, Math.min(slow(length), Math.max(0, begun + slow(length) - now())));
       }
       // Files as bytes; answers as text, which every platform's Response decodes as UTF-8.
       const body = NO_BODY.has(response.status) ? null : read ? await response.arrayBuffer() : await response.text();
+      if (typeof body === 'string' && response.ok) listed(body);
+      if (read && response.ok) large.delete(file);
       return new Response(body, { status: response.status, headers: response.headers });
     } catch (e) {
       if (late && !outer?.aborted) throw new CloudError('offline', 'Google Drive did not answer in time');
@@ -336,11 +356,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       engine.stop();
     }
     [engine, bound, known] = [null, id, null];
-    // Not connected any more, here or by another tab: the address goes too, and nothing is left to stop.
-    if (!id) {
-      stopped = false;
-      keep(null);
-    }
+    // Not connected any more, here or by another tab: the address goes too.
+    if (!id) keep(null);
     if (id) {
       engine = made ?? newEngine(id);
       unlisten = engine.subscribe(() => {
@@ -349,11 +366,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         const state = engine?.status().state;
         if (state === 'off' || state === 'account') void refresh();
       });
-      // Under a failed disconnect it only shows storage.
-      if (made) {
-        // Started by its caller.
-      } else if (stopped) engine.stop();
-      else engine.start();
+      if (!made) engine.start();
     }
     changed();
   }
@@ -397,9 +410,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     }
     if (closed || joining) return;
     answered();
-    if (id !== bound) use(id);
+    // Moved by another tab: the sign-in follows too (a tab may keep its own when storage refuses it).
+    const moved = id !== bound;
+    if (moved) use(id);
     else changed();
-    if (due) void settleSignIn().catch(() => {});
+    if (due || moved) void settleSignIn().catch(() => {});
     await learn();
   }
 
@@ -420,18 +435,18 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     if (timer !== undefined) clearTimer(timer);
     timer = undefined;
     started = now();
-    if (engine && !stopped && !joining) engine.start();
+    if (engine && !joining) engine.start();
   }
 
   function heard(what: Written) {
     if (unknown) void refresh();
     if (what === 'saved') return engine?.edited();
     if (what === 'wake' || what === 'sync') {
-      if (!engine || stopped || joining) return;
+      if (!engine || joining) return;
       return what === 'wake' ? engine.wake() : void engine.sync();
     }
-    // Without an engine, or with one a failed disconnect stopped, only a sync commit can have moved the binding.
-    if (!engine || stopped) return what === 'synced' ? void refresh() : undefined;
+    // Without an engine only a sync commit can have connected the notebook.
+    if (!engine) return what === 'synced' ? void refresh() : undefined;
     if (what === 'synced') return start();
     // Typing in another tab: one start a `settle`, the last one never lost. A clock set back waits no longer.
     if (timer !== undefined) return;
@@ -448,7 +463,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    * Rejects with NotSignedOut when the sign-out failed.
    */
   function settleSignIn(): Promise<void> {
-    const idle = () => !operations && !offers && !signing && !closed;
+    const idle = () => available && !operations && !offers && !signing && !closed;
     return serial(async () => {
       if (!idle()) return;
       let id: string | null;
@@ -547,8 +562,6 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           // Connected meanwhile, by another tab: to this account its engine runs here already.
           if (bound === account.id) return false;
           if (bound !== null) throw new AlreadyConnected('The notebook is connected to another account');
-          // The person confirmed a new connection: an earlier failed disconnect is over.
-          stopped = false;
           use(account.id, made);
           joining = made;
           return true;
@@ -652,22 +665,23 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       counting?.stop();
       attempt++;
       signing?.abort();
-      // Sync stops first, also before an engine exists; it stays stopped when anything below fails.
-      stopped = true;
-      engine?.stop();
       // The connection being made ends first; storage then says what is to remove.
       const made = making;
       made?.stop();
       await made?.settled;
       try {
         await serial(async () => {
-          stopped = true;
-          engine?.stop();
           await follow();
           if (unknown) throw new Error('Could not read the connection on this device');
-          if (engine) {
-            stopped = true;
-            await engine.disconnect();
+          const current = engine;
+          if (current) {
+            try {
+              await current.disconnect();
+            } catch (e) {
+              // Everything as it was: connected, and syncing again.
+              if (engine === current) current.start();
+              throw e;
+            }
             use(null);
           }
           keep(null);
@@ -685,28 +699,24 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       if (unknown) void refresh();
       await chain;
       if (!engine || joining) return;
-      if (stopped) {
-        stopped = false;
-        engine.start();
-      }
       // A tab that waits for the lock exchanges nothing itself: the tab that holds it does, at once.
       (backend as SyncBackend).nudge('sync');
       await engine.sync();
     },
     signIn(signal) {
+      // An open offer would keep a refused account signed in: signing in again replaces it.
+      offered?.drop();
+      counting?.stop();
       return operation(async () => {
         const { mine, account } = await signInNow(signal);
         await refresh();
+        if (unknown) throw new Error('Could not read the connection on this device');
         // Refused: its end signs it out, also when it was signed in before.
         if (account.id !== bound || !engine) throw new WrongAccount('Signed in to another account than the notebook\'s');
         await learn();
         // A disconnect, a close or another tab may have moved the binding meanwhile.
         const current = engine;
         if (closed || mine !== attempt || account.id !== bound || !current) return;
-        if (stopped) {
-          stopped = false;
-          current.start();
-        }
         await current.sync();
         // Other tabs of the notebook may wait for a sign-in: the exchange shows them it holds.
         (backend as SyncBackend).nudge('sync');
@@ -714,7 +724,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     },
     wake() {
       if (unknown) void refresh();
-      if (!engine || stopped || joining) return;
+      if (!engine || joining) return;
       engine.wake();
       (backend as SyncBackend).nudge('wake');
     },
