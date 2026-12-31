@@ -1253,3 +1253,85 @@ test('a commit stores the merged note back when only the time changed', () => {
   assert.equal(a.commit(), null);
   assert.equal(a.notes.n.updatedAt, 1);
 });
+
+/** What `device` would hold after receiving, in one call, every packet of `packets` that `clock` covers. */
+function received(device: Device, packets: Packet[], clock: Record<string, number>) {
+  const twin = Replica.restore(JSON.parse(JSON.stringify(device.replica.save())));
+  const made = twin.receive(packets.filter((p) => p.seq <= (clock[p.device] ?? 0)));
+  return { twin, made };
+}
+
+test('taking in a snapshot is receiving every packet it covers, also a copy both sides made', () => {
+  const [a, z, c, x, y] = devices(['a', 'z', 'c', 'x', 'y'], page('n', { blocks: [text('1', 'было')] }));
+  a.edit('n', { blocks: [text('1', 'A')] });
+  const pa = a.send();
+  z.edit('n', { blocks: [text('1', 'Z')] });
+  const pz = z.send();
+  c.edit('n', { icon: 'Звезда' });
+  const pc = c.send();
+  x.get(pa, pz);
+  y.get(pa, pz, pc);
+  // Both made the copy, on different versions of the original.
+  assert.ok(x.made.length && y.made.length);
+  const snapshot = parseSnapshot(encodeSnapshot(y.replica.snapshot()));
+  assert.ok(snapshot.ok);
+  const { twin, made } = received(x, [pa, pz, pc, ...y.made], snapshot.value.clock);
+  const taken = x.replica.takeIn(snapshot.value);
+  assert.deepEqual(x.replica.materialize(), twin.materialize());
+  assert.deepEqual(x.replica.snapshot(), twin.snapshot());
+  assert.deepEqual(taken.packet, made.packet);
+  assert.deepEqual(x.replica.record(copyId('n', pa)), y.replica.record(copyId('n', pa)));
+});
+
+test('taking in a snapshot keeps own edits, sent or not, lets waiting packets go and drops those it covers', () => {
+  const [a, b, c] = devices(['a', 'b', 'c'], page('n', { title: 'было' }), page('m'));
+  b.edit('m', { title: 'B1' });
+  const b1 = b.send();
+  b.edit('m', { title: 'B2' });
+  const b2 = b.send();
+  b.edit('n', { icon: 'Лист' });
+  const b3 = b.send();
+  a.get(b1, b2, b3);
+  // c lost b1: b2 and b3 wait. Its own edit went out, another is committed and not sent yet.
+  c.get(b2, b3);
+  assert.equal(c.replica.waiting().length, 2);
+  c.edit('n', { title: 'C sent' });
+  c.send();
+  c.edit('m', { favorite: true });
+  c.commit();
+  const before = c.replica.applied();
+  c.replica.takeIn(a.replica.snapshot());
+  assert.equal(c.replica.waiting().length, 0);
+  assert.equal(c.replica.applied().b, 3);
+  assert.equal(c.replica.applied().c, before.c);
+  const notes = c.replica.materialize();
+  assert.equal(notes.n.title, 'C sent');
+  assert.equal(notes.n.icon, 'Лист');
+  assert.equal(notes.m.title, 'B2');
+  assert.equal(notes.m.favorite, true);
+});
+
+test('a snapshot that is behind in part never takes anything back, and never reads as a deletion', () => {
+  const [a, b] = devices(['a', 'b'], page('n'), page('m'));
+  const old = a.replica.snapshot();
+  b.edit('n', { title: 'новое' });
+  b.purge('m');
+  b.put(page('k'));
+  b.send();
+  const notes = b.replica.materialize();
+  const { packet, delta } = b.replica.takeIn(old);
+  assert.equal(packet, null);
+  assert.deepEqual(delta.put, []);
+  assert.deepEqual(delta.remove, []);
+  assert.deepEqual(b.replica.materialize(), notes);
+});
+
+test('a snapshot that holds later packets of this very device is refused: its numbers are taken', () => {
+  const [a, b] = devices(['a', 'b'], page('n'));
+  a.edit('n', { title: 'A2' });
+  b.get(a.send());
+  // A restored backup of a, from before it sent its edit.
+  const restored = Replica.create('a');
+  assert.throws(() => restored.takeIn(b.replica.snapshot()), /packets of this device/);
+  assert.deepEqual(restored.materialize(), {});
+});

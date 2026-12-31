@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type Store, type SyncBackend } from '../src/core';
 import { SyncEngine, UpdateNeeded, exampleSeed, type SyncOptions } from '../src/sync/engine';
-import { Replica, encodePacket, parsePacket, parseSnapshot, type Packet } from '../src/sync/merge';
+import { Replica, encodePacket, encodeSnapshot, parsePacket, parseSnapshot, type Packet } from '../src/sync/merge';
 import { CloudError, abortError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { googleDriveProvider } from '../src/sync/google/drive';
 import { FakeDrive } from './fake-drive';
@@ -1015,9 +1015,7 @@ test('damage is what storage lists: a broken file the person deletes is no longe
   await b.engine.sync();
   assert.deepEqual([b.engine.status().state, b.engine.status().file], ['damaged', 'p.Stranger.1.json']);
   await c.inner.remove(broken.id);
-  await b.engine.sync();
-  assert.equal(b.engine.status().state, 'working', 'gone from the listing; a full listing still owed');
-  clock.now += 5000;
+  // The removal brings a full listing at once, and nothing is missing any more.
   await b.engine.sync();
   assert.equal(b.engine.status().state, 'synced');
 });
@@ -3067,4 +3065,204 @@ test('random runs with faults and restarts converge', async () => {
 test('packets read back exactly as stored', () => {
   const p: Packet = { format: 1, kind: 'packet', device: 'D', seq: 1, pages: [] };
   assert.deepEqual(parsePacket(encodePacket(p)), { ok: true, value: p });
+});
+
+// ---- Files lost in the cloud ----
+
+/** Deletes cloud files, as the person might in Drive: all of them, or those `which` picks. */
+async function lose(c: Cloud, which: (f: CloudFile & { text: string }) => boolean = () => true) {
+  for (const f of await c.files()) if (which(f)) await c.inner.remove(f.id);
+}
+const snapshotsIn = async (c: Cloud) => (await c.files()).filter((f) => f.name.startsWith('s.')).length;
+
+/** A device that connects now, with no notes of its own, and what it ends with. */
+async function newcomer(c: Cloud): Promise<Device> {
+  const d = await device(c, {}, {});
+  await d.engine.connect();
+  return d;
+}
+
+test('the folder deleted: a device that has the notes puts them back, and says synced only once it has, also after a restart', async () => {
+  const c = cloud();
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await edit(a, (s) => s.update('weekly', { title: 'Важное' }));
+  await settle(c, [a, b]);
+  const notes = stored(a.backend);
+  await lose(c);
+  // The snapshot is refused at first: the status stays at working, through a restart too.
+  c.fault((x) => (x.op === 'create' && x.name?.startsWith('s.') ? new CloudError('other', 'Too large') : undefined));
+  await a.engine.sync();
+  assert.equal(await snapshotsIn(c), 0);
+  assert.equal(a.engine.status().state, 'working', 'the cloud cannot serve a new device');
+  a.engine.stop();
+  a.engine = engineFor(a.backend, c.provider, {}, a.timers);
+  a.engine.start();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.equal(a.engine.status().state, 'working', 'what is owed is stored');
+  // The same engine waits an hour after a refusal; one started again tries at once.
+  await a.engine.sync();
+  assert.equal(await snapshotsIn(c), 1);
+  assert.equal(a.engine.status().state, 'synced');
+  // Nothing was read as a deletion.
+  assert.equal(stored(a.backend), notes);
+  await b.engine.sync();
+  assert.equal(stored(b.backend), notes);
+  const fresh = await newcomer(c);
+  await settle(c, [a, b, fresh]);
+  assert.equal(stored(fresh.backend), notes);
+  assert.equal(await snapshotsIn(c), 1, 'one snapshot, by one device');
+});
+
+test('the folder deleted on Drive: create makes a new one, and a new device gets every note', async () => {
+  const drive = await new FakeDrive().start();
+  try {
+    const c = cloud(googleDriveProvider({ fetch: drive.fetch }));
+    const [a, b] = [await device(c), await device(c)];
+    await a.engine.connect();
+    await b.engine.connect();
+    await edit(b, (s) => s.update('travel', { title: 'Поездки' }));
+    await settle(c, [a, b]);
+    const notes = stored(a.backend);
+    drive.destroy(drive.tagged('sync-folder')[0].id, { linger: true });
+    await a.engine.sync();
+    await b.engine.sync();
+    assert.deepEqual([a.engine.status().state, b.engine.status().state], ['synced', 'synced']);
+    const fresh = { ...(await device(c, {}, {})) };
+    fresh.engine = engineFor(fresh.backend, googleDriveProvider({ fetch: drive.fetch }), {}, fresh.timers);
+    await fresh.engine.connect();
+    assert.equal(stored(fresh.backend), notes);
+    assert.equal(drive.tagged('sync-folder').length, 1);
+  } finally {
+    await drive.stop();
+  }
+});
+
+test('some files deleted: a device waiting for a lost packet takes in the snapshot that covers it, its own edits kept', async () => {
+  const c = cloud();
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await settle(c, [a, b]);
+  await edit(a, (s) => s.update('weekly', { title: 'Первая' }));
+  await a.engine.sync();
+  const own = (JSON.parse(a.backend.data.records.get('state')!) as { device: string }).device;
+  const first = (await c.files()).find((f) => f.name.startsWith(`p.${own}.`) && f.text.includes('Первая'))!;
+  await edit(a, (s) => s.update('travel', { title: 'Вторая' }));
+  await a.engine.sync();
+  await lose(c, (f) => f.id === first.id);
+  // b has an edit of its own, committed and not sent yet, and another not even committed.
+  await edit(b, (s) => s.update('weekly', { icon: 'Звезда' }));
+  await b.engine.sync();
+  assert.equal(b.engine.status().state, 'damaged', 'a packet is missing');
+  await edit(b, (s) => s.update('travel', { favorite: true }));
+  await a.engine.sync();
+  assert.equal(await snapshotsIn(c), 1, 'the device that has the packet owes a snapshot and writes it');
+  c.calls.length = 0;
+  await b.engine.sync();
+  assert.ok(c.calls.some((x) => x.op === 'read' && x.name?.startsWith('s.')), 'the snapshot is read');
+  assert.deepEqual([noteOf(b, 'weekly')?.title, noteOf(b, 'weekly')?.icon], ['Первая', 'Звезда']);
+  assert.deepEqual([noteOf(b, 'travel')?.title, noteOf(b, 'travel')?.favorite], ['Вторая', true]);
+  await settle(c, [a, b]);
+  assert.equal(await snapshotsIn(c), 1);
+  const fresh = await newcomer(c);
+  await settle(c, [a, b, fresh]);
+});
+
+test('a device away while packets vanish takes in the snapshot when it is back, and writes none', async () => {
+  const c = cloud();
+  const [a, b, away] = [await device(c), await device(c), await device(c)];
+  for (const d of [a, b, away]) await d.engine.connect();
+  await settle(c, [a, b, away]);
+  away.engine.stop();
+  await edit(a, (s) => s.update('weekly', { title: 'Пока его не было' }));
+  await settle(c, [a, b]);
+  await lose(c, (f) => f.name.startsWith('p.'));
+  await a.engine.sync();
+  await b.engine.sync();
+  const written = await snapshotsIn(c);
+  assert.ok(written >= 1 && written <= 2, `${written} snapshots`);
+  away.engine.start();
+  await tick();
+  await away.engine.sync();
+  assert.equal(noteOf(away, 'weekly')?.title, 'Пока его не было');
+  assert.equal(away.engine.status().state, 'synced');
+  assert.equal(await snapshotsIn(c), written, 'the device that was away writes none');
+  const fresh = await newcomer(c);
+  await settle(c, [a, b, away, fresh]);
+  assert.equal(noteOf(fresh, 'weekly')?.title, 'Пока его не было');
+});
+
+test('devices that each hold what the other lacks recover at once and stop', async () => {
+  const c = cloud();
+  const [a, b, d] = [await device(c), await device(c), await device(c)];
+  for (const x of [a, b, d]) await x.engine.connect();
+  await settle(c, [a, b, d]);
+  // Each one's edit reaches no other device before the whole folder goes.
+  await edit(a, (s) => s.update('weekly', { title: 'От A' }));
+  await edit(b, (s) => s.update('travel', { title: 'От B' }));
+  await edit(d, (s) => s.update('weekly', { icon: 'От D' }));
+  for (const x of [a, b, d]) await x.engine.sync();
+  await lose(c);
+  await Promise.all([a, b, d].map((x) => x.engine.sync()));
+  await settle(c, [a, b, d]);
+  const count = await snapshotsIn(c);
+  assert.ok(count <= 6, `${count} snapshots`);
+  // Idle: no more snapshots, only change checks (settle checked that), also an hour later.
+  clock.now += 3600_000;
+  await settle(c, [a, b, d]);
+  assert.equal(await snapshotsIn(c), count);
+  const fresh = await newcomer(c);
+  await settle(c, [a, b, d, fresh]);
+  assert.deepEqual([noteOf(fresh, 'weekly')?.title, noteOf(fresh, 'weekly')?.icon, noteOf(fresh, 'travel')?.title], ['От A', 'От D', 'От B']);
+});
+
+test('the only device with a note offline: the others never call the cloud complete for it, and it puts it back when it returns', async () => {
+  const c = cloud();
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await settle(c, [a, b]);
+  await edit(a, (s) => s.update('weekly', { title: 'Только у A' }));
+  await a.engine.sync();
+  a.engine.stop();
+  await lose(c, (f) => f.text.includes('Только у A'));
+  await b.engine.sync();
+  assert.notEqual(noteOf(b, 'weekly')?.title, 'Только у A');
+  // b never had it: nothing is owed by b, and nothing is read as a deletion.
+  assert.equal(await snapshotsIn(c), 0);
+  a.engine.start();
+  await tick();
+  await a.engine.sync();
+  assert.equal(await snapshotsIn(c), 1);
+  const fresh = await newcomer(c);
+  await settle(c, [a, b, fresh]);
+  assert.equal(noteOf(fresh, 'weekly')?.title, 'Только у A');
+});
+
+test('a packet only an older snapshot covers, its maker gone: a device takes that snapshot in and owes the next one', async () => {
+  const c = cloud();
+  const page = (id: string, title: string): Note => ({ ...seedNotes(1).weekly, id, title, parentId: null });
+  // Device G made three packets and a snapshot of them, then was never seen again.
+  const g = Replica.create('G');
+  const packets: Packet[] = [];
+  for (const title of ['один', 'два', 'три']) packets.push(g.commit({ [`g-${title}`]: page(`g-${title}`, title) }).packet!);
+  await c.inner.create('s.3.G.json', bytes(encodeSnapshot(g.snapshot())));
+  // H saw only G's first packet, made five of its own and the newest snapshot.
+  const h = Replica.create('H');
+  h.receive([packets[0]]);
+  for (let i = 1; i <= 5; i++) packets.push(h.commit({ [`h-${i}`]: page(`h-${i}`, 'H ' + i) }).packet!);
+  await c.inner.create('s.6.H.json', bytes(encodeSnapshot(h.snapshot())));
+  // G's second packet is deleted; its third is still there.
+  for (const p of packets) if (!(p.device === 'G' && p.seq === 2)) await c.inner.create(`p.${p.device}.${p.seq}.json`, bytes(encodePacket(p)));
+  const b = await newcomer(c);
+  assert.equal(b.engine.status().state, 'damaged', 'the newest snapshot leaves G.2 missing');
+  clock.now += 3600_000;
+  await b.engine.sync();
+  assert.deepEqual(['один', 'два', 'три'].map((t) => noteOf(b, `g-${t}`)?.title), ['один', 'два', 'три']);
+  assert.equal(b.engine.status().state, 'synced');
+  const fresh = await newcomer(c);
+  assert.equal(stored(fresh.backend), stored(b.backend), 'a new device now gets it all from the newest snapshot');
+  await settle(c, [b, fresh]);
 });

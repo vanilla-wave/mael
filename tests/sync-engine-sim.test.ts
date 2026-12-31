@@ -1,9 +1,11 @@
 // A seeded simulation of the engine itself: several devices (one with two tabs) over one cloud,
 // a fake clock and fake timers; random edits, restarts, kills at awaits, disconnects, lost, late
-// and rate-limited answers, expired cursors and files that go missing and come back. After every
+// and rate-limited answers, expired cursors, files that go missing and come back, files and the whole
+// folder deleted for good, and a device away while that happens. After every
 // step the status may say "synced" only when storage agrees, no request goes out before the
 // cloud's retryAfter, and what a device applied never goes back. At the end, with faults off and
-// a flaky read left on, all devices agree, everything is uploaded and idle devices only check.
+// a flaky read left on, all devices agree, everything is uploaded, idle devices only check, and a
+// brand-new device that joins then has every note.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type Store, type SyncBackend } from '../src/core';
@@ -61,12 +63,16 @@ function webLocks(refuse: () => boolean = () => false) {
 
 type Tab = {
   engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number;
-  lateRead?: boolean; hang?: boolean; future?: boolean; stuck?: number; hung?: number; checks?: number; refused?: number; refuseRead?: boolean; seen?: Set<string>; 
+  lateRead?: boolean; hang?: boolean; future?: boolean; stuck?: number; hung?: number; checks?: number; refused?: number; creates?: number; refuseRead?: boolean; seen?: Set<string>; 
 };
 type Device = {
   backend: ReturnType<typeof memoryBackend>; store: Store; tabs: Tab[]; locks: LockManager | null; clock: Record<string, number>; id: string;
-  /** Its cloud never takes a snapshot. */
+  /** Its cloud takes no snapshot while faults are on. */
   refusesSnapshots: boolean;
+  /** Away: every request fails as offline until this step. */
+  awayUntil: number;
+  /** Packets after which it writes a snapshot as housekeeping: only one device does, so the others pay what they owe. */
+  snapshotEvery: number;
   /** Commits on their way: storage may show them before the other tabs are told. */
   committing: number;
 };
@@ -120,7 +126,11 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   /** The next full listing misses a file while another is deleted. */
   let racy = false;
 
-  function providerFor(tab: Tab, refusesSnapshots: boolean): CloudProvider {
+  let step = 0;
+  /** Files deleted for good, and when: the end check holds the devices to what is left. */
+  let deletions = 0;
+
+  function providerFor(tab: Tab, d: Pick<Device, 'refusesSnapshots' | 'awayUntil'>): CloudProvider {
     async function call<T>(op: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
       if (tab.dead) return new Promise<T>(() => {});
       if (signal?.aborted) problems.push(`${label}: ${op} by a job that was aborted`);
@@ -134,6 +144,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       }
       tab.calls++;
       if (op === 'changes') tab.checks = (tab.checks ?? 0) + 1;
+      if (op === 'create') tab.creates = (tab.creates ?? 0) + 1;
+      if (faults && step < d.awayUntil) throw new CloudError('offline', 'Away');
       if (clock.now < tab.notBefore) problems.push(`${label}: ${op} ${tab.notBefore - clock.now} ms before retryAfter`);
       if (tab.killAt > 0 && --tab.killAt === 0) {
         tab.dead = true;
@@ -188,7 +200,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         return inner.read(id, signal);
       }, signal),
       create: (name, data, signal) => call('create', async () => {
-        if (refusesSnapshots && name.startsWith('s.')) {
+        if (d.refusesSnapshots && faults && name.startsWith('s.')) {
           tab.refused = (tab.refused ?? 0) + 1;
           throw new CloudError('other', 'Too large');
         }
@@ -269,8 +281,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   function tabFor(d: Device): Tab {
     const tab: Tab = { engine: null as never, notBefore: 0, killAt: 0, dead: false, calls: 0 };
     tab.engine = new SyncEngine({
-      backend: backendFor(tab, d), provider: providerFor(tab, d.refusesSnapshots), account: 'google:1', locks: d.locks,
-      random: rnd, editDelay: EDIT, interval: INTERVAL, snapshotEvery: 5, now: () => clock.now,
+      backend: backendFor(tab, d), provider: providerFor(tab, d), account: 'google:1', locks: d.locks,
+      random: rnd, editDelay: EDIT, interval: INTERVAL, snapshotEvery: d.snapshotEvery, now: () => clock.now,
       setTimer: (run, ms) => {
         const t = {};
         timers.set(t, { run, at: clock.now + ms });
@@ -289,7 +301,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     return tab;
   }
 
-  async function makeDevice(tabs: number, refusesSnapshots = false): Promise<Device> {
+  async function makeDevice(tabs: number, refusesSnapshots = false, snapshotEvery = 1e9): Promise<Device> {
     const backend = memoryBackend();
     if (slow) {
       let turn: Promise<unknown> = Promise.resolve();
@@ -309,12 +321,12 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     }
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
-    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, committing: 0 };
+    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, awayUntil: 0, snapshotEvery, committing: 0 };
     for (let i = 0; i < tabs; i++) d.tabs.push(tabFor(d));
     return d;
   }
 
-  const devices = [await makeDevice(1), await makeDevice(2), await makeDevice(1, true)];
+  const devices = [await makeDevice(1, false, 5), await makeDevice(2), await makeDevice(1, true)];
   const stateOf = (d: Device) => {
     const raw = d.backend.data.records.get('state');
     return raw ? (JSON.parse(raw) as { device: string; clock: Record<string, number>; waiting: unknown[]; files: object }) : null;
@@ -400,7 +412,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   for (const d of devices) for (const t of d.tabs.slice(1)) t.engine.start();
   await ticks();
 
-  for (let step = 0; step < steps; step++) {
+  for (step = 0; step < steps; step++) {
     const d = pick(devices);
     const tab = pick(live(d).length ? live(d) : d.tabs);
     const roll = rnd();
@@ -478,6 +490,17 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       what = 'missing once';
       const ids = [...cloud.keys()];
       if (ids.length) missingOnce.add(pick(ids));
+    } else if (roll < 0.865) {
+      // The person deletes files in Drive, or the whole folder: for good.
+      what = rnd() < 0.3 ? 'folder deleted' : 'files deleted';
+      const ids = [...cloud.keys()].filter(() => what === 'folder deleted' || rnd() < 0.3);
+      for (const id of ids) {
+        cloud.delete(id);
+        await inner.remove(id);
+      }
+      deletions += ids.length;
+      // Now and then a device is away meanwhile and for a while after.
+      if (rnd() < 0.5) pick(devices).awayUntil = step + 2 + Math.floor(rnd() * 10);
     } else if (roll < 0.9) {
       what = 'file gone';
       const ids = [...cloud.keys()].filter((id) => cloud.get(id)!.name.startsWith('p.'));
@@ -601,13 +624,41 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       }
     }
   }
+  /**
+   * Per device id, the first packet deleted for good that nobody holds any more: neither a device (its
+   * maker connected again under a new id) nor a snapshot in the cloud. What comes after it can never
+   * apply; every device names it as damaged, and that is all anyone can do.
+   */
+  const orphans = () => {
+    const out: Record<string, number> = {};
+    const names = new Set([...cloud.values()].map((f) => f.name));
+    const held = (dev: string, seq: number) => devices.some((d) => (stateOf(d)?.clock[dev] ?? 0) >= seq) ||
+      [...cloud.values()].some((f) => f.name.startsWith('s.') && ((JSON.parse(f.text) as { clock: Record<string, number> }).clock[dev] ?? 0) >= seq);
+    for (const name of ever) {
+      const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(name);
+      if (!m || names.has(name) || held(m[1], Number(m[2]))) continue;
+      out[m[1]] = Math.min(out[m[1]] ?? Infinity, Number(m[2]));
+    }
+    return out;
+  };
   const tops = () => {
     const top: Record<string, number> = {};
+    const lost = orphans();
+    // Packets built on one nobody holds wait on every device alike, for ever.
+    const waits = (name: string) => Object.keys(lost).length > 0 && devices.every((d) =>
+      (stateOf(d)?.waiting as Array<{ device: string; seq: number }> | undefined)?.some((p) => `p.${p.device}.${p.seq}.json` === name));
     for (const f of cloud.values()) {
       const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(f.name);
-      if (m) top[m[1]] = Math.max(top[m[1]] ?? 0, Number(m[2]));
+      if (m && Number(m[2]) < (lost[m[1]] ?? Infinity) && !waits(f.name)) top[m[1]] = Math.max(top[m[1]] ?? 0, Number(m[2]));
     }
     return top;
+  };
+  /** Synced, or damaged only by a packet nobody holds. */
+  const done = (d: Device) => {
+    const status = holder(d)?.engine.status();
+    if (status?.state === 'synced') return true;
+    const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(status?.file ?? '');
+    return status?.state === 'damaged' && !!m && orphans()[m[1]] === Number(m[2]);
   };
   // Every device has seen every packet in the cloud: without a sync() at the end, the last upload
   // reaches the others on their next interval.
@@ -628,7 +679,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     }
     await ticks();
     check(`seed ${seed} end round ${rounds}`);
-    const settled = devices.every((d) => holder(d)?.engine.status().state === 'synced');
+    const settled = devices.every(done);
     if (settled && cloud.size === before && covered()) break;
     before = cloud.size;
   }
@@ -652,16 +703,20 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     fire();
     await ticks(slow ? 400 : 40);
   }
-  for (const d of devices) for (const t of d.tabs) [t.calls, t.checks, t.refused] = [0, 0, 0];
+  for (const d of devices) for (const t of d.tabs) [t.calls, t.checks, t.refused, t.creates] = [0, 0, 0, 0];
   for (let i = 0; i < 10; i++) {
     clock.now += INTERVAL / 10;
     fire();
     // With slow storage a read may answer long after: give each exchange time to reach the cloud.
     await ticks(slow ? 400 : 40);
   }
-  // A snapshot the cloud refuses is tried again at most once an hour, also while idle (a known limit).
-  const sum = (d: Device, k: 'calls' | 'refused') => d.tabs.reduce((n, t) => n + (t[k] ?? 0), 0);
-  assert.deepEqual(devices.map((d) => [sum(d, 'calls') - sum(d, 'refused'), sum(d, 'refused') <= 1]), devices.map(() => [1, true]), `seed ${seed}: one check per idle device`);
+  // Snapshots, owed ones included, are written by now: idle, nobody writes another or lists again.
+  const sum = (d: Device, k: 'calls' | 'refused' | 'creates') => d.tabs.reduce((n, t) => n + (t[k] ?? 0), 0);
+  // A device damaged by a packet nobody holds lists everything again now and then (at a delay that
+  // doubles to hours), and writes nothing.
+  const stuck = (d: Device) => holder(d)?.engine.status().state === 'damaged';
+  assert.deepEqual(devices.map((d) => stuck(d) ? [sum(d, 'creates'), true] : [sum(d, 'calls') - sum(d, 'refused'), sum(d, 'refused') <= 1]),
+    devices.map((d) => stuck(d) ? [0, true] : [1, true]), `seed ${seed}: one check per idle device`);
   // Typing in the other tab is announced on every save: the tab with the lock keeps the usual pace.
   const two = devices.find((d) => d.tabs.length > 1)!;
   const lead = holder(two);
@@ -680,6 +735,29 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     await ticks(slow ? 400 : 40);
     assert.ok((lead.checks ?? 0) <= 1, `seed ${seed}: ${lead.checks} exchanges for 30 announcements`);
   }
+  // Whatever was deleted, the cloud serves a brand-new device every note the devices hold.
+  for (let i = 0; i < 2; i++) {
+    clock.now += INTERVAL + 1;
+    fire();
+    await ticks(slow ? 400 : 40);
+    for (const d of devices) await holder(d)?.engine.sync();
+  }
+  const fresh = memoryBackend();
+  const store = await openStoreWith({ notes: {}, selectedId: null, expanded: [] }, fresh, { saveDelay: 1e9 });
+  await store.flush();
+  const tab: Tab = { engine: null as never, notBefore: 0, killAt: 0, dead: false, calls: 0 };
+  tab.engine = new SyncEngine({
+    backend: fresh, provider: providerFor(tab, { refusesSnapshots: false, awayUntil: 0 }), account: 'google:1', locks: null,
+    random: rnd, now: () => clock.now, snapshotEvery: 1e9, setTimer: () => ({}), clearTimer: () => {},
+  });
+  await tab.engine.connect();
+  tab.engine.stop();
+  for (const d of devices) {
+    assert.equal(notes(d), notes(devices[0]), `seed ${seed}: devices hold the same notes at the very end`);
+    assert.ok(done(d), `seed ${seed}: synced at the very end`);
+  }
+  const joined = JSON.stringify([...fresh.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)));
+  assert.equal(joined, notes(devices[0]), `seed ${seed}: a new device gets every note (${deletions} files deleted)`);
 }
 
 for (const slow of [false, true]) {

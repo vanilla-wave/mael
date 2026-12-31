@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
 import { memoryBackend, openStoreWith, type Block, type Note, type Snapshot, type Store } from '../src/core';
 import {
-  Replica, encodePacket, encodeSnapshot, parsePacket, parseSnapshot, same,
+  Replica, canonical, encodePacket, encodeSnapshot, parsePacket, parseSnapshot, same,
   type Delta, type Packet, type SavedReplica, type SyncSnapshot,
 } from '../src/sync/merge';
 import { notes as seedNotes } from './sync-seed';
@@ -84,6 +84,27 @@ class Device {
       remove: Object.keys(this.synced).filter((id) => !notes[id]),
       records: this.replica.snapshot().pages.map(([id]) => id),
     });
+  }
+
+  /**
+   * Takes in someone's snapshot after committing its own writes, as a device does whose cloud lost
+   * packets. The law: the same notes, records, waiting packets and copies as receiving, in one call,
+   * every packet the snapshot covers.
+   */
+  async takeIn(snapshot: SyncSnapshot, cloud: Sent[], seed: Record<string, Note>, log: (s: string) => void) {
+    await this.sync(cloud, [], seed, log);
+    const twin = Replica.restore(JSON.parse(JSON.stringify(this.replica.save())) as SavedReplica);
+    const covered = cloud.map((s) => s.packet).filter((p) => p.seq <= (snapshot.clock[p.device] ?? 0));
+    const expected = twin.receive(covered);
+    const before = this.replica.applied();
+    const made = this.replica.takeIn(snapshot);
+    assertSame(canon(this.replica.materialize()), canon(twin.materialize()), `${this.name}: taking in a snapshot gives the notes of its packets`);
+    assertSame(records(this.replica), records(twin), `${this.name}: taking in a snapshot gives the records of its packets`);
+    assert.deepEqual(this.replica.applied(), twin.applied(), `${this.name}: taking in a snapshot applies what its packets would`);
+    assert.equal(waits(this.replica), waits(twin), `${this.name}: the same packets wait`);
+    assert.equal(made.packet && canonical(made.packet), expected.packet && canonical(expected.packet), `${this.name}: the same copies`);
+    this.send(cloud, made.packet, before, new Map(), new Set(), log);
+    await this.write(made.delta);
   }
 
   /** Commit pending local writes, then receive: the order the engine must keep. */
@@ -170,6 +191,8 @@ class Device {
     assertSame(canon(this.synced), canon(this.replica.materialize()), `${this.name}: store matches replica`);
   }
 }
+
+const waits = (replica: Replica) => replica.waiting().map(canonical).sort().join('\n');
 
 /** Sync records with keys in a fixed order, keyed by page. */
 function records(replica: Replica): string {
@@ -338,6 +361,13 @@ async function run(seed: number) {
         assert.ok(snapshot.ok);
         snapshots.push(snapshot.value);
         log(`${device.name} makes a snapshot`);
+        // A device whose cloud lost packets takes in someone's snapshot instead.
+        const taker = rnd.pick(devices)!;
+        if (rnd.chance(0.5)) {
+          const from = rnd.pick(snapshots)!;
+          await taker.takeIn(from, cloud, canonicalSeed, log);
+          log(`${taker.name} takes in a snapshot of ${JSON.stringify(from.clock)}`);
+        }
         if (devices.length < 5 && rnd.chance(0.5)) {
           const from = rnd.pick(snapshots)!;
           const name = `joiner${devices.length}`;

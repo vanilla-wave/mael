@@ -35,6 +35,8 @@ const mine = (value: string) => `appProperties has { key='${KEY}' and value='${v
 const FILES_QUERY = mine(FILE);
 // New files never go into a trashed folder: Drive would delete them with it.
 const FOLDER_QUERY = mine(FOLDER) + ` and mimeType = '${FOLDER_MIME}' and trashed = false`;
+/** Folders tried for one new file, besides the first. */
+const ATTEMPTS = 3;
 const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,size,ownedByMe,appProperties))';
 
 type DriveFile = {
@@ -115,6 +117,11 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
   const authorizedFetch = options.fetch;
   const pageSize = Math.min(1000, options.pageSize ?? 1000);
   let folderId: string | null = null;
+  /**
+   * Folders that refused a new file because they were deleted or trashed. Drive's search may list a
+   * folder for a while after it was deleted; those are never picked again by this provider object.
+   */
+  const dead = new Set<string>();
 
   /**
    * One request. Resolves with an OK response, or one whose status is in `accept`.
@@ -176,7 +183,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
       `${API}/files${query({ q: FOLDER_QUERY, pageSize: 100, spaces: 'drive', fields: 'files(id,createdTime)' })}`,
       signal,
     );
-    const folders = (found.files ?? []).filter((f) => f.id);
+    const folders = (found.files ?? []).filter((f) => f.id && !dead.has(f.id));
     folders.sort((a, b) => ((a.createdTime ?? '') < (b.createdTime ?? '') ? -1 : 1));
     if (folders.length) return (folderId = folders[0].id!);
     // A repeat after a lost answer may make a second folder; that is harmless.
@@ -275,10 +282,12 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
         try {
           file = await upload(name, data, parent, signal);
         } catch (error) {
-          // The folder was deleted since we found it: find or make another, once.
-          if (attempt === 0 && error instanceof CloudError && error.kind === 'missing') {
+          // The folder was deleted since we found it: find another, or make one. Search may still
+          // list more deleted ones, each tried once.
+          if (error instanceof CloudError && error.kind === 'missing') {
+            dead.add(parent);
             folderId = null;
-            continue;
+            if (attempt < ATTEMPTS) continue;
           }
           throw error;
         }
@@ -286,8 +295,9 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
         // In a trashed folder the file is trashed too, and Drive would delete it with the folder.
         // It stays behind as a duplicate, which readers ignore.
         if (file.trashed) {
+          dead.add(parent);
           folderId = null;
-          if (attempt === 0) continue;
+          if (attempt < ATTEMPTS) continue;
           throw new CloudError('other', 'Google Drive put the new file in the trash');
         }
         return cloudFile(file, { name, size: data.length });
