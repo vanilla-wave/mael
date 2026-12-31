@@ -580,7 +580,8 @@ test('disconnect and cancel stop a connection that is being made at once; cancel
   alice.stall(upload);
   let connecting = offer.connect();
   connecting.catch(() => {});
-  await until('bound', () => bound(tab));
+  // Uploading: the stall is spent, and the binding written.
+  await until('uploading', () => alice.requests.some(upload));
   assert.equal(await outcome(tab.sync.disconnect()), 'resolved');
   assert.equal(await bound(tab), false);
   await outcome(connecting);
@@ -596,7 +597,8 @@ test('disconnect and cancel stop a connection that is being made at once; cancel
   alice.stall(upload);
   connecting = offer.connect();
   connecting.catch(() => {});
-  await until('bound', () => bound(tab));
+  // Uploading: the stall is spent, and the binding written.
+  await until('uploading', () => alice.requests.some(upload));
   assert.equal(await outcome(offer.cancel()), 'resolved');
   assert.equal(await outcome(connecting), 'resolved');
   assert.equal(await boundTo(tab), ALICE.permissionId);
@@ -886,4 +888,82 @@ test('a preview replaced while its count hangs ends', async () => {
   await until('counting', () => alice.requests.some((r) => r.path === '/drive/v3/files'));
   await assert.rejects(tab.sync.preview(), { name: 'AbortError' });
   assert.equal(await outcome(first), 'AbortError');
+});
+
+test('a sign-in replaced while it waits for Google holds no request back', async () => {
+  accounts();
+  const p = profile();
+  const first = await p.tab();
+  await connect(first, alice);
+  first.close();
+  const tab = await p.tab();
+  await until('signin', () => state(tab) === 'signin');
+  // The first sign-in never hears from about.get; the second one does.
+  alice.stall((r) => r.path === '/drive/v3/about');
+  tab.answer(alice, alice);
+  const asked = alice.requests.filter((r) => r.path === '/drive/v3/about').length;
+  const replaced = tab.sync.signIn();
+  replaced.catch(() => {});
+  await until('asking', () => alice.requests.filter((r) => r.path === '/drive/v3/about').length > asked);
+  await tab.sync.signIn();
+  await assert.rejects(replaced, { name: 'AbortError' });
+  await edit(tab, 'weekly', 'После второго входа');
+  await until('sent', () => state(tab) === 'synced' && tab.sync.view().status.unsent === 0);
+});
+
+test('sync now in a tab without the lock ends a backoff in the tab that holds it', async () => {
+  accounts();
+  const p = profile();
+  const a = await p.tab();
+  const b = await p.tab();
+  await connect(a, alice);
+  await until('b follows', () => state(b) !== 'off');
+  alice.fail(upload, { status: 403, body: { error: { errors: [{ reason: 'storageQuotaExceeded' }], code: 403, message: 'The user has exceeded their Drive storage quota' } } });
+  await edit(a, 'weekly', 'Места нет');
+  await until('full', () => state(a) === 'full');
+  // Space freed; the person asks for sync where the lock is not.
+  await b.sync.sync();
+  // Sooner than the backoff of a first failure (at least a second).
+  await until('sent at once', () => state(a) === 'synced' && a.sync.view().status.unsent === 0, 600);
+});
+
+test('a disconnect while signing in again ends both without a crash', async () => {
+  accounts();
+  const p = profile();
+  const platform = desktop();
+  const tab = await p.tab(platform);
+  await connect(tab, alice);
+  // Once the sign-in returned and the binding was read, the next look at the account waits for a disconnect.
+  const signIn = platform.signIn.signIn;
+  let armed = false;
+  platform.signIn.signIn = async (signal) => {
+    const account = await signIn(signal);
+    armed = true;
+    return account;
+  };
+  const account = platform.signIn.account;
+  let looks = 0;
+  let disconnecting: Promise<void> | null = null;
+  platform.signIn.account = async () => {
+    if (armed && ++looks === 2) await (disconnecting = tab.sync.disconnect());
+    return account();
+  };
+  platform.answer(alice);
+  const outcomeOfSignIn = await tab.sync.signIn().then(() => 'resolved', (e: Error) => e.constructor.name);
+  assert.notEqual(outcomeOfSignIn, 'TypeError');
+  await disconnecting;
+  assert.equal(state(tab), 'off');
+  assert.equal(await bound(tab), false);
+});
+
+test('a preview started while a cancel undoes the one before leaves neither account', async () => {
+  accounts();
+  const p = profile();
+  const tab = await p.tab();
+  tab.answer(alice, 'close');
+  const first = await tab.sync.preview();
+  const cancelling = first.cancel();
+  await assert.rejects(tab.sync.preview(), { name: 'AbortError' });
+  await cancelling;
+  assert.equal(p.storage.getItem('mael:google-account'), null);
 });

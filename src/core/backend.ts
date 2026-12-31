@@ -83,9 +83,10 @@ export type SyncCommit = {
  * A write to storage that the engine of this tab did not make. 'saved': a note write of this tab
  * (a save, or a journal it replayed) is stored. 'edited': another tab wrote notes. 'synced': another
  * tab made a sync commit, with or without notes: an exchange, connecting or disconnecting.
- * 'wake', which is no write: another tab asked to exchange now (see nudge()).
+ * 'wake' and 'sync', which are no writes: another tab came to the front, or the person asked it to
+ * exchange now (see nudge()).
  */
-export type Written = 'saved' | 'edited' | 'synced' | 'wake';
+export type Written = 'saved' | 'edited' | 'synced' | 'wake' | 'sync';
 
 /** Storage that keeps sync records and pending marks in the same database as the notes. */
 export type SyncBackend = Backend & {
@@ -100,8 +101,8 @@ export type SyncBackend = Backend & {
    * reaches a store as StaleWrite, and a sync commit that changed notes through watch. Returns an unsubscribe.
    */
   written(listener: (what: Written) => void): () => void;
-  /** Tells the other tabs' engines to exchange now, as 'wake': the tab that holds the lock does. Writes nothing. */
-  nudge(): void;
+  /** Tells the other tabs' engines to wake, or to exchange now: the tab that holds the lock does. Writes nothing. */
+  nudge(what: 'wake' | 'sync'): void;
 };
 
 /** Ids whose pending mark a store write sets. */

@@ -224,18 +224,39 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
 
   // ---- The engine ----
 
-  /** Sign-ins and sign-outs of this object under way, and a count of every one begun or ended. */
-  let signing = 0;
+  /**
+   * The current sign-in of this object until it settles; a newer one aborts it and takes its place, so
+   * a replaced one never holds requests back. Sign-outs under way. A count of every one begun or ended.
+   */
+  let signing: AbortController | null = null;
+  let signingOut = 0;
   let epoch = 0;
-  /** Runs a sign-in or a sign-out of this object: no request leaves while one may change the account. */
+  /** Runs a sign-out of this object: no request leaves while it may change the account. */
   async function changing<T>(run: () => Promise<T>): Promise<T> {
-    [signing, epoch] = [signing + 1, epoch + 1];
+    [signingOut, epoch] = [signingOut + 1, epoch + 1];
     try {
       return await run();
     } finally {
-      [signing, epoch] = [signing - 1, epoch + 1];
+      [signingOut, epoch] = [signingOut - 1, epoch + 1];
     }
   }
+  /** Opens the sign-in, as the current one: the one before is aborted. Ends when the caller's signal aborts. */
+  function openSignIn(signal?: AbortSignal): Promise<GoogleAccount> {
+    signing?.abort();
+    const mine = (signing = new AbortController());
+    const stop = () => mine.abort();
+    if (signal?.aborted) stop();
+    signal?.addEventListener('abort', stop);
+    epoch++;
+    return google!.signIn(mine.signal).finally(() => {
+      // Also a replaced one: a request asked while it ended does not leave.
+      epoch++;
+      if (signing === mine) signing = null;
+      signal?.removeEventListener('abort', stop);
+    });
+  }
+  /** No sign-in or sign-out of this object may change the account now. */
+  const settled = () => !signing && !signingOut;
 
   const providers = new Map<string, CloudProvider>();
   /**
@@ -278,8 +299,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     if (!provider) {
       const fetch: AuthorizedFetch = async (url, init) => {
         const asked = epoch;
-        const holds = !signing && (await google!.account())?.id === id;
-        if (!holds || signing || asked !== epoch) throw new CloudError('auth', 'Sign in to Google again');
+        const holds = settled() && (await google!.account())?.id === id;
+        if (!holds || !settled() || asked !== epoch) throw new CloudError('auth', 'Sign in to Google again');
         return timed(url, init);
       };
       providers.set(id, (provider = makeProvider(fetch)));
@@ -378,7 +399,10 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   function heard(what: Written) {
     if (unknown) void refresh();
     if (what === 'saved') return engine?.edited();
-    if (what === 'wake') return engine && !stopped && !joining ? engine.wake() : undefined;
+    if (what === 'wake' || what === 'sync') {
+      if (!engine || stopped || joining) return;
+      return what === 'wake' ? engine.wake() : void engine.sync();
+    }
     // Without an engine, or with one a failed disconnect stopped, only a sync commit can have moved the binding.
     if (!engine || stopped) return what === 'synced' ? void refresh() : undefined;
     if (what === 'synced') return start();
@@ -400,18 +424,24 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     const mine = ++attempt;
     const replaced = unconfirmed;
     const before = replaced ? Promise.resolve(replaced.prior) : google!.account().catch(() => null);
-    const signed = changing(() => google!.signIn(signal));
+    const signed = openSignIn(signal);
     const prior = await before;
     let mark: Replaced | null = null;
+    /** A connection took this sign-in over: it undoes it, whatever sign-in came after. */
+    let owned = false;
+    /** This sign-in, not a newer one, is to undo what it signed in. */
+    const mayUndo = () => owned ? !signing && unconfirmed?.account.id !== account?.id : mine === attempt;
     /**
      * Forgets what this sign-in, or one it replaced, signed in, unless it was signed in before, the
-     * notebook belongs to it, or a newer sign-in came. Another tab's sign-in is left alone.
+     * notebook belongs to it, or a newer sign-in is responsible for it. Another tab's sign-in is left alone.
      */
     const undo = async (report = false) => {
-      if (mine !== attempt) return;
-      if (unconfirmed === mark || unconfirmed === replaced) unconfirmed = null;
+      if (!mayUndo()) return;
       const current = (await google!.account().catch(() => null))?.id;
-      if (!current || current === prior?.id || current === bound || mine !== attempt) return;
+      // A sign-in that began meanwhile took this one over, and undoes it if it fails.
+      if (!mayUndo()) return;
+      if (unconfirmed === mark || unconfirmed === replaced) unconfirmed = null;
+      if (!current || current === prior?.id || current === bound) return;
       if (current !== account?.id && current !== replaced?.account.id) return;
       await changing(() => google!.signOut()).catch(() => {
         if (report) throw new NotSignedOut('The Google account is still signed in on this device');
@@ -419,6 +449,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     };
     /** Nothing is to undo any more: the account is the notebook's, or a connection takes it over. */
     const confirm = () => {
+      owned = true;
       if (unconfirmed === mark) unconfirmed = null;
     };
     let account: GoogleAccount | undefined;
@@ -443,7 +474,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     try {
       await refresh();
       if (bound !== null || making) throw new AlreadyConnected('The notebook is connected already');
-      if (mine !== attempt || signal?.aborted) throw abortError();
+      if (unknown) throw new Error('Could not read the connection on this device');
+      if (mine !== attempt || signal?.aborted || closed) throw abortError();
       const made = (candidate = newEngine(account.id));
       const stop = () => made.stop();
       signal?.addEventListener('abort', stop);
@@ -484,6 +516,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         const own = await serial(async () => {
           await follow();
           if (closed || cancelled) throw abortError();
+          if (unknown) throw new Error('Could not read the connection on this device');
           // Connected meanwhile, by another tab: to this account its engine runs here already.
           if (bound === account.id) return false;
           if (bound !== null) throw new AlreadyConnected('The notebook is connected to another account');
@@ -503,10 +536,13 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         await refresh();
         if (bound === null) throw abortError();
         if (bound !== account.id) throw new AlreadyConnected('The notebook is connected to another account');
-        // The address the person confirmed; the sign-in may hold another account by now.
-        keep(account);
-        known = { ...account };
-        changed();
+        // The address the person confirmed, once storage showed the binding; the sign-in may hold
+        // another account by now. Not read: the engine reads storage itself, and the binding is followed.
+        if (!unknown) {
+          keep(account);
+          known = { ...account };
+          changed();
+        }
         // What other tabs wrote while this one joined; a join a cancel cut short goes on from here.
         start();
       } catch (e) {
@@ -619,12 +655,12 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         stopped = false;
         engine.start();
       }
-      // A tab that waits for the lock exchanges nothing itself: the tab that holds it does.
-      (backend as SyncBackend).nudge();
+      // A tab that waits for the lock exchanges nothing itself: the tab that holds it does, at once.
+      (backend as SyncBackend).nudge('sync');
       await engine.sync();
     },
     async signIn(signal) {
-      const { account, undo, confirm } = await signInNow(signal);
+      const { mine, account, undo, confirm } = await signInNow(signal);
       await refresh();
       if (account.id !== bound || !engine) {
         await undo();
@@ -636,21 +672,26 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       }
       confirm();
       await learn();
+      // A disconnect, a close or another tab may have moved the binding meanwhile.
+      const current = engine;
+      if (closed || mine !== attempt || account.id !== bound || !current) return;
       if (stopped) {
         stopped = false;
-        engine.start();
+        current.start();
       }
-      await engine.sync();
+      await current.sync();
     },
     wake() {
       if (unknown) void refresh();
       if (!engine || stopped || joining) return;
       engine.wake();
-      (backend as SyncBackend).nudge();
+      (backend as SyncBackend).nudge('wake');
     },
     close() {
       closed = true;
+      attempt++;
       unwritten();
+      signing?.abort();
       offered?.drop();
       counting?.stop();
       making?.stop();

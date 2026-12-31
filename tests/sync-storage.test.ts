@@ -139,7 +139,7 @@ for (const [name, kit] of Object.entries(kits)) {
       assert.deepEqual(heard, ['saved']);
       await commit(backend);
       assert.deepEqual(heard, ['saved'], 'no echo of its own sync commit');
-      backend.nudge();
+      backend.nudge('sync');
       assert.deepEqual(heard, ['saved'], 'a nudge is for the other tabs');
       stop();
       store.update('a', { title: 'Ещё' });
