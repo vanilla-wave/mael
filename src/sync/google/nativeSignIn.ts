@@ -369,8 +369,9 @@ export function iosGoogle(load: () => Promise<NitroSignIn>, ids: { ios: string; 
         // slot of the queue: before any newer sign-in's window, so a newer session is never touched.
         let tokens: { accessToken: string };
         try {
-          if (!wanted()) throw abortError();
           tokens = await nitro.getTokens();
+          // Checked after the last wait of this slot: only then is the answer kept.
+          if (!wanted()) throw abortError();
         } catch (error) {
           await nitro.signOut().catch(() => {});
           if ((error as Error).name === 'AbortError') return null;

@@ -694,6 +694,33 @@ test('iOS: a replaced sign-in whose window answers, then a newer one cancelled, 
   assert.equal(await env.signIn.account(), null);
 });
 
+test('iOS: a sign-in aborted or replaced while its tokens are fetched leaves no session', { timeout: 2000 }, async () => {
+  for (const giveUp of ['abort', 'replace'] as const) {
+    const env = ios();
+    const controller = new AbortController();
+    let release!: () => void;
+    env.nitro.hold = new Promise<void>((resolve) => (release = env.nitro.release = resolve));
+    const signing = env.signIn.signIn(controller.signal).catch((e) => e);
+    await tick();
+    env.nitro.choose({ account: ALICE });
+    await tick();
+    // The window answered; its tokens are still on the way.
+    let newer: Promise<unknown> | null = null;
+    if (giveUp === 'abort') controller.abort();
+    else newer = env.signIn.signIn().catch((e) => e);
+    env.nitro.hold = null;
+    release();
+    assert.ok(isAbort(await signing), giveUp);
+    await tick();
+    if (newer) {
+      env.nitro.choose('cancel');
+      assert.ok(isAbort(await newer));
+    }
+    assert.equal(env.nitro.keychain, null, giveUp);
+    assert.equal(await env.signIn.account(), null, giveUp);
+  }
+});
+
 test('iOS: an aborted request settles while its 401 clean-up waits behind a window', { timeout: 2000 }, async () => {
   const env = await iosConnected();
   // The token checked at sign-in comes back from the cache, so the request itself gets the 401.
