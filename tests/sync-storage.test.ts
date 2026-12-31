@@ -1,0 +1,889 @@
+// One contract for every backend: memory, IndexedDB (fake-indexeddb) and SQLite (Node's engine).
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { IDBObjectStore, indexedDB } from 'fake-indexeddb';
+import { StaleWrite, memoryBackend, type SyncBackend, type WriteBatch } from '../src/core/backend';
+import { exportArchive } from '../src/core/archive';
+import { newId, openStoreWith, type Note, type Snapshot, type Store } from '../src/core/index';
+import { indexedDbBackend } from '../src/core/storage';
+
+const shim = path.join(__dirname, 'support', 'expo-sqlite.mjs');
+registerHooks({
+  resolve: (specifier, context, next) =>
+    specifier === 'expo-sqlite' ? { url: pathToFileURL(shim).href, shortCircuit: true } : next(specifier, context),
+});
+
+type Sqlite = typeof import('../src/core/storage.native');
+type Control = { directory: string; failAfter: number };
+let sqliteBackend: Sqlite['sqliteBackend'];
+let control: Control;
+const directory = mkdtempSync(path.join(tmpdir(), 'mael-sqlite-'));
+before(async () => {
+  ({ sqliteBackend } = await import('../src/core/storage.native'));
+  ({ control } = await import(shim));
+  control.directory = directory;
+});
+after(() => rmSync(directory, { recursive: true, force: true }));
+
+// Fail the n-th object store write from now, inside its transaction, like a crash would.
+let idbFailAfter = Infinity;
+for (const method of ['put', 'delete'] as const) {
+  const original = IDBObjectStore.prototype[method] as (...args: unknown[]) => IDBRequest;
+  (IDBObjectStore.prototype as unknown as Record<string, unknown>)[method] = function (this: IDBObjectStore, ...args: unknown[]) {
+    if (idbFailAfter-- <= 0) {
+      idbFailAfter = Infinity;
+      throw new Error('Simulated crash');
+    }
+    return original.apply(this, args);
+  };
+}
+
+const page = (id: string, parentId: string | null, order: number, title = id): Note => ({
+  id, parentId, title, icon: '', cover: '', blocks: [{ id: 'x', type: 'text', text: 'Текст ' + id }],
+  favorite: false, deletedAt: null, createdAt: 1, updatedAt: 1, order,
+});
+const seed = (): Snapshot => ({
+  notes: { a: page('a', null, 0), c: page('c', 'a', 0), b: page('b', null, 1) },
+  selectedId: 'a',
+  expanded: [],
+});
+const options = { saveDelay: 60000, retryDelay: 60000 };
+const sorted = (ids: Iterable<string>) => [...ids].sort();
+const json = (note: Note) => JSON.stringify(note);
+
+async function until(condition: () => boolean) {
+  for (let i = 0; !condition(); i++) {
+    if (i > 500) throw new Error('Timed out');
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+/** Plays the engine: takes every mark, optionally with more changes. */
+async function commit(backend: SyncBackend, extra: Partial<Parameters<SyncBackend['commitSync']>[0]> = {}) {
+  const read = await backend.readSync();
+  await backend.commitSync({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(), clear: read.pending, ...extra });
+}
+const pending = async (backend: SyncBackend) => sorted((await backend.readSync()).pending);
+
+type Kit = { make(db: string): SyncBackend; crash?(n: number): void };
+let run = 0;
+const kits: Record<string, Kit> = {
+  memory: (() => {
+    const made = new Map<string, SyncBackend>();
+    return {
+      make: (db) => made.get(db) ?? made.set(db, memoryBackend()).get(db)!,
+    };
+  })(),
+  IndexedDB: {
+    make: (db) => indexedDbBackend(`contract-${run}-${db}`, indexedDB),
+    crash: (n) => (idbFailAfter = n),
+  },
+  SQLite: {
+    make: (db) => sqliteBackend(`contract-${run}-${db}.db`),
+    crash: (n) => (control.failAfter = n),
+  },
+};
+
+for (const [name, kit] of Object.entries(kits)) {
+  describe(name, () => {
+    before(() => void run++);
+
+    test('every note write marks its pages, deletions included, and selection marks nothing', async () => {
+      const backend = kit.make('marks');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      assert.deepEqual(await pending(backend), ['a', 'b', 'c'], 'first-launch seed');
+      await commit(backend);
+      store.select('b');
+      store.toggle('a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), [], 'selection and expanded branches');
+
+      store.update('a', { title: 'Правка' });
+      const id = store.create(null);
+      store.trash('a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), sorted(['a', 'c', id]));
+      await commit(backend);
+      store.purge('a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), ['a', 'c'], 'permanent deletion');
+      assert.deepEqual((await backend.readSync(['a', 'c'])).notes, []);
+      await commit(backend);
+
+      const archive = exportArchive({ notes: { z: page('z', null, 0) }, selectedId: 'z', expanded: [] });
+      store.importArchive(archive);
+      await store.flush();
+      const imported = Object.keys(store.getSnapshot().notes).filter((x) => x !== id && x !== 'b');
+      assert.deepEqual(await pending(backend), imported);
+    });
+
+    test('a sync commit writes notes, records and cleared marks together without marking its own notes', async () => {
+      const backend = kit.make('commit');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      const before = await backend.readSync();
+      await commit(backend, {
+        put: [['remote', json(page('remote', null, 5))], ['a', json(page('a', null, 0, 'Из облака'))]],
+        remove: ['b'],
+        putRecords: [['cursor', '1'], ['device', 'd1']],
+        clear: ['a', 'b'],
+      });
+      const read = await backend.readSync(['remote', 'a', 'b']);
+      assert.deepEqual(read.pending, ['c']);
+      assert.notEqual(read.revision, before.revision);
+      assert.deepEqual(sorted(read.notes.map(([id]) => id)), ['a', 'c', 'remote']);
+      assert.deepEqual(new Map(read.records), new Map([['cursor', '1'], ['device', 'd1']]));
+      assert.equal((await backend.readSync('all')).notes.length, 3);
+
+      // Records alone leave the notebook revision, and so every open store, alone.
+      await commit(backend, { putRecords: [['device', 'd2']], removeRecords: ['cursor'], clear: [] });
+      const records = await backend.readSync();
+      assert.equal(records.revision, read.revision);
+      assert.deepEqual(records.records, [['device', 'd2']]);
+      assert.deepEqual(records.pending, ['c']);
+    });
+
+    test('a commit on an outdated read is refused whole and cannot swallow a later edit', async () => {
+      const backend = kit.make('stale');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const read = await backend.readSync();
+      store.update('a', { title: 'После чтения' });
+      await store.flush();
+      const attempt = {
+        revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(),
+        put: [['x', json(page('x', null, 9))]] as Array<[string, string]>, putRecords: [['k', 'v']] as Array<[string, string]>,
+        clear: ['a'],
+      };
+      await assert.rejects(backend.commitSync(attempt), StaleWrite);
+      const after = await backend.readSync(['x']);
+      assert.deepEqual(after.pending, ['a']);
+      assert.deepEqual(after.notes.map(([id]) => id), ['a']);
+      assert.deepEqual(after.records, []);
+
+      // Two engines on the same read: only the first one commits, even without notes.
+      const shared = await backend.readSync();
+      const records = (value: string) => ({
+        revision: shared.revision, syncRevision: shared.syncRevision, nextRevision: newId(), putRecords: [['seq', value]] as Array<[string, string]>,
+      });
+      await backend.commitSync(records('1'));
+      await assert.rejects(backend.commitSync(records('2')), StaleWrite);
+      assert.deepEqual((await backend.readSync()).records, [['seq', '1']]);
+    });
+
+    test('the open store shows a sync commit, keeps what is being typed and remounts nothing', async () => {
+      const backend = kit.make('open');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const c = store.getSnapshot().notes.c;
+      const key = store.editorKey('a');
+      store.update('a', { title: 'Набираю' });
+      await commit(backend, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+      await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+      const snap = store.getSnapshot();
+      assert.equal(snap.notes.a.title, 'Набираю');
+      assert.equal(snap.notes.c, c, 'an unaffected page keeps its object');
+      assert.equal(store.editorKey('a'), key);
+      assert.equal(snap.selectedId, 'a');
+      await store.flush();
+      assert.deepEqual(await pending(backend), ['a']);
+      const reopened = (await openStoreWith(seed(), kit.make('open'), options)).getSnapshot();
+      assert.equal(reopened.notes.a.title, 'Набираю');
+      assert.equal(reopened.notes.b.title, 'Из облака');
+    });
+
+    test('a page changed on both sides keeps both versions and the editor of the local one', async () => {
+      const backend = kit.make('both');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const key = store.editorKey('a');
+      store.update('a', { title: 'Моя версия' });
+      await commit(backend, { put: [['a', json(page('a', null, 0, 'Чужая версия'))]] });
+      await until(() => store.getSnapshot().notes.a.title === 'Чужая версия');
+      const snap = store.getSnapshot();
+      const copy = snap.notes[snap.selectedId!];
+      assert.equal(copy.title, 'Моя версия');
+      assert.equal(copy.conflictOf, 'a');
+      assert.equal(store.editorKey(copy.id), key, 'the editor being typed in is not remounted');
+      await store.flush();
+      assert.deepEqual(await pending(backend), [copy.id]);
+    });
+
+    test('a save racing a sync commit ends in one of them or StaleWrite, never another error', async () => {
+      const backend = kit.make('race');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      for (let i = 0; i < 20; i++) {
+        const read = await backend.readSync('all');
+        const results = await Promise.allSettled([
+          backend.write({ revision: read.revision, nextRevision: newId(), put: [['a', json(page('a', null, 0, 'Своя ' + i))]], remove: [] }),
+          backend.commitSync({
+            revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(), clear: read.pending,
+            put: [['b', json(page('b', null, 1, 'Чужая ' + i))]],
+          }),
+        ]);
+        for (const r of results) if (r.status === 'rejected') assert.ok(r.reason instanceof StaleWrite, String(r.reason));
+        assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1, 'exactly one of them wins');
+        const after = await backend.readSync();
+        // A save that won keeps its mark; one that lost left nothing behind.
+        assert.equal(after.pending.includes('a'), results[0].status === 'fulfilled');
+      }
+    });
+
+    test('a write on an old revision is refused, also when it only changes the selection', async () => {
+      const backend = kit.make('stale-ui');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      const old = (await backend.readSync()).revision;
+      await commit(backend, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+      await assert.rejects(backend.write({ revision: old, put: [], remove: [], ui: '{"selectedId":"b","expanded":[]}' }), StaleWrite);
+    });
+
+    test('any note write after the read refuses the commit, even one that brings back an old revision', async () => {
+      const backend = kit.make('replayed');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      await commit(backend);
+      const r1 = newId();
+      await backend.write({ revision: (await backend.readSync()).revision, nextRevision: r1, put: [['a', json(page('a', null, 0, 'Первая'))]], remove: [] });
+      const read = await backend.readSync();
+      const r2 = newId();
+      await backend.write({ revision: r1, nextRevision: r2, put: [['a', json(page('a', null, 0, 'Вторая'))]], remove: [] });
+      // A closed tab's journal replayed on top: it reuses the revision the engine read.
+      await backend.write({ revision: r2, nextRevision: r1, put: [['c', json(page('c', 'a', 0, 'Из журнала'))]], remove: [] });
+      assert.equal((await backend.readSync()).revision, read.revision);
+      await assert.rejects(backend.commitSync({
+        revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(), clear: read.pending,
+      }), StaleWrite);
+      // A note write without a new revision cannot slip past either.
+      const again = await backend.readSync();
+      await backend.write({ put: [['b', json(page('b', null, 1, 'Без ревизии'))]], remove: [] });
+      await assert.rejects(backend.commitSync({
+        revision: again.revision, syncRevision: again.syncRevision, nextRevision: newId(), clear: again.pending,
+      }), StaleWrite);
+      assert.ok((await pending(backend)).includes('b'));
+    });
+
+    if (kit.crash) {
+      test('a crash at any point of a write or a sync commit applies all of it or nothing', async () => {
+        for (let n = 0, crashed = true; crashed; n++) {
+          crashed = false;
+          const backend = kit.make('crash-' + n);
+          const store = await openStoreWith(seed(), backend, options);
+          await store.flush();
+          await commit(backend);
+          const read = await backend.readSync('all');
+          const batch: WriteBatch = {
+            revision: read.revision, nextRevision: newId(),
+            put: [['a', json(page('a', null, 0, 'Новое'))], ['n', json(page('n', null, 3))]], remove: ['b'],
+          };
+          kit.crash!(n);
+          await backend.write(batch).catch(() => (crashed = true));
+          kit.crash!(Infinity);
+          const written = await backend.readSync('all');
+          if (crashed) assert.deepEqual(written, read, `write crashed after ${n} steps`);
+          else assert.deepEqual(sorted(written.pending), ['a', 'b', 'n']);
+
+          kit.crash!(n);
+          await commit(backend, {
+            put: [['r', json(page('r', null, 4))]], remove: ['c'], putRecords: [['seq', String(n)]],
+          }).catch(() => (crashed = true));
+          kit.crash!(Infinity);
+          const committed = await backend.readSync('all');
+          if (committed.syncRevision === written.syncRevision) {
+            assert.ok(crashed);
+            assert.deepEqual(committed, written, `sync commit crashed after ${n} steps`);
+          } else {
+            assert.deepEqual(committed.pending, []);
+            assert.deepEqual(committed.records, [['seq', String(n)]]);
+            const expected = written.notes.map(([id]) => id).filter((id) => id !== 'c').concat('r');
+            assert.deepEqual(sorted(committed.notes.map(([id]) => id)), sorted(expected));
+          }
+        }
+      });
+    }
+  });
+}
+
+test('a sync commit through another SQLite connection reaches the open store', async () => {
+  const store = await openStoreWith(seed(), sqliteBackend('connections.db'), options);
+  await store.flush();
+  await commit(sqliteBackend('connections.db'), { put: [['b', json(page('b', null, 1, 'Через другое соединение'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Через другое соединение');
+});
+
+test('other tabs show a sync commit made in one of them', async () => {
+  const store = await openStoreWith(seed(), indexedDbBackend('tabs', indexedDB), options);
+  await store.flush();
+  const engineTab = indexedDbBackend('tabs', indexedDB);
+  await commit(engineTab, { put: [['b', json(page('b', null, 1, 'Из другой вкладки'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Из другой вкладки');
+});
+
+test('replaying a closed tab\'s journal marks what it writes, also after a sync commit', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('journal-marks', indexedDB);
+  const engine = make();
+  // No other store stays open: it would reload on the sync commit and replay the journal first.
+  await engine.write({ revision: '', nextRevision: newId(), put: Object.values(seed().notes).map((n) => [n.id, json(n)]), remove: [], initialize: true });
+  await commit(engine);
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
+  closing.update('a', { title: 'Перед закрытием' });
+  closing.update('b', { title: 'Тоже перед закрытием' });
+  void closing.flush();
+  assert.ok(closing.prepareClose());
+  closingTab.close();
+  await commit(engine, { put: [['a', json(page('a', null, 0, 'Из облака'))]] });
+
+  const restored = (await openStoreWith(seed(), make(), options)).getSnapshot();
+  const copy = Object.values(restored.notes).find((n) => n.conflictOf === 'a')!;
+  assert.equal(copy.title, 'Перед закрытием');
+  assert.equal(restored.notes.a.title, 'Из облака');
+  assert.equal(restored.notes.b.title, 'Тоже перед закрытием');
+  assert.deepEqual(await pending(engine), sorted(['b', copy.id]));
+});
+
+// ---- upgrades ----------------------------------------------------------------------------
+
+const v1Notes: Array<[string, string]> = [['a', json(page('a', null, 0))], ['broken', '{'], ['c', json(page('c', 'a', 0))]];
+
+function openIdb(name: string, version?: number): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = version ? indexedDB.open(name, version) : indexedDB.open(name);
+    req.onupgradeneeded = () => {
+      // Exactly what version 1 creates.
+      req.result.createObjectStore('notes');
+      req.result.createObjectStore('meta');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbVersion1(name: string): Promise<IDBDatabase> {
+  const db = await openIdb(name, 1);
+  const tx = db.transaction(['notes', 'meta'], 'readwrite');
+  for (const [id, value] of v1Notes) tx.objectStore('notes').put(value, id);
+  tx.objectStore('meta').put('r1', 'revision');
+  tx.objectStore('meta').put(true, 'initialized');
+  tx.objectStore('meta').put('{"selectedId":"c","expanded":["a"]}', 'ui');
+  await new Promise((resolve) => (tx.oncomplete = resolve));
+  return db;
+}
+
+test('IndexedDB 1 upgrades with every record kept and marked, while an old tab closes in time', async () => {
+  const old = await idbVersion1('upgrade');
+  let notified = false;
+  // What version 1 does when a newer tab upgrades.
+  old.onversionchange = () => {
+    notified = true;
+    old.close();
+  };
+  const backend = indexedDbBackend('upgrade', indexedDB);
+  const store = await openStoreWith(seed(), backend, options);
+  assert.ok(notified);
+  assert.equal(store.unreadableCount(), 1);
+  assert.equal(store.getSnapshot().selectedId, 'c');
+  assert.deepEqual(sorted(Object.keys(store.getSnapshot().notes)), ['a', 'c']);
+  assert.deepEqual(await pending(backend), ['a', 'broken', 'c']);
+  assert.deepEqual((await backend.readSync(['broken'])).notes.find(([id]) => id === 'broken'), ['broken', '{']);
+  await assert.rejects(openIdb('upgrade', 1), { name: 'VersionError' }, 'version 1 code refuses it');
+});
+
+test('an interrupted IndexedDB upgrade leaves version 1 as it was', async () => {
+  (await idbVersion1('interrupted')).close();
+  idbFailAfter = 1;
+  await assert.rejects(indexedDbBackend('interrupted', indexedDB).load());
+  idbFailAfter = Infinity;
+  const db = await openIdb('interrupted');
+  assert.equal(db.version, 1);
+  assert.deepEqual(Array.from(db.objectStoreNames).sort(), ['meta', 'notes']);
+  db.close();
+  const backend = indexedDbBackend('interrupted', indexedDB);
+  assert.equal((await backend.load()).notes.length, 3);
+  assert.deepEqual(await pending(backend), ['a', 'broken', 'c']);
+});
+
+function sqliteVersion1(file: string) {
+  const db = new DatabaseSync(path.join(directory, file));
+  // Exactly what version 1 creates.
+  db.exec(`PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+    PRAGMA user_version = 1;`);
+  for (const [id, value] of v1Notes) db.prepare('INSERT INTO notes (id, data) VALUES (?, ?)').run(id, value);
+  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('revision', 'r1');
+  db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('initialized', 'true');
+  db.close();
+}
+const sqliteSchema = (file: string) => {
+  const db = new DatabaseSync(path.join(directory, file));
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map((r) => r.name);
+    return { version: (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, tables };
+  } finally {
+    db.close();
+  }
+};
+
+test('SQLite 1 upgrades with every record kept and marked; a crash during the upgrade leaves it as it was', async () => {
+  sqliteVersion1('upgrade.db');
+  let n = 0;
+  for (; ; n++) {
+    control.failAfter = n;
+    const failed = await sqliteBackend('upgrade.db').load().then(() => false, () => true);
+    control.failAfter = Infinity;
+    if (sqliteSchema('upgrade.db').version === 2) break;
+    assert.ok(failed);
+    assert.deepEqual(sqliteSchema('upgrade.db'), { version: 1, tables: ['meta', 'notes'] }, `crash after ${n} steps`);
+  }
+  assert.ok(n >= 9, 'each step of the upgrade was interrupted once');
+  assert.deepEqual(sqliteSchema('upgrade.db'), { version: 2, tables: ['meta', 'notes', 'pending', 'sync'] });
+  const backend = sqliteBackend('upgrade.db');
+  const store = await openStoreWith(seed(), backend, options);
+  assert.equal(store.unreadableCount(), 1);
+  assert.deepEqual(sorted(Object.keys(store.getSnapshot().notes)), ['a', 'c']);
+  assert.deepEqual(await pending(backend), ['a', 'broken', 'c']);
+});
+
+test('a newer database is refused without being touched', async () => {
+  const file = path.join(directory, 'future.db');
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL); PRAGMA user_version = 3;');
+  db.close();
+  const bytes = readFileSync(file);
+  const files = readdirSync(directory).sort();
+  const backend = sqliteBackend('future.db');
+  await assert.rejects(backend.load(), /newer/);
+  await assert.rejects(backend.readSync(), /newer/);
+  assert.deepEqual(readFileSync(file), bytes);
+  assert.deepEqual(readdirSync(directory).sort(), files);
+
+  const idb = await openIdb('future', 3);
+  idb.close();
+  await assert.rejects(indexedDbBackend('future', indexedDB).readSync(), { name: 'VersionError' });
+});
+
+test('a store keeps its own unsaved state across a sync commit that only changes records', async () => {
+  let loads = 0;
+  const backend = memoryBackend();
+  const store: Store = await openStoreWith(seed(), { ...backend, load: () => (loads++, backend.load()) }, options);
+  await store.flush();
+  await commit(backend, { putRecords: [['device', 'd']] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(loads, 1, 'no reload without note changes');
+});
+
+test('a save that comes due while a sync commit reloads the store keeps the typed text', async () => {
+  const inner = memoryBackend();
+  let gate: Promise<void> | null = null;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => (await gate, inner.load()),
+    write: async (batch) => (await gate, inner.write(batch)),
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 1, retryDelay: 60000 });
+  await store.flush();
+  let open!: () => void;
+  gate = new Promise((resolve) => (open = resolve));
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  store.update('a', { title: 'Набираю' });
+  // The save timer fires while the reload is still reading.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  gate = null;
+  open();
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+  await store.flush();
+  assert.equal(store.getSnapshot().notes.a.title, 'Набираю');
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Набираю');
+  assert.deepEqual(sorted(inner.data.pending), ['a']);
+});
+
+test('a sync commit whose reload fails once is shown after the retry', async () => {
+  const inner = memoryBackend();
+  let fail = false;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (!fail) return inner.load();
+      fail = false;
+      throw new Error('Read failed');
+    },
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 60000, retryDelay: 1 });
+  await store.flush();
+  fail = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+});
+
+test('while a reload after a sync commit keeps failing, the store reports an error and writes nothing', async () => {
+  const inner = memoryBackend();
+  let failing = false;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (failing) throw new Error('Read failed');
+      return inner.load();
+    },
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 1, retryDelay: 1, maxRetryDelay: 5 });
+  await store.flush();
+  failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Набираю' });
+  store.select('b');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(store.status(), 'error');
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'a', 'nothing written on an old read');
+  failing = false;
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака' && store.status() === 'saved');
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Набираю');
+});
+
+test('leaving the page while a sync commit reloads the store backs up the typed text at once', async () => {
+  const inner = memoryBackend();
+  let gate: Promise<void> | null = null;
+  let backup: WriteBatch[] = [];
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => (await gate, inner.load()),
+    checkpoint: (batches) => ((backup = batches), true),
+  };
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  let open!: () => void;
+  gate = new Promise((resolve) => (open = resolve));
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  store.update('a', { title: 'Перед уходом' });
+  // What the page hide handler does; the page may be gone before anything is awaited.
+  const flushing = store.flush();
+  const backedUp = backup.flatMap((batch) => batch.put).find(([id]) => id === 'a');
+  assert.equal(backedUp && JSON.parse(backedUp[1]).title, 'Перед уходом');
+  gate = null;
+  open();
+  await flushing;
+  assert.equal(JSON.parse(inner.data.notes.get('a') as string).title, 'Перед уходом');
+});
+
+test('a reload never reuses the revision of a journal another tab replayed', async () => {
+  const inner = memoryBackend();
+  let failing = false;
+  let backup: WriteBatch[] = [];
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (failing) throw new Error('Read failed');
+      return inner.load();
+    },
+    checkpoint: (batches) => ((backup = batches), true),
+  };
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Черновик' });
+  await store.flush();
+  const journaled = backup.at(-1)!.nextRevision!;
+  await inner.write({ revision: (await inner.load()).revision, nextRevision: journaled, put: [['a', json(store.getSnapshot().notes.a)]], remove: [] });
+  // Another edit stays unsaved across the reload.
+  store.update('c', { title: 'Ещё правка' });
+  failing = false;
+  store.retry();
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+  await store.flush();
+  assert.notEqual((await inner.load()).revision, journaled, 'the write moved the notebook revision on');
+});
+
+test('a reload that clears every unsaved edit drops the close journal and its revision', async () => {
+  const inner = memoryBackend();
+  let failing = false;
+  let backup: WriteBatch[] = [];
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (failing) throw new Error('Read failed');
+      return inner.load();
+    },
+    checkpoint: (batches) => ((backup = batches), true),
+  };
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Черновик' });
+  await store.flush();
+  const journaled = backup.at(-1)!.nextRevision!;
+  // Another tab replays that journal while this one still cannot read.
+  await inner.write({ revision: (await inner.load()).revision, nextRevision: journaled, put: [['a', json(store.getSnapshot().notes.a)]], remove: [] });
+  failing = false;
+  store.retry();
+  await until(() => store.status() === 'saved' && store.getSnapshot().notes.b.title === 'Из облака');
+  assert.deepEqual(backup, [], 'nothing left to protect');
+  store.update('a', { title: 'Новый черновик' });
+  store.prepareClose();
+  assert.notEqual((backup as WriteBatch[]).at(-1)!.nextRevision, journaled, 'a newer journal is not taken for the replayed one');
+});
+
+test('a reload that shows a sync commit leaves the journal of another open tab alone', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('live-journal', indexedDB);
+  const store = await openStoreWith(seed(), make(), options);
+  await store.flush();
+  // A tab that was hidden while its save is still running keeps a journal.
+  const hidden = await openStoreWith(seed(), { ...make(), write: () => new Promise<void>(() => {}) }, options);
+  hidden.update('b', { title: 'Ещё сохраняется' });
+  void hidden.flush();
+  const journals = () => Object.keys(localStorage).filter((key) => key.startsWith('live-journal:pending:'));
+  assert.equal(journals().length, 1);
+  await commit(make(), { put: [['c', json(page('c', 'a', 0, 'Из облака'))]] });
+  await until(() => store.getSnapshot().notes.c.title === 'Из облака');
+  assert.equal(journals().length, 1);
+  assert.equal(store.getSnapshot().notes.b.title, 'b');
+});
+
+/** A memory backend whose reads can be made to fail, with the close journal kept in `journal`. */
+function journaling() {
+  const inner = memoryBackend();
+  const state = { failing: false, journal: [] as WriteBatch[], history: [] as WriteBatch[][] };
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (state.failing) throw new Error('Read failed');
+      return inner.load();
+    },
+    checkpoint: (batches) => ((state.journal = batches), state.history.push(batches), true),
+  };
+  return { inner, state, backend };
+}
+
+test('every close journal gets a revision of its own, also while reads fail', async () => {
+  const { inner, state, backend } = journaling();
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  state.failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Первый черновик' });
+  await store.flush();
+  const first = state.journal.at(-1)!.nextRevision;
+  store.update('a', { title: 'Второй черновик' });
+  store.prepareClose();
+  assert.notEqual(state.journal.at(-1)!.nextRevision, first, 'a receipt for the first journal must not cover the second');
+});
+
+test('a reload that forks an unsaved edit rewrites the close journal to match the next write', async () => {
+  const { inner, state, backend } = journaling();
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  state.failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  store.update('a', { title: 'Мой черновик' });
+  await store.flush();
+  await commit(inner, { put: [['a', json(page('a', null, 0, 'Чужая версия'))]] });
+  state.failing = false;
+  store.retry();
+  await until(() => store.status() !== 'error' && store.getSnapshot().notes.a.title === 'Чужая версия');
+  const copy = Object.values(store.getSnapshot().notes).find((n) => n.conflictOf === 'a')!;
+  assert.deepEqual(state.journal.at(-1)!.put.map(([id]) => id), [copy.id], 'the journal holds the copy, not the old edit of a');
+  await store.flush();
+  const lastJournal = state.history.filter((batches) => batches.length).at(-1)!.at(-1)!;
+  assert.equal((await inner.load()).revision, lastJournal.nextRevision, 'the write used the last journal revision');
+  assert.deepEqual(state.journal, [], 'and the journal is gone once saved');
+});
+
+test('a reload after a sync commit keeps a failed journal replay pending and its unreadable journals', async () => {
+  const inner = memoryBackend();
+  await inner.write({ revision: '', nextRevision: newId(), put: Object.values(seed().notes).map((n) => [n.id, json(n)]), remove: [], initialize: true });
+  let replayWorks = false;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => ({
+      ...(await inner.load()), recoveryFailed: !replayWorks, unreadableJournals: [['listy:pending:x', '{']],
+    }),
+  };
+  const store = await openStoreWith(seed(), backend, { saveDelay: 60000, retryDelay: 60000 });
+  assert.equal(store.storageState(), 'recovery');
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(store.storageState(), 'recovery', 'a reload after the commit does not clear it');
+  assert.equal(store.unreadableCount(), 1);
+  replayWorks = true;
+  store.retry();
+  await until(() => store.storageState() === 'ready' && store.getSnapshot().notes.b.title === 'Из облака');
+  assert.equal(store.unreadableCount(), 1);
+});
+
+test('a save refused as stale leaves the journal of another open tab alone', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('stale-journal', indexedDB);
+  const store = await openStoreWith(seed(), make(), options);
+  await store.flush();
+  const hidden = await openStoreWith(seed(), { ...make(), write: () => new Promise<void>(() => {}) }, options);
+  hidden.update('b', { title: 'Ещё сохраняется' });
+  void hidden.flush();
+  const journals = () => Object.keys(localStorage).filter((key) => key.startsWith('stale-journal:pending:'));
+  assert.equal(journals().length, 1);
+  const other = make();
+  const { revision } = await other.load();
+  await other.write({ revision, nextRevision: newId(), put: [['c', json(page('c', 'a', 0, 'Из третьей вкладки'))]], remove: [] });
+  store.update('a', { title: 'Моя правка' });
+  await store.flush();
+  assert.equal(store.getSnapshot().notes.c.title, 'Из третьей вкладки', 'the save was refused and the store reloaded');
+  assert.equal(journals().length, 1);
+  assert.equal(store.getSnapshot().notes.b.title, 'b');
+});
+
+test('a closed tab\'s journal is replayed by one of two tabs opening together, and both show it', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('closed-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
+  closing.update('a', { title: 'Черновик закрытой вкладки' });
+  assert.ok(closing.prepareClose());
+  closingTab.close();
+  const engine = make();
+  const [x, y] = await Promise.all([openStoreWith(seed(), make(), options), openStoreWith(seed(), make(), options)]);
+  await until(() => [x, y].every((s) => s.getSnapshot().notes.a.title === 'Черновик закрытой вкладки'));
+  const copies = (await engine.readSync('all')).notes.filter(([, raw]) => String(raw).includes('Черновик закрытой вкладки'));
+  assert.equal(copies.length, 1);
+  assert.deepEqual(Object.keys(localStorage).filter((key) => key.startsWith('closed-journal:pending:')), []);
+});
+
+function journalStorage(t: { after(fn: () => void): void }) {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  return localStorage;
+}
+
+test('a journal rewritten under the same revision after it was replayed is replayed again', async (t) => {
+  // A version 1 tab holds no lock and reuses its pending revision for newer edits.
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('legacy-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const { revision } = await make().load();
+  const legacy = 'legacy-journal:pending:v1tab';
+  const batch = (title: string): WriteBatch => ({
+    revision, nextRevision: 'J', put: [['a', json(page('a', null, 0, title))]], remove: [], previous: [['a', json(seed().notes.a)]],
+  });
+  localStorage.setItem(legacy, JSON.stringify([batch('Черновик А')]));
+  const first = await openStoreWith(seed(), make(), options);
+  assert.equal(first.getSnapshot().notes.a.title, 'Черновик А');
+  localStorage.setItem(legacy, JSON.stringify([batch('Черновик А, потом Б')]));
+  const second = (await openStoreWith(seed(), make(), options)).getSnapshot();
+  assert.ok(Object.values(second.notes).some((n) => n.title === 'Черновик А, потом Б'), 'the newer draft is kept');
+});
+
+test('a journal skipped while another tab held its lock is replayed once the lock is free', async (t) => {
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('held-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
+  closing.update('a', { title: 'Черновик' });
+  assert.ok(closing.prepareClose());
+  closingTab.close();
+  const id = Object.keys(localStorage).find((key) => key.startsWith('held-journal:pending:'))!;
+  // Another tab took the lock to replay it, then died before it committed.
+  let die!: () => void;
+  const taken = new Promise<void>((resolve) => {
+    void navigator.locks.request(id, () => (resolve(), new Promise<void>((r) => (die = r))));
+  });
+  await taken;
+  const store = await openStoreWith(seed(), make(), options);
+  assert.equal(store.getSnapshot().notes.a.title, 'a');
+  die();
+  await until(() => store.getSnapshot().notes.a.title === 'Черновик');
+});
+
+test('a reload that leaves only the selection unsaved drops the close journal of a purged page', async () => {
+  const { inner, state, backend } = journaling();
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  state.failing = true;
+  await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.status() === 'error');
+  const id = store.create(null);
+  await store.flush();
+  assert.ok(state.journal.some((batch) => batch.put.some(([put]) => put === id)), 'the new page is journaled');
+  store.trash(id);
+  store.purge(id);
+  state.failing = false;
+  store.retry();
+  await until(() => store.status() !== 'error' && store.getSnapshot().notes.b.title === 'Из облака');
+  assert.deepEqual(state.journal, [], 'nothing of the purged page is left to replay');
+});
+
+test('a journal rewritten while its replay receipt is read is kept, not removed with the old one', async (t) => {
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('rewritten-journal', indexedDB);
+  await (await openStoreWith(seed(), make(), options)).flush();
+  const { revision } = await make().load();
+  const legacy = 'rewritten-journal:pending:v1tab';
+  const batch = (title: string): WriteBatch => ({
+    revision, nextRevision: 'J', put: [['a', json(page('a', null, 0, title))]], remove: [], previous: [['a', json(seed().notes.a)]],
+  });
+  const first = JSON.stringify([batch('Черновик А')]);
+  localStorage.setItem(legacy, first);
+  await openStoreWith(seed(), make(), options);
+  // The replaying tab died after its receipt committed, before it removed the journal.
+  localStorage.setItem(legacy, first);
+  // The version 1 tab, still open, rewrites its journal while the next tab reads the receipt.
+  const getItem = localStorage.getItem;
+  localStorage.getItem = function (key: string) {
+    const value = getItem.call(this, key);
+    if (key === legacy && value === first) {
+      localStorage.getItem = getItem;
+      queueMicrotask(() => localStorage.setItem(legacy, JSON.stringify([batch('Черновик А, потом Б')])));
+    }
+    return value;
+  };
+  await openStoreWith(seed(), make(), options);
+  const later = (await openStoreWith(seed(), make(), options)).getSnapshot();
+  assert.ok(Object.values(later.notes).some((n) => n.title === 'Черновик А, потом Б'), 'the newer draft is recovered, not dropped');
+});

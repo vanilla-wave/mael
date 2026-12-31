@@ -1,20 +1,34 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
 import { recoverEdits } from './recovery';
-import { StaleWrite, type Backend, type Loaded, type WriteBatch } from './backend';
+import {
+  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
+} from './backend';
 
 const DB_NAME = 'listy';
-const DB_VERSION = 1;
+// 2: pending marks and sync records. Version 1 code refuses it with VersionError.
+const DB_VERSION = 2;
 const NOTES = 'notes';
 const META = 'meta';
+const PENDING = 'pending';
+const SYNC = 'sync';
 const UI_KEY = 'ui';
 const INIT_KEY = 'initialized';
 const REVISION_KEY = 'revision';
+const SYNC_REVISION_KEY = 'syncRevision';
+const LOCAL_WRITES_KEY = 'localWrites';
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
   });
+}
+
+/** Names a journal's exact contents. */
+function fingerprint(text: string): string {
+  let hash = 5381;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash, 33) ^ text.charCodeAt(i);
+  return `${(hash >>> 0).toString(36)}.${text.length}`;
 }
 
 function done(tx: IDBTransaction): Promise<void> {
@@ -25,7 +39,7 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): Backend {
+export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): SyncBackend & { close(): void } {
   let db: Promise<IDBDatabase> | null = null;
 
   function open(): Promise<IDBDatabase> {
@@ -36,10 +50,20 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       let settled = false;
       // A database written by a newer app version fails with VersionError and is left untouched.
       const req = idb.open(name, DB_VERSION);
+      // Runs in one versionchange transaction: an interrupted upgrade leaves version 1 as it was.
       req.onupgradeneeded = () => {
         const d = req.result;
         if (!d.objectStoreNames.contains(NOTES)) d.createObjectStore(NOTES);
         if (!d.objectStoreNames.contains(META)) d.createObjectStore(META);
+        if (!d.objectStoreNames.contains(SYNC)) d.createObjectStore(SYNC);
+        if (!d.objectStoreNames.contains(PENDING)) {
+          // Nothing written before marks existed was ever sent, unreadable records included.
+          const pending = d.createObjectStore(PENDING);
+          const keys = req.transaction!.objectStore(NOTES).getAllKeys();
+          keys.onsuccess = () => {
+            for (const id of keys.result) pending.put(true, id);
+          };
+        }
       };
       req.onsuccess = () => {
         const d = req.result;
@@ -85,6 +109,15 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     // Storage can be disabled independently of IndexedDB.
   }
 
+  // Each tab holds a Web Lock named after its journal while it lives. A journal whose lock can be taken
+  // belongs to a closed tab; taking it also makes exactly one tab replay that journal.
+  // Without Web Locks a journal is replayed as before, even when its tab may still be open.
+  const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+  let release: (() => void) | undefined;
+  if (journal && locks) {
+    locks.request(key, () => new Promise<void>((resolve) => (release = resolve))).catch(() => {});
+  }
+
   let backedUp = false;
   function checkpoint(batches: WriteBatch[]): boolean {
     if (!journal) return false;
@@ -99,6 +132,16 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     }
   }
 
+  const awaited = new Set<string>();
+  function awaitLock(id: string) {
+    if (!locks || awaited.has(id)) return;
+    awaited.add(id);
+    locks.request(id, () => {
+      awaited.delete(id);
+      if (journal?.getItem(id)) watchers.notify();
+    }).catch(() => awaited.delete(id));
+  }
+
   async function recover(data: Loaded): Promise<Loaded> {
     if (!journal) return data;
     let keys: string[];
@@ -109,37 +152,53 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     }
     let failed = false;
     const unreadableJournals: Array<[string, string]> = [];
+    const storage = journal;
+    async function replay(id: string): Promise<void> {
+      const raw = storage.getItem(id);
+      if (!raw) return;
+      let batches: WriteBatch[];
+      try {
+        batches = JSON.parse(raw);
+        if (!Array.isArray(batches) || !batches.length || batches.some(b =>
+          typeof b?.revision !== 'string' || typeof b.nextRevision !== 'string' ||
+          !Array.isArray(b.put) || !Array.isArray(b.remove))) throw new Error('Invalid journal');
+      } catch {
+        unreadableJournals.push([id, raw]);
+        return;
+      }
+      const db = await open();
+      const receipt = await request(db.transaction(META).objectStore(META).get(id));
+      // A replay's receipt names the exact journal it replayed. Revisions can't: a tab, version 1 at least,
+      // may reuse one for newer edits after its journal was replayed, and those must be replayed too.
+      const replayed = 'replayed:' + fingerprint(raw);
+      if (receipt === replayed) {
+        if (storage.getItem(id) === raw) storage.removeItem(id);
+        return;
+      }
+      const applied = batches.findLastIndex(b => b.nextRevision === receipt || b.nextRevision === data.revision);
+      if (applied < batches.length - 1) {
+        let recovered: WriteBatch;
+        try {
+          recovered = recoverEdits(batches.slice(applied + 1), data);
+        } catch {
+          // Preserve invalid input for manual recovery, without blocking
+          // writes to the database when the remaining records are sound.
+          unreadableJournals.push([id, raw]);
+          return;
+        }
+        await write(recovered, { key: id, receipt: replayed });
+        // A tab that found this journal locked by us shows the recovered edits too.
+        announce(recovered.nextRevision!);
+      }
+      data = await read();
+      if (storage.getItem(id) === raw) storage.removeItem(id);
+    }
     for (const id of keys) {
       try {
-        const raw = journal.getItem(id);
-        if (!raw) continue;
-        let batches: WriteBatch[];
-        try {
-          batches = JSON.parse(raw);
-          if (!Array.isArray(batches) || !batches.length || batches.some(b =>
-            typeof b?.revision !== 'string' || typeof b.nextRevision !== 'string' ||
-            !Array.isArray(b.put) || !Array.isArray(b.remove))) throw new Error('Invalid journal');
-        } catch {
-          unreadableJournals.push([id, raw]);
-          continue;
-        }
-        const db = await open();
-        const receipt = await request(db.transaction(META).objectStore(META).get(id));
-        const applied = batches.findLastIndex(b => b.nextRevision === receipt || b.nextRevision === data.revision);
-        if (applied < batches.length - 1) {
-          let recovered: WriteBatch;
-          try {
-            recovered = recoverEdits(batches.slice(applied + 1), data);
-          } catch {
-            // Preserve invalid input for manual recovery, without blocking
-            // writes to the database when the remaining records are sound.
-            unreadableJournals.push([id, raw]);
-            continue;
-          }
-          await write(recovered, id);
-        }
-        data = await read();
-        if (journal.getItem(id) === raw) journal.removeItem(id);
+        // A held lock: the tab is open and still saves its own edits, or another tab is replaying the
+        // journal. Leave it alone, and reload once the lock is free, in case it is still there then.
+        if (locks) await locks.request(id, { ifAvailable: true }, (lock) => lock ? replay(id) : awaitLock(id));
+        else await replay(id);
       } catch {
         // Leave this journal intact, including when another tab won the race.
         // Still show the notebook successfully read before the failed replay.
@@ -149,14 +208,17 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     return { ...data, recoveryFailed: failed, unreadableJournals };
   }
 
-  async function write(batch: WriteBatch, replayKey?: string): Promise<void> {
+  async function write(batch: WriteBatch, replay?: { key: string; receipt: string }): Promise<void> {
+    const marks = touched(batch);
     const d = await open();
-    const tx = d.transaction([NOTES, META], 'readwrite');
+    const tx = d.transaction([NOTES, META, PENDING], 'readwrite');
     const notes = tx.objectStore(NOTES);
     const meta = tx.objectStore(META);
+    const pending = tx.objectStore(PENDING);
     let stale = false;
     const check = meta.get(REVISION_KEY);
-    check.onsuccess = () => {
+    const count = meta.get(LOCAL_WRITES_KEY);
+    count.onsuccess = () => {
       // Stay inside the transaction callback, including on WebKit.
       if (batch.revision !== undefined && batch.revision !== (check.result ?? '')) {
         stale = true;
@@ -164,13 +226,16 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
       }
       for (const [id, json] of batch.put) notes.put(json, id);
       for (const id of batch.remove) notes.delete(id);
+      for (const id of marks) pending.put(true, id);
+      if (marks.length) meta.put((count.result ?? 0) + 1, LOCAL_WRITES_KEY);
       if (batch.ui !== undefined) meta.put(batch.ui, UI_KEY);
       if (batch.initialize) meta.put(true, INIT_KEY);
       if (batch.nextRevision) {
         meta.put(batch.nextRevision, REVISION_KEY);
         // Keep one receipt per journal, atomically with its contents. This
         // prevents a second replay after a crash between commit and cleanup.
-        if (replayKey || backedUp) meta.put(batch.nextRevision, replayKey ?? key);
+        if (replay) meta.put(replay.receipt, replay.key);
+        else if (backedUp) meta.put(batch.nextRevision, key);
       }
     };
     await done(tx);
@@ -195,17 +260,117 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     return { revision: revision ?? '', initialized: init === true, notes, ui: ui ?? null };
   }
 
+  async function readSync(ids: readonly string[] | 'all' = []): Promise<SyncRead> {
+    const d = await open();
+    const tx = d.transaction([NOTES, META, PENDING, SYNC], 'readonly');
+    const notesStore = tx.objectStore(NOTES);
+    const meta = tx.objectStore(META);
+    const revision = meta.get(REVISION_KEY);
+    const syncRevision = meta.get(SYNC_REVISION_KEY);
+    const localWrites = meta.get(LOCAL_WRITES_KEY);
+    const recordKeys = tx.objectStore(SYNC).getAllKeys();
+    const recordValues = tx.objectStore(SYNC).getAll();
+    const pending = tx.objectStore(PENDING).getAllKeys();
+    const all = ids === 'all' ? [notesStore.getAllKeys(), notesStore.getAll()] as const : null;
+    const some: Array<[string, IDBRequest]> = [];
+    // Request notes from inside the transaction, as soon as the marks are known.
+    pending.onsuccess = () => {
+      if (all) return;
+      for (const id of new Set([...pending.result.map(String), ...ids])) some.push([id, notesStore.get(id)]);
+    };
+    await done(tx);
+    const notes: Array<[string, unknown]> = all
+      ? all[0].result.map((key, i) => [String(key), all[1].result[i]])
+      : some.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]);
+    return {
+      revision: revision.result ?? '',
+      syncRevision: syncToken(syncRevision.result ?? '', localWrites.result ?? 0),
+      pending: pending.result.map(String),
+      notes,
+      records: recordKeys.result.map((key, i) => [String(key), recordValues.result[i]]),
+    };
+  }
+
+  // Other tabs learn about sync commits here. Their own note writes reach a tab as StaleWrite.
+  const watchers = listeners();
+  let channel: BroadcastChannel | null = null;
+  function watch(changed: () => void): () => void {
+    if (!channel && typeof BroadcastChannel === 'function') {
+      channel = new BroadcastChannel(name + ':sync');
+      channel.onmessage = () => watchers.notify();
+      (channel as { unref?: () => void }).unref?.();
+    }
+    const stop = watchers.add(changed);
+    return () => {
+      stop();
+      if (!watchers.size) {
+        channel?.close();
+        channel = null;
+      }
+    };
+  }
+
+  const commitSync: SyncBackend['commitSync'] = async (commit) => {
+    const d = await open();
+    const tx = d.transaction([NOTES, META, PENDING, SYNC], 'readwrite');
+    const notes = tx.objectStore(NOTES);
+    const meta = tx.objectStore(META);
+    const pending = tx.objectStore(PENDING);
+    const sync = tx.objectStore(SYNC);
+    let stale = false;
+    const revision = meta.get(REVISION_KEY);
+    const syncRevision = meta.get(SYNC_REVISION_KEY);
+    const localWrites = meta.get(LOCAL_WRITES_KEY);
+    localWrites.onsuccess = () => {
+      if (commit.revision !== (revision.result ?? '') ||
+        commit.syncRevision !== syncToken(syncRevision.result ?? '', localWrites.result ?? 0)) {
+        stale = true;
+        return;
+      }
+      for (const [id, json] of commit.put ?? []) notes.put(json, id);
+      for (const id of commit.remove ?? []) notes.delete(id);
+      for (const [key, value] of commit.putRecords ?? []) sync.put(value, key);
+      for (const key of commit.removeRecords ?? []) sync.delete(key);
+      for (const id of commit.clear ?? []) pending.delete(id);
+      meta.put(commit.nextRevision, SYNC_REVISION_KEY);
+      if (changesNotes(commit)) meta.put(commit.nextRevision, REVISION_KEY);
+    };
+    await done(tx);
+    if (stale) throw new StaleWrite();
+    if (!changesNotes(commit)) return;
+    watchers.notify();
+    announce(commit.nextRevision);
+  };
+
+  /** Tells other tabs that notes changed outside their own writes. */
+  function announce(revision: string) {
+    try {
+      const sender = channel ?? new BroadcastChannel(name + ':sync');
+      sender.postMessage(revision);
+      if (sender !== channel) sender.close();
+    } catch {
+      // Without BroadcastChannel other tabs still reload on their next StaleWrite.
+    }
+  }
+
   return {
     checkpoint,
     write,
+    readSync,
+    commitSync,
+    watch,
     async load() {
       // A failed read must leave storage untouched, even when a journal exists.
       const data = await read();
       return recover(data);
     },
+    /** What closing the tab does to its journal: other tabs may replay it now. For tests. */
+    close() {
+      release?.();
+    },
   };
 }
 
-export function createBackend(): Backend {
+export function createBackend(): SyncBackend {
   return indexedDbBackend();
 }

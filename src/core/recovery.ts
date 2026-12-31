@@ -68,7 +68,8 @@ export function recoverEdits(batches: WriteBatch[], data: Loaded): WriteBatch {
     });
   }
   return {
-    revision: data.revision, nextRevision: batches.at(-1)!.nextRevision,
+    // A revision of its own: the journal's may be reused by its tab, or be one an engine read earlier.
+    revision: data.revision, nextRevision: newId(),
     put: [...dirty].map(id => [id, JSON.stringify(notes[id])]), remove, ui,
     initialize: !stale && first.initialize,
   };
