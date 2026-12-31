@@ -14,14 +14,18 @@ shown=''
 for _ in $(seq 1 60); do
   sleep 5
   adb shell uiautomator dump /sdcard/screen.xml >/dev/null 2>&1 || continue
-  if adb shell cat /sdcard/screen.xml | grep -qE 'Планы на неделю|Новая страница|Поиск'; then
+  adb exec-out cat /sdcard/screen.xml > screen.xml
+  if grep -qaE 'Планы на неделю|Новая страница|Поиск' screen.xml; then
     shown=yes
     break
   fi
 done
 sleep 10
 
+adb exec-out screencap -p > screen.png || true
 adb logcat -d > logcat.txt || true
+echo 'texts on screen:'
+grep -aoE '(text|content-desc)="[^"]+"' screen.xml | sort -u | head -n 40 || true
 pid=$(adb shell pidof "$package" || true)
 echo "pid: ${pid:-none}"
 if grep -E "FATAL EXCEPTION|ReactNativeJS: .*(Error|Exception)" logcat.txt; then
@@ -30,7 +34,6 @@ if grep -E "FATAL EXCEPTION|ReactNativeJS: .*(Error|Exception)" logcat.txt; then
 fi
 if [ -z "$pid" ] || [ -z "$shown" ]; then
   echo 'mael did not open its screen' >&2
-  adb shell cat /sdcard/screen.xml | head -c 4000 || true
   exit 1
 fi
 echo 'mael opened its screen and is running'
