@@ -21,6 +21,8 @@ export function startSync(backend: Backend): CloudSync {
     // Read here, so that Expo inlines the id at build time.
     signIn: desktop ?? webGoogleSignIn({ clientId: process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }),
     prepare: desktop ? undefined : preloadGoogleSignIn,
+    // One window: no other tab shares its sign-in.
+    alone: !!desktop,
     memory: localStorageOrNull(),
   });
   if (sync.available) {

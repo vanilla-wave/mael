@@ -21,6 +21,7 @@ export function startSync(backend: Backend): CloudSync {
       webClientId: process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID,
     }),
     memory,
+    alone: true,
   });
   // The phone tells no network change without another library: coming to the front wakes it.
   if (sync.available) AppState.addEventListener('change', (state) => state === 'active' && sync.wake());

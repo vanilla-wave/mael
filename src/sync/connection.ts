@@ -6,6 +6,8 @@
 // engine exists only while storage shows a connection, or for the connection being offered.
 // Which account the notebook belongs to is what storage says. Every request goes out only while the
 // sign-in holds that same account, so another account's token never reaches this notebook's engine.
+// One rule for the sign-in: while no operation of this tab is under way, it holds the account the
+// notebook is bound to in storage, or none. settleSignIn() makes it true at the end of every operation.
 //
 // The engine is told: edited() after each save of this tab once it is stored, start() at launch and
 // when another tab wrote (at most once a `settle` for typing there, at once for a sync commit),
@@ -33,11 +35,11 @@ export type Offer = SyncPreview & {
   /** Connects the notebook to `account`. Rejects with AlreadyConnected when another tab connected it to another account meanwhile. */
   connect(): Promise<void>;
   /**
-   * Also on abort of preview's signal. Before connect(): nothing stays, no connection, and the account is
-   * forgotten unless it was signed in before; rejects with NotSignedOut when that sign-out failed. After
-   * connect(): stops the attempt only. When nothing was written yet, nothing stays and the sign-in is
-   * undone; when the binding was written, by this tab or another, the notebook stays connected and
-   * syncs, and disconnect() is how to leave it. Never removes a binding. Resolves once that is settled.
+   * Also on abort of preview's signal. Before connect(): no connection, and no account signed in but
+   * the notebook's; rejects with NotSignedOut when that sign-out failed. After connect(): stops the
+   * attempt only. When nothing was written yet, nothing stays; when the binding was written, by this tab
+   * or another, the notebook stays connected and syncs, and disconnect() is how to leave it. Never
+   * removes a binding. Resolves once that is settled.
    */
   cancel(): Promise<void>;
 };
@@ -53,7 +55,9 @@ export type CloudSync = {
   /**
    * Call from a user gesture. Signs in and counts the pages here and in the cloud; nothing is connected
    * until the offer's connect(). Rejects with AlreadyConnected when the notebook is connected already,
-   * an AbortError when the person closed the sign-in. Any failure leaves no trace, as cancel() does.
+   * an AbortError when the person closed the sign-in. Any failure leaves no connection and no account
+   * signed in but the notebook's, as cancel() does; also one signed in before. On the web, where tabs
+   * share the sign-in, that may end another tab's attempt that has not connected yet with 'auth'.
    */
   preview(signal?: AbortSignal): Promise<Offer>;
   /**
@@ -80,8 +84,6 @@ export class WrongAccount extends Error {}
 /** The notebook is disconnected, but the account is still signed in on this device. */
 export class NotSignedOut extends Error {}
 
-/** An open offer a new sign-in replaces: what it signed in, and what was there before it. */
-type Replaced = { account: GoogleAccount; prior: GoogleAccount | null };
 type KeyValueStore = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 type Timer = unknown;
 
@@ -101,9 +103,12 @@ export type CloudSyncOptions = {
   settle?: number;
   /**
    * How long a cloud request may take before it counts as 'offline', in ms, on the engine's timers:
-   * `request` plus `perUpload` for every 20 KB of an upload; `read`, body included, for a file.
+   * `request` plus `per10KB` for every 10 KB of an upload; for reading a file, body included, `read`,
+   * or `request` plus `per10KB` for every 10 KB of its announced length when that is longer.
    */
-  limits?: { request?: number; perUpload?: number; read?: number };
+  limits?: { request?: number; per10KB?: number; read?: number };
+  /** No other tab shares the sign-in (desktop, phone): the sign-in is settled at launch too. */
+  alone?: boolean;
 };
 
 const OFF: SyncStatus = { state: 'off', synced: null, unsent: 0 };
@@ -137,14 +142,17 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   const setTimer = engineOptions.setTimer ?? ((run, ms) => setTimeout(run, ms));
   const clearTimer = engineOptions.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
   const settle = options.settle ?? 1000;
-  const limits = { request: 120_000, perUpload: 1000, read: 300_000, ...options.limits };
+  const limits = { request: 120_000, per10KB: 1000, read: 300_000, ...options.limits };
   const makeProvider = options.provider ?? ((fetch) => googleDriveProvider({ fetch }));
 
   /** The account storage showed last, and its engine; both null while not connected. */
   let bound: string | null = null;
   let engine: SyncEngine | null = null;
   let unlisten = () => {};
-  /** A disconnect failed: the engine stays stopped until sync() or another disconnect. */
+  /**
+   * A disconnect failed: sync of this notebook stays stopped in this tab, whichever engine comes, until
+   * sync(), signIn(), a new connection, or a disconnect here or in another tab.
+   */
   let stopped = false;
   /** The last read of the binding failed: what storage shows is not known, which is not "not connected". */
   let unknown = false;
@@ -154,18 +162,18 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   const listeners = new Set<() => void>();
   let closed = false;
 
-  /** Every sign-in this object starts; only the newest may undo itself. */
+  /** Every preview, sign-in and disconnect; a preview that a newer one replaced stops. */
   let attempt = 0;
-  /** The open offer, and its sign-in. */
+  /** The open offer. */
   let offered: { drop(): boolean } | null = null;
-  /**
-   * The newest sign-in of this object that nothing has confirmed yet (no connection, no match with the
-   * notebook) and nothing has undone: the next sign-in replaces it and, failing, undoes it too.
-   */
-  let unconfirmed: Replaced | null = null;
+  /** Operations under way (preview, connect, sign-in again) and open offers: the sign-in is theirs meanwhile. */
+  let operations = 0;
+  let offers = 0;
+  /** Storage could not be read when the sign-in was to be settled: the next read settles it. */
+  let due = false;
   /**
    * The connection this tab is making, from connect() until it settles. It alone owns the engine that
-   * joins; cancel() and disconnect() stop it here and wait for its end, which leaves nothing behind.
+   * joins; cancel() and disconnect() stop it here and wait for its end.
    */
   let making: { stop(): void; settled: Promise<unknown> } | null = null;
   /** The engine of `making` while it joins: storage is not followed meanwhile, and announcements wait for its end. */
@@ -212,6 +220,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     let account: GoogleAccount | null = null;
     if (id) {
       const signed = await google!.account().catch(() => null);
+      // Disconnected or moved meanwhile: nothing of this answer is kept.
+      if (id !== bound) return;
       if (signed?.id === id) {
         if (recall(id)?.email !== signed.email) keep(signed);
         account = { id, email: signed.email };
@@ -267,18 +277,27 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     const outer = init?.signal ?? undefined;
     if (outer?.aborted) throw abortError();
     const read = /[?&]alt=media(&|$)/.test(url);
-    const ms = read ? limits.read : limits.request + limits.perUpload * Math.ceil(size(init?.body) / 20_000);
+    const slow = (bytes: number) => limits.request + limits.per10KB * Math.ceil(bytes / 10_000);
+    const begun = now();
     const controller = new AbortController();
     const stop = () => controller.abort();
     outer?.addEventListener('abort', stop);
     let late = false;
-    const timeout = setTimer(() => {
+    const expire = () => {
       late = true;
       controller.abort();
-    }, ms);
+    };
+    let timeout = setTimer(expire, read ? limits.read : slow(size(init?.body)));
     try {
       const response = await google!.fetch(url, { ...init, signal: controller.signal });
-      const body = NO_BODY.has(response.status) ? null : await response.arrayBuffer();
+      // A long file on a slow line gets the time its length needs.
+      const length = Number(response.headers.get('content-length'));
+      if (read && length > 0 && slow(length) > limits.read) {
+        clearTimer(timeout);
+        timeout = setTimer(expire, Math.max(0, begun + slow(length) - now()));
+      }
+      // Files as bytes; answers as text, which every platform's Response decodes as UTF-8.
+      const body = NO_BODY.has(response.status) ? null : read ? await response.arrayBuffer() : await response.text();
       return new Response(body, { status: response.status, headers: response.headers });
     } catch (e) {
       if (late && !outer?.aborted) throw new CloudError('offline', 'Google Drive did not answer in time');
@@ -316,9 +335,12 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       unlisten();
       engine.stop();
     }
-    [engine, bound, stopped, known] = [null, id, false, null];
-    // Not connected any more, here or by another tab: the address goes too.
-    if (!id) keep(null);
+    [engine, bound, known] = [null, id, null];
+    // Not connected any more, here or by another tab: the address goes too, and nothing is left to stop.
+    if (!id) {
+      stopped = false;
+      keep(null);
+    }
     if (id) {
       engine = made ?? newEngine(id);
       unlisten = engine.subscribe(() => {
@@ -327,7 +349,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         const state = engine?.status().state;
         if (state === 'off' || state === 'account') void refresh();
       });
-      if (!made) engine.start();
+      // Under a failed disconnect it only shows storage.
+      if (made) {
+        // Started by its caller.
+      } else if (stopped) engine.stop();
+      else engine.start();
     }
     changed();
   }
@@ -373,6 +399,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     answered();
     if (id !== bound) use(id);
     else changed();
+    if (due) void settleSignIn().catch(() => {});
     await learn();
   }
 
@@ -416,51 +443,47 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   // ---- Signing in ----
 
   /**
-   * Starts a sign-in within the gesture, reading the account it replaces in the same moment, or taking
-   * what was there before an unconfirmed sign-in this one replaces.
+   * Makes the rule about the sign-in true once no operation of this tab is under way: it holds the
+   * account the notebook is bound to in storage, or none. Storage unreadable: due, for the next read.
+   * Rejects with NotSignedOut when the sign-out failed.
    */
+  function settleSignIn(): Promise<void> {
+    const idle = () => !operations && !offers && !signing && !closed;
+    return serial(async () => {
+      if (!idle()) return;
+      let id: string | null;
+      try {
+        id = boundAccount(await (backend as SyncBackend).readSync());
+      } catch {
+        // Asked again, as the binding is: the read that succeeds settles it.
+        due = true;
+        return missed();
+      }
+      due = false;
+      const current = (await google!.account().catch(() => null))?.id;
+      if (!current || current === id || !idle()) return;
+      await changing(() => google!.signOut()).catch(() => {
+        throw new NotSignedOut('The Google account is still signed in on this device');
+      });
+    });
+  }
+
+  /** Runs a preview, a connect or a sign-in again; at its end, however it ends, the sign-in is settled. */
+  async function operation<T>(run: () => Promise<T>): Promise<T> {
+    operations++;
+    try {
+      return await run();
+    } finally {
+      operations--;
+      await settleSignIn().catch(() => {});
+    }
+  }
+
+  /** Opens the sign-in within the gesture. */
   async function signInNow(signal?: AbortSignal) {
     if (!available || closed) throw unavailable();
     const mine = ++attempt;
-    const replaced = unconfirmed;
-    const before = replaced ? Promise.resolve(replaced.prior) : google!.account().catch(() => null);
-    const signed = openSignIn(signal);
-    const prior = await before;
-    let mark: Replaced | null = null;
-    /** A connection took this sign-in over: it undoes it, whatever sign-in came after. */
-    let owned = false;
-    /** This sign-in, not a newer one, is to undo what it signed in. */
-    const mayUndo = () => owned ? !signing && unconfirmed?.account.id !== account?.id : mine === attempt;
-    /**
-     * Forgets what this sign-in, or one it replaced, signed in, unless it was signed in before, the
-     * notebook belongs to it, or a newer sign-in is responsible for it. Another tab's sign-in is left alone.
-     */
-    const undo = async (report = false) => {
-      if (!mayUndo()) return;
-      const current = (await google!.account().catch(() => null))?.id;
-      // A sign-in that began meanwhile took this one over, and undoes it if it fails.
-      if (!mayUndo()) return;
-      if (unconfirmed === mark || unconfirmed === replaced) unconfirmed = null;
-      if (!current || current === prior?.id || current === bound) return;
-      if (current !== account?.id && current !== replaced?.account.id) return;
-      await changing(() => google!.signOut()).catch(() => {
-        if (report) throw new NotSignedOut('The Google account is still signed in on this device');
-      });
-    };
-    /** Nothing is to undo any more: the account is the notebook's, or a connection takes it over. */
-    const confirm = () => {
-      owned = true;
-      if (unconfirmed === mark) unconfirmed = null;
-    };
-    let account: GoogleAccount | undefined;
-    try {
-      account = await signed;
-    } catch (e) {
-      await undo();
-      throw e;
-    }
-    if (mine === attempt) unconfirmed = mark = { account, prior };
-    return { mine, prior, account, undo, confirm };
+    return { mine, account: await openSignIn(signal) };
   }
 
   async function preview(signal?: AbortSignal): Promise<Offer> {
@@ -468,7 +491,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     if (available && (bound !== null || making)) throw new AlreadyConnected('The notebook is connected already');
     offered?.drop();
     counting?.stop();
-    const { mine, account, undo, confirm } = await signInNow(signal);
+    return operation(() => offerFrom(signal));
+  }
+
+  async function offerFrom(signal?: AbortSignal): Promise<Offer> {
+    const { mine, account } = await signInNow(signal);
     let candidate: SyncEngine | null = null;
     let counts: SyncPreview;
     try {
@@ -489,7 +516,6 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       if (mine !== attempt || signal?.aborted) throw abortError();
     } catch (e) {
       candidate?.stop();
-      await undo();
       throw e;
     }
     const made = candidate;
@@ -501,6 +527,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       drop() {
         if (state !== 'open') return false;
         state = 'over';
+        offers--;
         made.stop();
         signal?.removeEventListener('abort', cancel);
         return true;
@@ -509,7 +536,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
 
     /**
      * Connects, from the confirmation on. Storage decides how it ends, also after a cancel: a binding
-     * written by this tab or another stays and syncs; otherwise nothing stays, and the sign-in is undone.
+     * written by this tab or another stays and syncs; otherwise nothing stays.
      */
     async function connecting() {
       try {
@@ -520,6 +547,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           // Connected meanwhile, by another tab: to this account its engine runs here already.
           if (bound === account.id) return false;
           if (bound !== null) throw new AlreadyConnected('The notebook is connected to another account');
+          // The person confirmed a new connection: an earlier failed disconnect is over.
+          stopped = false;
           use(account.id, made);
           joining = made;
           return true;
@@ -534,21 +563,21 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           if (joining === made) joining = null;
         }
         await refresh();
+        if (unknown) throw new Error('Could not read the connection on this device');
         if (bound === null) throw abortError();
         if (bound !== account.id) throw new AlreadyConnected('The notebook is connected to another account');
         // The address the person confirmed, once storage showed the binding; the sign-in may hold
-        // another account by now. Not read: the engine reads storage itself, and the binding is followed.
-        if (!unknown) {
-          keep(account);
-          known = { ...account };
-          changed();
-        }
+        // another account by now.
+        keep(account);
+        known = { ...account };
+        changed();
         // What other tabs wrote while this one joined; a join a cancel cut short goes on from here.
         start();
       } catch (e) {
         made.stop();
         await refresh();
-        await undo();
+        // Bound to this account all the same (another tab, or storage unread): the engine is the notebook's.
+        if (engine === made) start();
         throw e;
       }
     }
@@ -559,7 +588,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       cancel: async () => {
         if (state === 'open') {
           open.drop();
-          return undo(true);
+          return settleSignIn();
         }
         if (state !== 'connecting' || !connected) return;
         stopAttempt();
@@ -569,9 +598,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         if (connected) return connected;
         if (state !== 'open') return Promise.reject(abortError());
         state = 'connecting';
-        // The connection owns the sign-in from here: its own failure undoes it.
-        confirm();
-        const run = connecting();
+        offers--;
+        const run = operation(connecting);
         const mine = { stop: stopAttempt, settled: run.catch(() => {}) };
         making = mine;
         return (connected = run.finally(() => {
@@ -587,8 +615,10 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       cancelled = true;
       if (joining === made) made.stop();
     }
-    const cancel = () => void offer.cancel();
+    // The caller learns of a failed sign-out only from its own cancel().
+    const cancel = () => void offer.cancel().catch(() => {});
     signal?.addEventListener('abort', cancel);
+    offers++;
     offered = open;
     return offer;
   }
@@ -600,6 +630,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     unwritten = (backend as SyncBackend).written(heard);
     // Launch: a connected notebook syncs, a notebook that is not makes no request.
     void refresh();
+    // An account left signed in by a crash or a reload; on the web it may be another tab's attempt.
+    if (options.alone) void settleSignIn().catch(() => {});
   }
 
   return {
@@ -619,30 +651,32 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       offered?.drop();
       counting?.stop();
       attempt++;
-      // Sync stops first; it stays stopped when anything below fails.
-      if (engine) {
-        stopped = true;
-        engine.stop();
-      }
+      signing?.abort();
+      // Sync stops first, also before an engine exists; it stays stopped when anything below fails.
+      stopped = true;
+      engine?.stop();
       // The connection being made ends first; storage then says what is to remove.
       const made = making;
       made?.stop();
       await made?.settled;
-      await serial(async () => {
-        if (engine) {
+      try {
+        await serial(async () => {
           stopped = true;
-          engine.stop();
-        }
-        await follow();
-        if (unknown) throw new Error('Could not read the connection on this device');
-        if (engine) {
-          stopped = true;
-          await engine.disconnect();
-          use(null);
-        }
-        keep(null);
-      });
-      unconfirmed = null;
+          engine?.stop();
+          await follow();
+          if (unknown) throw new Error('Could not read the connection on this device');
+          if (engine) {
+            stopped = true;
+            await engine.disconnect();
+            use(null);
+          }
+          keep(null);
+        });
+      } catch (e) {
+        // Still connected, or not known: the sign-in follows what storage shows, as after any operation.
+        await settleSignIn().catch(() => {});
+        throw e;
+      }
       await changing(() => google!.signOut()).catch(() => {
         throw new NotSignedOut('Disconnected, but the Google account is still signed in on this device');
       });
@@ -659,27 +693,24 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       (backend as SyncBackend).nudge('sync');
       await engine.sync();
     },
-    async signIn(signal) {
-      const { mine, account, undo, confirm } = await signInNow(signal);
-      await refresh();
-      if (account.id !== bound || !engine) {
-        await undo();
-        // Refused: also when it was signed in before, or the next sign-in would offer it again.
-        if (account.id !== bound && (await google!.account().catch(() => null))?.id === account.id) {
-          await changing(() => google!.signOut()).catch(() => {});
+    signIn(signal) {
+      return operation(async () => {
+        const { mine, account } = await signInNow(signal);
+        await refresh();
+        // Refused: its end signs it out, also when it was signed in before.
+        if (account.id !== bound || !engine) throw new WrongAccount('Signed in to another account than the notebook\'s');
+        await learn();
+        // A disconnect, a close or another tab may have moved the binding meanwhile.
+        const current = engine;
+        if (closed || mine !== attempt || account.id !== bound || !current) return;
+        if (stopped) {
+          stopped = false;
+          current.start();
         }
-        throw new WrongAccount('Signed in to another account than the notebook\'s');
-      }
-      confirm();
-      await learn();
-      // A disconnect, a close or another tab may have moved the binding meanwhile.
-      const current = engine;
-      if (closed || mine !== attempt || account.id !== bound || !current) return;
-      if (stopped) {
-        stopped = false;
-        current.start();
-      }
-      await current.sync();
+        await current.sync();
+        // Other tabs of the notebook may wait for a sign-in: the exchange shows them it holds.
+        (backend as SyncBackend).nudge('sync');
+      });
     },
     wake() {
       if (unknown) void refresh();
