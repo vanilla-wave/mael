@@ -484,6 +484,40 @@ test('restoring a page in a cut loop keeps the tree its device showed', () => {
   noCycles(c.notes);
 });
 
+test('a trash elsewhere never fixes a loop cut, so a page returns when the loop is gone', () => {
+  const a = Replica.create('a');
+  const start = a.commit({ x: page('x'), y: page('y', { order: 1 }), z: page('z', { order: 2 }) }).packet!;
+  const [b, d, e] = ['b', 'd', 'e'].map((n) => Replica.create(n));
+  for (const r of [b, d, e]) r.receive([start]);
+  const pa = a.commit({ x: { ...a.note('x')!, parentId: 'y' } }).packet!;
+  const pb = b.commit({ y: { ...b.note('y')!, parentId: 'x' } }).packet!;
+  // d shows x at the root to cut the loop, and moves an unrelated page to the trash.
+  d.receive([pa, pb]);
+  const pd = d.commit({ z: { ...d.note('z')!, deletedAt: 9 } }).packet!;
+  assert.deepEqual(pd.pages.map((c) => c.id), ['z']);
+  // e, which never saw the loop, moves y away: x is back under y.
+  e.receive([pa]);
+  const pe = e.commit({ y: { ...e.note('y')!, parentId: 'z' } }).packet!;
+  const r = Replica.create('r');
+  r.receive([start, pa, pb, pd, pe]);
+  assert.equal(r.note('x')?.parentId, 'y');
+});
+
+test('two loops cut at once both stay cut when an unrelated page arrives', () => {
+  const a = Replica.create('a');
+  const start = a.commit({ p: page('p'), q: page('q', { order: 1 }), r: page('r', { order: 2 }), s: page('s', { order: 3 }) }).packet!;
+  const b = Replica.create('b');
+  b.receive([start]);
+  const pa = a.commit({ p: { ...a.note('p')!, parentId: 'q' }, r: { ...a.note('r')!, parentId: 's' } }).packet!;
+  const pb = b.commit({ q: { ...b.note('q')!, parentId: 'p' }, s: { ...b.note('s')!, parentId: 'r' } }).packet!;
+  const k = a.commit({ k: page('k', { order: 4 }) }).packet!;
+  const x = Replica.create('x');
+  x.receive([start, pa, pb]);
+  x.receive([k]);
+  noCycles(x.materialize());
+  assert.deepEqual(['p', 'r'].map((id) => x.note(id)?.parentId), [null, null]);
+});
+
 // ---- deletion ------------------------------------------------------------------------------
 
 test('trash against an offline edit keeps the original in the trash and the edit as a restored copy', () => {
@@ -619,6 +653,17 @@ test('a page deleted for good keeps no text in its record or in snapshots, only 
   assert.deepEqual(a.notes, b.notes);
   assert.deepEqual(joined.materialize(), a.notes);
   assert.deepEqual(a.copies('n').map((n) => n.blocks[0].text), ['дописал офлайн']);
+});
+
+test('a change to a page in the trash against a permanent delete keeps its text as a copy', () => {
+  const [a, b] = devices(['a', 'b'], page('n', { title: 'Тема', deletedAt: 3 }));
+  a.edit('n', { title: 'Поправил в корзине' });
+  const pa = a.send();
+  b.purge('n');
+  const pb = b.send();
+  exchange([a, b], pa, pb);
+  assert.equal(a.notes.n, undefined);
+  assert.deepEqual(a.copies('n').map((n) => [n.title, n.deletedAt]), [['Поправил в корзине', 3]]);
 });
 
 test('an edit its own device moved to the trash merges into the trashed page against another trash', () => {
@@ -908,6 +953,75 @@ test('a change to a copy waits, like the copy, for the versions that made it', (
   }
 });
 
+test('a copy deleted for good is never made again, and nobody sends another packet for it', () => {
+  const [a, b] = devices(['a', 'b'], page('n', { title: 'Тема' }));
+  a.edit('n', { title: 'A' });
+  const pa = a.send();
+  b.edit('n', { title: 'B' });
+  const pb = b.send();
+  a.get(pb);
+  b.get(pa);
+  const [copy] = a.copies('n');
+  a.purge(copy.id);
+  const gone = a.send();
+  b.get(gone);
+  b.edit('n', { icon: 'Звезда' });
+  const icon = b.send();
+  const before = a.made.length;
+  a.get(...b.made, icon);
+  assert.equal(a.made.length, before);
+  assert.equal(a.notes[copy.id], undefined);
+});
+
+test('a title lost after its version body got a copy needs no copy of its own', () => {
+  const [a, b, c, d] = devices(['a', 'b', 'c', 'd'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
+  a.edit('n', { title: 'A', blocks: [text('1', 'текст A')] });
+  const pa = a.send();
+  b.edit('n', { blocks: [text('1', 'текст B')] });
+  const pb = b.send();
+  // d sees a's body lose (and makes its copy), then rewrites the body on the original knowingly.
+  d.get(pa, pb);
+  assert.ok(d.notes[copyId('n', pa)]);
+  d.edit('n', { blocks: [text('1', 'итог')] });
+  const pd = d.send();
+  // Now only a's title can still lose: c's concurrent title wins over it.
+  c.edit('n', { title: 'C' });
+  const pc = c.send();
+  exchange([a, b, c, d], pa, pb, ...d.made, pd, pc);
+  assert.ok(a.notes[copyId('n', pa)]);
+  assert.equal(a.notes[copyId('n', pa, 'title')], undefined);
+});
+
+test('a copy two devices made joins what made it, so their records agree', () => {
+  const [a, z, c, x, y] = devices(['a', 'z', 'c', 'x', 'y'], page('n', { blocks: [text('1', 'было')] }));
+  a.edit('n', { blocks: [text('1', 'A')] });
+  const pa = a.send();
+  z.edit('n', { blocks: [text('1', 'Z')] });
+  const pz = z.send();
+  c.edit('n', { icon: 'Звезда' });
+  const pc = c.send();
+  x.get(pa, pz);
+  y.get(pa, pz, pc);
+  exchange([x, y], pa, pz, pc);
+  assert.deepEqual(x.replica.record(copyId('n', pa)), y.replica.record(copyId('n', pa)));
+});
+
+test('a copy deleted for good keeps no text in its record', () => {
+  const [a, b] = devices(['a', 'b'], page('n', { blocks: [text('1', 'было')] }));
+  a.edit('n', { blocks: [text('1', 'секрет')] });
+  const pa = a.send();
+  b.edit('n', { blocks: [text('1', 'победа')] });
+  const pb = b.send();
+  a.get(pb);
+  const id = a.copies('n')[0].id;
+  a.edit(id, { deletedAt: 3 });
+  a.send();
+  a.purge(id);
+  a.send();
+  assert.ok(!JSON.stringify(a.replica.record(id)).includes('секрет'));
+  void pa;
+});
+
 test('a version whose body and title lost in separate packets keeps both', () => {
   const [a, b, c, m] = devices(['a', 'b', 'c', 'm'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
   a.edit('n', { blocks: [text('1', 'своё')] });
@@ -1006,6 +1120,13 @@ test('a page that is not a valid note is left out of the commit and reported, th
   // A page whose id looks like a marker is still a page next to an example page's root.
   const odd = new Device('odd', { weekly: seedNotes(1).weekly, 'root:weekly': page('root:weekly') });
   assert.ok(parsePacket(encodePacket(odd.send(seedNotes(0)))).ok);
+  // A damaged page naming its own future copy as parent still gives a readable copy and replica.
+  const bad = (device: string, parentId: string | null, body: string): Packet => ({ format: FORMAT, kind: 'packet', device, seq: 1,
+    pages: [{ id: 'n', base: {}, fields: ['blocks', 'parentId'], note: page('n', { parentId, blocks: [text('1', body)] }) }] });
+  const r = Replica.create('r');
+  const made = r.receive([bad('a', 'n~a.1', 'A'), bad('b', null, 'B')]).packet;
+  assert.ok(made && parsePacket(encodePacket(made)).ok);
+  assert.ok(Replica.restore(JSON.parse(JSON.stringify(r.save()))));
   assert.ok(parsePacket(encodePacket(packet!)).ok);
   assert.ok(parseSnapshot(encodeSnapshot(a.replica.snapshot())).ok);
   // Storage keeps its own note n; only m's merged time could come back.

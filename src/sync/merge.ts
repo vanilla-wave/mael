@@ -181,8 +181,11 @@ function view(id: string, versions: Version[]): View {
     if (v.root) continue;
     const whole = copyId(id, v);
     const copy = gone.has('blocks') ? whole : copyId(id, v, 'title');
-    // The note as written: what the creating device has seen of anything else must not matter.
-    copies.push({ id: copy, whole, note: { ...(v.note as Note), id: copy, conflictOf: id } });
+    // The note as written: what the creating device has seen of anything else must not matter. A
+    // parent that names the copy itself can only come from a damaged page; the copy goes to the root.
+    const note = { ...(v.note as Note), id: copy, conflictOf: id };
+    if (note.parentId === copy) note.parentId = null;
+    copies.push({ id: copy, whole, note });
   }
   cached = { note, copies, frontier, heads, roots };
   views.set(versions, cached);
@@ -348,10 +351,16 @@ export class Replica {
         add(id, ...root, ...(fields.length || !fromSeed ? [{ id, base: known ? this.pageClock(id) : {}, fields, note }] : []));
       }
     }
-    // A move, trash or restore builds on the tree as shown: pages shown at the root to break a loop
-    // stay there, wherever the loop would be cut now.
-    if (pages.some((c) => 'fields' in c && c.fields.some((f) => groupOf(f) === 'parentId' || f === 'deletedAt'))) {
+    // A move, or a trash or restore of a page in a cut loop, builds on the tree as shown: pages shown
+    // at the root to break a loop stay there, wherever the loop would be cut now.
+    const looped = new Set<string>();
+    for (const b of this.broken) {
+      for (let cur: string | null = b; cur !== null && !looped.has(cur); cur = this.notes.get(cur)?.parentId ?? null) looped.add(cur);
+    }
+    const left = new Set(rejected);
+    if (pages.some((c) => 'fields' in c && c.fields.some((f) => groupOf(f) === 'parentId' || (f === 'deletedAt' && looped.has(c.id))))) {
       for (const id of [...this.broken].sort()) {
+        if (left.has(id)) continue;
         const change = pages.find((c) => c.id === id && !('root' in c));
         if (!change) pages.push({ id, base: this.pageClock(id), fields: ['parentId'], note: this.output(id)! });
         else if ('fields' in change && !change.fields.includes('parentId')) change.fields = [...change.fields, 'parentId'].sort();
@@ -359,7 +368,6 @@ export class Replica {
     }
     const tx = this.begin();
     // Storage holds the local notes: return whatever the merge shows differently, such as a time alone.
-    const left = new Set(rejected);
     for (const id of Object.keys(changes)) if (!left.has(id)) tx.prior.set(id, changes[id] ?? undefined);
     let packet: Packet | null = null;
     if (pages.length) {
@@ -395,12 +403,14 @@ export class Replica {
     }
     for (const [key, p] of this.queue) if (p.seq <= (this.clock[p.device] ?? 0)) this.queue.delete(key);
     const pages: PageChange[] = [];
+    const made = new Set<string>();
     for (const id of [...tx.records].sort()) {
       for (const copy of view(id, this.pages.get(id)!).copies) {
-        const exists = (x: string) => this.pages.has(x) || pages.some((c) => c.id === x);
+        const exists = (x: string) => this.pages.has(x) || made.has(x);
         // A copy does not arrive anywhere before the versions of its original that made it.
         if (!exists(copy.id) && !(copy.id !== copy.whole && exists(copy.whole))) {
           pages.push({ id: copy.id, root: true, note: copy.note, after: this.pageClock(id) });
+          made.add(copy.id);
         }
       }
     }

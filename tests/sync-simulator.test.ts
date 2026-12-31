@@ -171,6 +171,11 @@ class Device {
   }
 }
 
+/** Sync records with keys in a fixed order, keyed by page. */
+function records(replica: Replica): string {
+  return canon(Object.fromEntries(replica.snapshot().pages.map(([id, versions]) => [id, versions])) as unknown as Record<string, Note>);
+}
+
 function canon(notes: Record<string, Note>): string {
   const sort = (x: unknown): unknown =>
     Array.isArray(x) ? x.map(sort)
@@ -194,14 +199,20 @@ function firstDifference(a: string, b: string): string {
   return '';
 }
 
-function act(rnd: Random, store: Store, log: (s: string) => void) {
+/**
+ * `focus`: the device sorts out copies, as a device that is behind on one other device's work might.
+ * `hot`: a page everyone else is working on at the moment.
+ */
+function act(rnd: Random, store: Store, log: (s: string) => void, focus = false, hot?: string) {
   const snap = store.getSnapshot();
   const all = Object.values(snap.notes);
   const live = all.filter((n) => n.deletedAt === null);
   const trashed = all.filter((n) => n.deletedAt !== null);
   // Copies and their originals are edited often, as people do when they sort out a conflict.
-  const conflicted = live.filter((n) => n.conflictOf || live.some((c) => c.conflictOf === n.id));
-  const note = conflicted.length && rnd.chance(0.4) ? rnd.pick(conflicted) : rnd.pick(live);
+  const conflicted = live.filter((n) => focus ? n.conflictOf : n.conflictOf || live.some((c) => c.conflictOf === n.id));
+  const busy = !focus && hot ? live.find((n) => n.id === hot) : undefined;
+  const note = busy && rnd.chance(0.6) ? busy
+    : conflicted.length && rnd.chance(focus ? 0.8 : 0.4) ? rnd.pick(conflicted) : rnd.pick(live);
   const word = () => rnd.pick(WORDS)!;
   const roll = rnd.int(16);
   if (roll === 0 || !note) {
@@ -245,7 +256,7 @@ function act(rnd: Random, store: Store, log: (s: string) => void) {
   } else if (roll === 12 && trashed.length) {
     // Copies in the trash are often emptied, on whichever device made them.
     const copies = trashed.filter((n) => n.conflictOf);
-    const t = (copies.length && rnd.chance(0.4) ? rnd.pick(copies) : rnd.pick(trashed))!;
+    const t = (copies.length && rnd.chance(focus ? 0.8 : 0.4) ? rnd.pick(copies) : rnd.pick(trashed))!;
     log(`purge ${t.id}`);
     store.purge(t.id);
   } else if (roll === 13) {
@@ -277,13 +288,29 @@ async function run(seed: number) {
   try {
     const canonicalSeed = seedNotes(0);
     const devices: Device[] = [];
-    for (const name of ['phone', 'laptop', 'tablet']) {
+    // In half of the runs, one device's packets are held back from one other device for a long stretch
+    // while everything else flows, and that device works on copies meanwhile. A fourth device takes
+    // part then: a copy made by one device and changed by another can reach the held device first.
+    const holding = rnd.chance(0.5);
+    for (const name of ['phone', 'laptop', 'tablet', ...(holding ? ['watch'] : [])]) {
       devices.push(await Device.create(name, Replica.create(name), now, now()));
     }
     const snapshots: SyncSnapshot[] = [];
+    const steps = 60 + rnd.int(60);
+    // Two devices compete on one page; the others, the held one among them, sort out copies.
+    const [from, rival, to] = rnd.shuffle(devices.map((d) => d.name));
+    const hot = rnd.pick(Object.keys(canonicalSeed).sort())!;
+    const start = Math.floor(steps * rnd.next() * 0.3);
+    const hold = holding ? { from, to, start, until: start + Math.floor(steps * (0.4 + rnd.next() * 0.3)), since: 0 } : undefined;
+    if (hold) log(`${from}'s new packets are held back from ${to} from step ${hold.start} to ${hold.until}; ${from} and ${rival} work on ${hot}`);
+    let step = 0;
+    const holding_ = () => !!hold && step >= hold.start && step < hold.until;
+    const held = (device: Device) => holding_() && device.name === hold!.to;
+    const competing = (device: Device) => holding_() && (device.name === from || device.name === rival);
     const deliver = (device: Device, share: number): string[][] => {
       const bytes: string[] = [];
       for (const sent of cloud) {
+        if (held(device) && sent.packet.device === hold!.from && sent.packet.seq > hold!.since) continue;
         if (!rnd.chance(share)) continue;
         const text = encodePacket(sent.packet);
         bytes.push(text);
@@ -295,12 +322,15 @@ async function run(seed: number) {
       while (bytes.length) batches.push(bytes.splice(0, 1 + rnd.int(4)));
       return batches;
     };
-    const steps = 60 + rnd.int(60);
-    for (let step = 0; step < steps; step++) {
-      const device = rnd.pick(devices)!;
+    for (step = 0; step < steps; step++) {
+      // What the held device made before the stretch began still flows.
+      if (hold && step === hold.start) hold.since = devices.find((d) => d.name === from)!.replica.applied()[from] ?? 0;
+      // During the stretch, the devices that sort out copies take most turns.
+      const sorting = holding_() ? devices.filter((d) => !competing(d)) : [];
+      const device = (sorting.length && rnd.chance(0.6) ? rnd.pick(sorting) : rnd.pick(devices))!;
       const roll = rnd.int(10);
       if (roll < 6) {
-        act(rnd, device.store, (s) => log(`${device.name}: ${s}`));
+        act(rnd, device.store, (s) => log(`${device.name}: ${s}`), holding_() && !competing(device), competing(device) ? hot : undefined);
       } else if (roll < 9) {
         await device.sync(cloud, deliver(device, rnd.next()), canonicalSeed, log);
       } else if (rnd.chance(0.5)) {
@@ -334,16 +364,19 @@ async function run(seed: number) {
     const expected = canon(devices[0].replica.materialize());
     for (const device of devices) {
       assertSame(canon(device.store.getSnapshot().notes), expected, `${device.name} shows the same notes`);
+      assertSame(records(device.replica), records(devices[0].replica), `${device.name} keeps the same records`);
     }
     const packets = rnd.shuffle(cloud.map((s) => s.packet));
     const whole = Replica.create('history');
     // Nobody makes another packet once everything is exchanged.
     assert.equal(whole.receive(packets).packet, null, 'the full history makes no packet');
     assertSame(canon(whole.materialize()), expected, 'the full history gives the same notes');
+    assertSame(records(whole), records(devices[0].replica), 'the full history gives the same records');
     for (const snapshot of snapshots) {
       const late = Replica.fromSnapshot('late', snapshot);
       assert.equal(late.receive(rnd.shuffle([...packets])).packet, null, 'a snapshot plus the rest makes no packet');
       assertSame(canon(late.materialize()), expected, 'a snapshot plus the remaining packets gives the same notes');
+      assertSame(records(late), records(devices[0].replica), 'a snapshot plus the remaining packets gives the same records');
     }
 
     const notes = devices[0].replica.materialize();
@@ -393,7 +426,8 @@ async function run(seed: number) {
         t.packet.pages.some((c) => c.id === change.id && ('purged' in c || ('fields' in c && c.note.deletedAt !== null)))) &&
         cloud.some((r) => unseen(r) && r.packet.pages.some((c) => c.id === change.id && 'fields' in c &&
           c.fields.includes('deletedAt') && c.note.deletedAt === null));
-      const kept = (c: Packet['pages'][number], by: Sent) => c.id !== change.id && g === 'blocks' && !restoredAgain &&
+      const kept = (c: Packet['pages'][number], by: Sent) => c.id !== change.id && !restoredAgain &&
+        (g === 'blocks' || c.id !== `${change.id}~${sent.packet.device}.${sent.packet.seq}`) &&
         by.safe.has(`${c.id}:${g}`);
       if (later((c, by) => !kept(c, by) && ('purged' in c || !!by.typed.get(c.id)?.has(g)))) return true;
       const trashed = change.note.deletedAt !== null || later((c, by) => !kept(c, by) &&
