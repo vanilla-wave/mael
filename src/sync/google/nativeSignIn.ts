@@ -259,11 +259,11 @@ function nitroFailure(error: unknown, renewing: boolean): unknown {
  * iOS only: on Android nitro's signIn opens Credential Manager and its getTokens may show consent.
  * `load` is called on first use, never before, so a build without a client id never touches it.
  */
-export function iosGoogle(load: () => NitroSignIn, ids: { ios: string; web: string }): NativeGoogle {
+export function iosGoogle(load: () => Promise<NitroSignIn>, ids: { ios: string; web: string }): NativeGoogle {
   let nitro: NitroSignIn | null = null;
-  const ready = () => {
+  const ready = async () => {
     if (!nitro) {
-      const module = load();
+      const module = await load();
       // serverClientID only sets the ID token's audience, which mael does not use.
       module.configure({ webClientId: ids.web || ids.ios, iosClientId: ids.ios, scopes: [DRIVE_SCOPE] });
       nitro = module;
@@ -272,7 +272,7 @@ export function iosGoogle(load: () => NitroSignIn, ids: { ios: string; web: stri
   };
   const call = async <T>(renewing: boolean, run: (nitro: NitroSignIn) => Promise<T>): Promise<T> => {
     try {
-      return await run(ready());
+      return await run(await ready());
     } catch (error) {
       throw nitroFailure(error, renewing);
     }

@@ -6,21 +6,30 @@ import { Platform } from 'react-native';
 import { androidGoogle, iosGoogle, nativeGoogleSignIn, type GoogleAuthModule, type NativeGoogle, type NitroSignIn } from './nativeSignIn';
 import type { GoogleSignIn } from './signin';
 
-function nativeLayer(): NativeGoogle | null {
+export type MobileGoogleSignInOptions = {
+  /**
+   * `process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` at the call site so Expo inlines it at build time.
+   * Set in the build environment, never in the repository. Empty or missing: unavailable on iOS.
+   */
+  iosClientId: string | undefined;
+  /**
+   * `process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID`. Android sends no client id: Play services know
+   * the app by its package and signing key, registered as an Android client of the same Google
+   * project. This one marks a build made for that project. Empty or missing: unavailable on Android.
+   */
+  webClientId: string | undefined;
+};
+
+function nativeLayer({ iosClientId: ios = '', webClientId: web = '' }: MobileGoogleSignInOptions): NativeGoogle | null {
   if (isRunningInExpoGo()) return null;
-  // Inlined by Expo at build time; set in the build environment, never in the repository.
-  const web = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID ?? '';
-  const ios = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID ?? '';
   if (Platform.OS === 'android') {
-    // Play services identify the app by its package and signing key, registered as an Android
-    // client of the same Google project; the web client id marks a build made for that project.
     if (!web) return null;
     const module = requireOptionalNativeModule<GoogleAuthModule>('MaelGoogleAuth');
     return module && androidGoogle(module);
   }
   if (Platform.OS === 'ios') {
     if (!ios) return null;
-    return iosGoogle(() => require('react-native-nitro-google-signin').GoogleOneTapSignIn as NitroSignIn, { ios, web });
+    return iosGoogle(async () => (await import('react-native-nitro-google-signin')).GoogleOneTapSignIn as NitroSignIn, { ios, web });
   }
   return null;
 }
@@ -32,6 +41,6 @@ const storage = {
   removeItem: (key: string) => void Storage.removeItemSync(key),
 };
 
-export function mobileGoogleSignIn(): GoogleSignIn {
-  return nativeGoogleSignIn({ native: nativeLayer(), storage });
+export function mobileGoogleSignIn(options: MobileGoogleSignInOptions): GoogleSignIn {
+  return nativeGoogleSignIn({ native: nativeLayer(options), storage });
 }

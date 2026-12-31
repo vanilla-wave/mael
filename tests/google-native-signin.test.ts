@@ -172,7 +172,7 @@ test('without a native layer it is unavailable and touches nothing', async () =>
 
 test('iOS loads the native module on the first sign-in, not when the app opens', async () => {
   let loads = 0;
-  const layer = iosGoogle(() => {
+  const layer = iosGoogle(async () => {
     loads++;
     throw new Error('no native module');
   }, { ios: 'ios.apps.googleusercontent.com', web: '' });
@@ -418,7 +418,7 @@ function ios() {
   const drive = new FakeDrive();
   const nitro = new FakeNitro(drive);
   const storage = new MemoryStorage();
-  const make = () => nativeGoogleSignIn({ native: iosGoogle(() => nitro, { ios: 'ios-1.apps.googleusercontent.com', web: '' }), storage, fetch: drive.fetch });
+  const make = () => nativeGoogleSignIn({ native: iosGoogle(async () => nitro, { ios: 'ios-1.apps.googleusercontent.com', web: '' }), storage, fetch: drive.fetch });
   return { drive, nitro, storage, make, signIn: make() };
 }
 

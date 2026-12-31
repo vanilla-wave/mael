@@ -1,12 +1,12 @@
 // The Expo config of native builds, and the workflow that builds them.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { test } from 'node:test';
 
-const require = createRequire(import.meta.url);
-const appJson = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8'));
-const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+const read = (path: string) => readFileSync(join(__dirname, '..', path), 'utf8');
+const appJson = JSON.parse(read('app.json'));
+const pkg = JSON.parse(read('package.json'));
 const appConfig: (context: { config: any }) => any = require('../app.config.js');
 
 function configWith(env: Record<string, string | undefined>) {
@@ -44,12 +44,12 @@ test('native sign-in libraries are pinned, and nitro is left out of Android', ()
   assert.equal(pkg.dependencies['react-native-nitro-google-signin'], '2.4.0');
   assert.equal(pkg.dependencies['react-native-nitro-modules'], '0.37.2');
   assert.deepEqual(pkg.expo.autolinking.android.exclude, ['react-native-nitro-google-signin', 'react-native-nitro-modules']);
-  const gradle = readFileSync(new URL('../modules/mael-google-auth/android/build.gradle', import.meta.url), 'utf8');
+  const gradle = read('modules/mael-google-auth/android/build.gradle');
   assert.match(gradle, /play-services-auth:\d+\.\d+\.\d+"/);
 });
 
 test('the native build workflow starts by hand only, reads only, and pins every action', () => {
-  const workflow = readFileSync(new URL('../.github/workflows/native.yml', import.meta.url), 'utf8');
+  const workflow = read('.github/workflows/native.yml');
   const on = /^on:\n((?: {2}.*\n)+)/m.exec(workflow)?.[1] ?? '';
   assert.deepEqual(on.trimEnd().split('\n'), ['  workflow_dispatch:']);
   assert.match(workflow, /^permissions:\n {2}contents: read\n/m);
