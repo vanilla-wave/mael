@@ -111,7 +111,9 @@ class FakePlayServices implements GoogleAuthModule {
     this.answer!(choice);
   }
 
+  tokenCalls = 0;
   async token(scope: string, account: string) {
+    this.tokenCalls++;
     assert.equal(scope, DRIVE_SCOPE);
     if (this.missing) throw coded('unavailable');
     if (this.offline) throw coded('offline');
@@ -360,6 +362,22 @@ test('closing the window or aborting is an AbortError and connects nothing', asy
   await tick();
   assert.equal(await env.signIn.account(), null);
   await assert.rejects(env.signIn.signIn(AbortSignal.abort()), isAbort);
+});
+
+test('a sign-out while a refused request was out asks no token for the forgotten account', async () => {
+  const env = android();
+  await connect(env, ALICE);
+  env.drive.revoked.add(env.drive.tokens()[0]);
+  let release!: () => void;
+  env.drive.hold = new Promise<void>((resolve) => (release = resolve));
+  const request = env.signIn.fetch(FILES);
+  await tick();
+  await env.signIn.signOut();
+  const calls = env.play.tokenCalls;
+  env.drive.hold = null;
+  release();
+  await assert.rejects(request, isKind('auth'));
+  assert.equal(env.play.tokenCalls, calls);
 });
 
 test('a new grant Drive refuses at sign-in is dropped, so the next sign-in gets a fresh token', async () => {

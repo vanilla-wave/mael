@@ -254,6 +254,8 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
       const signal = init?.signal;
       // One renewal per request, whether about.get or the request itself is refused.
       for (let attempt = 0; ; attempt++) {
+        // Signed out or switched while the last attempt ran: no token is asked for a forgotten account.
+        if (stored()?.id !== account.id) throw new CloudError('auth', 'Sign in to Google again');
         const value = await untilAborted(tokenFor(account, signal), signal ?? undefined);
         if (value === null) {
           if (attempt > 0) throw new CloudError('auth', 'Sign in to Google again');
