@@ -200,13 +200,20 @@ function paced(provider: CloudProvider, now: () => number) {
   const deadline = deadlines.get(provider) ?? { at: 0 };
   deadlines.set(provider, deadline);
   const call = async <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
-    if (signal?.aborted) throw abortError();
-    const left = deadline.at - now();
-    if (left > 0) throw new CloudError('rate', 'Waiting as the cloud asked', Math.ceil(left / 1000));
-    const answer = Promise.resolve().then(() => (signal?.aborted ? Promise.reject(abortError()) : run()));
-    // Recorded when the answer arrives, also when the caller stopped waiting for it.
+    let refused = false;
+    // Checked when the request goes out, not before: a deadline recorded meanwhile holds it too.
+    const answer = Promise.resolve().then(() => {
+      if (signal?.aborted) throw abortError();
+      const left = deadline.at - now();
+      if (left > 0) {
+        refused = true;
+        throw new CloudError('rate', 'Waiting as the cloud asked', Math.ceil(left / 1000));
+      }
+      return run();
+    });
+    // Recorded when the answer arrives, also when the caller stopped waiting for it; never our own refusal.
     answer.catch((e: unknown) => {
-      if (e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
+      if (!refused && e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
     });
     return untilAborted(answer, signal);
   };
@@ -218,6 +225,9 @@ function paced(provider: CloudProvider, now: () => number) {
   };
   return { cloud, deadline };
 }
+
+/** An error that halts the engine (signing in, an app update): it wins over an error met after it. */
+const halts = (e: unknown) => e instanceof UpdateNeeded || (e instanceof CloudError && e.kind === 'auth');
 
 /** The first packet a device is known to have made that is neither applied nor here, if any. */
 function hole(clock: Clock, packets: readonly Packet[]): string | undefined {
@@ -273,6 +283,8 @@ export class SyncEngine {
   private readonly marks = new WeakMap<SyncRead, [edits: number, told: number]>();
   private get dirty() { return this.edits > this.seen; }
   private get stale() { return this.told > this.heard; }
+  /** A pull saw new files in the cloud: until an exchange stores a pull (or a join), no storage read shows them. */
+  private behind = false;
   private busy = false;
   private joining = false;
   private error: 'offline' | 'full' | 'other' | null = null;
@@ -330,13 +342,13 @@ export class SyncEngine {
   // every write another tab announces (and only then; edited() is for this tab's own saves): each call
   // queues a look, and the look decides.
   start(): void {
-    // Running already: an announcement, storage moved, and the facts are old until the look reads.
-    if (this.on) {
-      this.told++;
-      this.report();
-    }
-    void this.look(!this.on);
+    // Storage may have moved (an announcement, or while stopped): the facts are old until a read that
+    // begins now. Reported last, so a listener that stops the engine has the last word.
+    const first = !this.on;
     this.on = true;
+    this.told++;
+    void this.look(first);
+    this.report();
   }
 
   /** Stops exchanging and ignores every answer still on its way. Records stay. */
@@ -480,8 +492,13 @@ export class SyncEngine {
       const eager = this.eager;
       this.eager = false;
       const read = await this.load(signal).catch((e: unknown) => {
-        // Storage did not answer: the facts are unknown, and the next step tries again, later.
-        if (!signal.aborted) [this.stumbled, this.facts] = [true, null];
+        // Storage did not answer: the facts are unknown, and the next step tries again, later. A halt
+        // for another account came from storage too, so it goes with them; signing in and updates stay.
+        if (!signal.aborted) {
+          [this.stumbled, this.facts] = [true, null];
+          if (this.halt === 'account') this.halt = null;
+          this.report();
+        }
         throw e;
       });
       const state = readState(read);
@@ -533,7 +550,7 @@ export class SyncEngine {
     const refused = () => {
       known();
       if (this.lock !== lock || lock.signal.aborted) return;
-      [this.lock, this.stumbled] = [null, true];
+      [this.lock, this.held, this.stumbled] = [null, false, true];
       this.next();
     };
     const locks = this.locks;
@@ -605,7 +622,7 @@ export class SyncEngine {
       : !bound ? (this.joining || (this.on && !f) ? 'working' : 'off')
       : this.error === 'full' || this.error === 'offline' ? this.error
       : f.file || f.page ? 'damaged'
-      : unsent || f.open || this.busy || this.stale || this.error ? 'working' : 'synced';
+      : unsent || f.open || this.busy || this.stale || this.behind || this.error ? 'working' : 'synced';
     const next: SyncStatus = { state, synced: bound ? Math.max(f.synced ?? 0, this.full ?? 0) || null : null, unsent };
     if (bound && f.file) next.file = f.file;
     if (bound && f.page) next.page = f.page;
@@ -661,7 +678,7 @@ export class SyncEngine {
 
   private fail(e: unknown) {
     if (e instanceof UpdateNeeded) this.halt = 'update';
-    else if (e instanceof CloudError && e.kind === 'auth') this.halt = 'auth';
+    else if (halts(e)) this.halt = 'auth';
     else {
       const kind = e instanceof CloudError ? e.kind : 'other';
       this.error = kind === 'offline' || kind === 'full' ? kind : 'other';
@@ -739,13 +756,17 @@ export class SyncEngine {
         this.alive(signal);
         this.replica = replica;
         this.gen = gen;
+        // What the cloud held is stored: nothing seen is left out.
+        this.behind = false;
         break;
       }
     } catch (e) {
       if (signal.aborted) return false;
       this.reset();
-      if (e instanceof UpdateNeeded) this.halt = 'update';
-      throw e;
+      // A halting error met on the way wins over a later one.
+      const failure = halts(error) ? error : e;
+      if (failure instanceof UpdateNeeded) this.halt = 'update';
+      throw failure;
     } finally {
       this.joining = false;
       this.report();
@@ -778,11 +799,12 @@ export class SyncEngine {
       const done = await this.store(pulled, signal);
       // Storage moved: the old picture goes, but an error met on the way still counts.
       moved = !done;
+      if (done) this.behind = false;
       if (met) throw met;
       if (done) await this.upload((stored = done).outbox, signal);
     } catch (e) {
       // Not connected any more: the job ends, and only an error met on the way still counts.
-      failure = e instanceof Unbound || met instanceof UpdateNeeded || (met instanceof CloudError && met.kind === 'auth') ? met : e;
+      failure = e instanceof Unbound || halts(met) ? met : e;
       if (e instanceof Unbound && !met) return;
     }
     // Aborted: nothing more. Otherwise one fresh read is what the status shows, however it ended.
@@ -972,6 +994,8 @@ export class SyncEngine {
       if (!entry.ids.includes(f.id)) {
         entry.ids.push(f.id);
         delete entry.failed;
+        // Seen in the cloud and in no storage read yet, however this exchange ends.
+        this.behind = true;
       }
     }
     const got = new Map<string, Packet>();
@@ -1073,7 +1097,11 @@ export class SyncEngine {
     if (!read) throw new Error('Storage could not be read');
     this.alive(signal);
     const now = this.check(read);
-    if (now.device !== state.device || now.gen !== this.gen) return false;
+    // Another connection: the exchange ends, and the next starts now. Another engine committed: what
+    // this one did stands, and the drop, the stamp and the snapshot are left to the next exchange at
+    // the usual pace (starting at once, two engines without locks would wake each other without end).
+    if (now.device !== state.device) return false;
+    if (now.gen !== this.gen) return true;
     const time = this.now();
     // Storage, as last read, holds nothing unsent, missing or damaged.
     const f = this.facts;

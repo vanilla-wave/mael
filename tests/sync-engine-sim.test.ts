@@ -61,7 +61,7 @@ function webLocks(refuse: () => boolean = () => false) {
 
 type Tab = {
   engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number;
-  lateRead?: boolean; hang?: boolean; future?: boolean; stuck?: number; hung?: number; checks?: number; refused?: number;
+  lateRead?: boolean; hang?: boolean; future?: boolean; stuck?: number; hung?: number; checks?: number; refused?: number; refuseRead?: boolean; seen?: Set<string>; 
 };
 type Device = {
   backend: ReturnType<typeof memoryBackend>; store: Store; tabs: Tab[]; locks: LockManager | null; clock: Record<string, number>; id: string;
@@ -253,6 +253,10 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       const slowly = tab.lateRead;
       tab.lateRead = false;
       await hold();
+      if (tab.refuseRead) {
+        tab.refuseRead = false;
+        throw new Error('Storage busy');
+      }
       // Now and then storage does not answer a read.
       if (faults && rnd() < 0.03) throw new Error('Storage busy');
       const read = await backend.readSync(ids);
@@ -274,6 +278,14 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       },
       clearTimer: (t) => void timers.delete(t as object),
     });
+    // What this tab's pulls brought from the cloud: listed to read, or read. "synced" must have applied it.
+    const engine = tab.engine as unknown as { pull: (...a: unknown[]) => Promise<{ files: Record<string, { ids: string[] }> }> };
+    const pull = engine.pull.bind(engine);
+    engine.pull = async (...a) => {
+      const pulled = await pull(...a);
+      for (const f of Object.values(pulled.files)) for (const id of f.ids) (tab.seen ??= new Set()).add(id);
+      return pulled;
+    };
     return tab;
   }
 
@@ -327,8 +339,9 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       // On, connected, not halted: a job, a timer, or a wait for the lock. Otherwise nobody calls again.
       for (const t of d.committing ? [] : live(d)) {
         const e = t.engine;
-        const bound = stateOf(d) !== null;
-        if (!e['on'] || !bound || e['halt'] || (e['jobs'] as { busy?: boolean } | undefined)?.busy || e['timer'] !== undefined) continue;
+        // Halted for another account counts once storage is this account's again.
+        const bound = (stateOf(d) as { account?: string } | null)?.account === 'google:1';
+        if (!e['on'] || !bound || (e['halt'] && e['halt'] !== 'account') || (e['jobs'] as { busy?: boolean } | undefined)?.busy || e['timer'] !== undefined) continue;
         if (e['held'] || !e['lock']) problems.push(`${when}: device ${devices.indexOf(d)} tab ${d.tabs.indexOf(t)} has no next step`);
       }
       const state = stateOf(d);
@@ -356,6 +369,12 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         if (!ok) problems.push(`${when}: unsent ${shown}, storage ${expected}`);
       }
       if (!tab || tab.engine.status().state !== 'synced') continue;
+      // Every packet this tab's pulls brought and that is still in the cloud is applied.
+      const unapplied = state ? [...(tab.seen ?? [])].map((id) => cloud.get(id)?.name ?? '').filter((name) => {
+        const [, dev, seq] = /^p\.([^.]+)\.(\d+)\.json$/.exec(name) ?? [];
+        return dev && !unreadable.size && Number(seq) > (state.clock[dev] ?? 0);
+      }) : [];
+      if (unapplied.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unapplied[0]} seen and not applied`);
       // A disconnect that emptied storage and has not reported yet.
       if (!state) continue;
       // Uploaded, even if a step deleted the file later: the engine was right to count it sent.
@@ -366,6 +385,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       });
       if (d.backend.data.pending.size) problems.push(`${when}: synced with ${d.backend.data.pending.size} pending`);
       if (unsent.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unsent.length} packets not in the cloud`);
+
       if (state && (state.waiting.length || Object.keys(state.files).length)) {
         problems.push(`${when}: synced with packets missing or unread`);
       }
@@ -427,9 +447,25 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     } else if (roll < 0.76) {
       what = 'disconnect';
       await Promise.race([tab.engine.disconnect().catch(() => {}), ticks(100)]);
-      await Promise.race([tab.engine.connect().catch(() => {}), ticks(100)]);
       // The other tab learns of it as of any write here: storage announcing writes is the wiring PR.
-      for (const t of live(d)) if (t !== tab) t.engine.start();
+      const others = () => live(d).filter((t) => t !== tab);
+      if (rnd() < 0.5) {
+        // Connected to another account for a while: the other tabs halt for it.
+        what = 'another account';
+        const other = new SyncEngine({
+          backend: d.backend, provider: memoryProvider(), account: 'google:2', locks: null, now: () => clock.now,
+          setTimer: () => ({}), clearTimer: () => {},
+        });
+        await Promise.race([other.connect().catch(() => {}), ticks(100)]);
+        other.stop();
+        others().forEach((t) => t.engine.start());
+        await ticks();
+        await Promise.race([other.disconnect().catch(() => {}), ticks(100)]);
+        // The look on the announcement of the way back cannot read.
+        others().forEach((t) => (t.refuseRead = rnd() < 0.5));
+      }
+      await Promise.race([tab.engine.connect().catch(() => {}), ticks(100)]);
+      others().forEach((t) => t.engine.start());
     } else if (roll < 0.8) {
       what = 'expire';
       const state = d.backend.data.records.get('state');

@@ -128,3 +128,18 @@ test('idle is called when the queue runs empty, however the last job ended', asy
   await Promise.all([a, b]);
   assert.ok(idle >= 3, 'also after an abort');
 });
+
+test('a job that an abort listener adds under the name of a waiting one is a new one, and runs', async () => {
+  const jobs = new Jobs();
+  let added: Promise<unknown> = Promise.resolve();
+  const running = jobs.add((signal) => new Promise((_, reject) => signal.addEventListener('abort', () => {
+    added = jobs.add(async () => 'ran', { name: 'look' });
+    reject(new Error('aborted'));
+  })));
+  const waiting = jobs.add(async () => 'old', { name: 'look' });
+  await tick();
+  jobs.abort();
+  await running.catch(() => {});
+  assert.equal(await waiting, undefined);
+  assert.equal(await added, 'ran');
+});

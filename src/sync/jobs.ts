@@ -60,18 +60,18 @@ export class Jobs {
    * one. True when something was aborted.
    */
   abort(): boolean {
-    // Those waiting now: a job that an abort listener adds is a new one, and runs.
-    const waiting = [...this.waiting];
+    // The waiting ones first, then the running one: a job that an abort listener adds is a new one, and
+    // runs, also under the name of one that was waiting.
     let any = false;
+    for (const job of [...this.waiting]) {
+      if (job.lasting) continue;
+      any = true;
+      this.waiting.delete(job);
+      job.abort.abort();
+    }
     if (this.running && !this.running.lasting) {
       any = true;
       this.running.abort.abort();
-    }
-    for (const job of waiting) {
-      if (job.lasting) continue;
-      any = true;
-      job.abort.abort();
-      this.waiting.delete(job);
     }
     return any;
   }
