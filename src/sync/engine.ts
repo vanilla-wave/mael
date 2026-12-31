@@ -120,6 +120,11 @@ type Facts = {
 /** The cloud holds files of a newer version: update the app. */
 export class UpdateNeeded extends Error {}
 
+/** A read older than an announcement or an edit said "not connected": it decides nothing. */
+class Stale extends Error {}
+/** When a storage read began: its number, and the edits and announcements made by then. */
+type Mark = { n: number; edits: number; news: number };
+
 const STATE = 'state';
 const PAGE = 'page:';
 const OUT = 'out:';
@@ -185,6 +190,7 @@ function tops(packets: readonly Packet[]): Clock {
 }
 
 /** Per provider object, outliving engines and connections: the cloud's retry deadline, and the line of calls. */
+const WAITING = 'Waiting as the cloud asked';
 const deadlines = new WeakMap<CloudProvider, { at: number; line: Promise<void> }>();
 
 // The only way to the cloud: refuses every request before the cloud's retryAfter, and records a
@@ -192,8 +198,7 @@ const deadlines = new WeakMap<CloudProvider, { at: number; line: Promise<void> }
 function paced(provider: CloudProvider, now: () => number) {
   const deadline = deadlines.get(provider) ?? { at: 0, line: Promise.resolve() };
   deadlines.set(provider, deadline);
-  // One call at a time: a call is several requests, and the deadline is checked when its turn comes.
-  // A call waiting for its turn settles at once when its signal aborts; a failed one frees the line.
+  // One call at a time, the deadline checked at its turn; a waiting call settles on its own abort.
   const call = async <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     const before = deadline.line;
     let free = () => {};
@@ -202,10 +207,11 @@ function paced(provider: CloudProvider, now: () => number) {
     try {
       await untilAborted(before, signal);
       const left = deadline.at - now();
-      if (left > 0) throw new CloudError('rate', 'Waiting as the cloud asked', Math.ceil(left / 1000));
+      if (left > 0) throw new CloudError('rate', WAITING, Math.ceil(left / 1000));
       return await run();
     } catch (e) {
-      if (e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
+      // Only the cloud's own answer sets the deadline, never this refusal.
+      if (e instanceof CloudError && e.retryAfter && e.message !== WAITING) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
       throw e;
     } finally {
       free();
@@ -260,22 +266,25 @@ export class SyncEngine {
 
   // The status: storage facts from the last read, and what only this engine knows.
   private facts: Facts | null = null;
-  /** Edits saved, and how many the last observed read can show: counted when that read began. */
+  /** Edits saved and announcements (start() calls); the edits the last observed read can show; reads begun. */
   private edits = 0;
+  private news = 0;
   private seen = 0;
-  private readonly marks = new WeakMap<SyncRead, number>();
+  private reads = 0;
+  private last = -1;
+  private readonly marks = new WeakMap<SyncRead, Mark>();
   private get dirty() { return this.edits > this.seen; }
   private busy = false;
   private error: 'offline' | 'full' | 'other' | null = null;
   private halt: 'auth' | 'account' | 'update' | null = null;
   /** A full exchange not stored yet: the time is stored at most once an hour. */
   private full: number | null = null;
-  /** No snapshot before this: one failed. */
-  private snapshotAt = 0;
+  private snapshotAt = 0; // No snapshot before this: one failed.
 
   // Pace: kick() schedules; the gate in run() decides whether an exchange may start.
   private abort: AbortController | null = null;
   private joining: AbortController | null = null;
+  private peek: AbortController | null = null;
   private connecting: Promise<unknown> = Promise.resolve();
   private leaving: Promise<unknown> = Promise.resolve();
   /** Settles once this tab knows whether it holds the lock. */
@@ -315,14 +324,14 @@ export class SyncEngine {
   }
 
 
-  /**
-   * Begins exchanging, if this notebook is connected to this account. Does nothing while it runs.
-   * The caller calls it again on every write another tab announces: a tab that saw no connection stops.
-   */
+  // Begins exchanging, if this notebook is connected to this account; does nothing while it runs. The
+  // caller calls it again on every write another tab announces: a tab that saw no connection stops.
   start(): void {
+    this.news++;
     if (this.abort) return;
     const abort = (this.abort = new AbortController());
-    this.halt = null;
+    // Only sync() ends a wait for signing in, only a new app version one for an update.
+    if (this.halt === 'account') this.halt = null;
     // The status tells the truth also in a tab that waits for the lock, and in one that just got it.
     const look = () => {
       this.facts = null;
@@ -342,8 +351,7 @@ export class SyncEngine {
     });
     const locks = this.locks;
     if (!locks) return void hold();
-    // Granted later, as Web Locks always are. A second tab waits in line and takes over when the
-    // first one closes, without keeping its callers waiting.
+    // Granted later, as Web Locks are; a second tab waits in line without holding up its callers.
     locks.request(this.lockName, { ifAvailable: true }, (lock) => {
       if (lock) return hold();
       known();
@@ -353,6 +361,7 @@ export class SyncEngine {
 
   /** Stops exchanging and ignores every answer still on its way. Records stay. */
   stop(): void {
+    this.peek?.abort();
     this.joining?.abort();
     this.joining = null;
     this.pause();
@@ -387,11 +396,11 @@ export class SyncEngine {
 
   /** Counts pages here and in the cloud without writing anything. */
   async preview(): Promise<SyncPreview> {
-    const cloud = await this.fetchCloud(new AbortController().signal);
+    const cloud = await this.fetchCloud((this.peek = new AbortController()).signal);
     if (cloud.error) throw cloud.error;
     const replica = cloud.snapshot ? Replica.fromSnapshot('preview', cloud.snapshot) : Replica.create('preview');
     replica.receive(cloud.packets);
-    const read = await this.backend.readSync('all');
+    const read = await this.load('all');
     const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
     return {
       here: read.notes.filter(([, raw]) => live(parseRaw(raw))).length,
@@ -405,20 +414,21 @@ export class SyncEngine {
    * listed, writing nothing; stopped meanwhile, resolves.
    */
   connect(): Promise<void> {
+    this.peek?.abort();
     this.joining?.abort();
     const joining = (this.joining = new AbortController());
     const done = this.join(joining.signal).finally(() => {
       if (this.joining === joining) this.joining = null;
       this.report();
     });
-    this.connecting = Promise.all([this.connecting, done.catch(() => {})]);
+    this.connecting = Promise.all([this.connecting, done.catch(() => {})]).then(() => {});
     return done;
   }
 
   /** Stops, and forgets the connection: every note stays here and every file stays in the cloud. */
   disconnect(): Promise<void> {
     const done = this.leave();
-    this.leaving = Promise.all([this.leaving, done.catch(() => {})]);
+    this.leaving = Promise.all([this.leaving, done.catch(() => {})]).then(() => {});
     return done;
   }
 
@@ -428,7 +438,7 @@ export class SyncEngine {
     await this.connecting;
     await this.running;
     for (let attempt = 1; ; attempt++) {
-      const read = await this.backend.readSync();
+      const read = await this.load();
       if (!read.records.length) break;
       try {
         await this.backend.commitSync({
@@ -445,17 +455,20 @@ export class SyncEngine {
   }
 
 
-  /** A storage read that remembers how many edits had been saved when it began. */
-  private async load(): Promise<SyncRead> {
-    const mark = this.edits;
-    return this.backend.readSync().then((read) => (this.marks.set(read, mark), read));
+  /** The only way to read storage: every read is marked with when it began. */
+  private async load(ids?: readonly string[] | 'all'): Promise<SyncRead> {
+    const mark: Mark = { n: this.reads++, edits: this.edits, news: this.news };
+    return this.backend.readSync(ids).then((read) => (this.marks.set(read, mark), read));
   }
 
   /** Replaces every storage fact from one read; none: they are unknown. */
   private observe(read: SyncRead | null) {
     const state = read && readState(read);
     // An edit is news until a read that began after it shows it.
-    if (read) this.seen = Math.max(this.seen, this.marks.get(read) ?? 0);
+    const mark = read && this.marks.get(read)!;
+    // A read that began before the last one taken shows an older storage: it changes nothing.
+    if (mark && mark.n < this.last) return;
+    if (mark) [this.last, this.seen] = [mark.n, Math.max(this.seen, mark.edits)];
     if (!read) this.facts = null;
     else if (!state || state.account !== this.account) {
       this.facts = { bound: state ? 'other' : 'none', unsent: 0, due: false, open: false, synced: null };
@@ -482,7 +495,7 @@ export class SyncEngine {
     const bound = f?.bound === 'this';
     const unsent = bound ? f.unsent + (this.dirty ? 1 : 0) : 0;
     const state: SyncState = this.halt === 'update' ? 'update'
-      : f?.bound === 'other' || this.halt === 'account' ? 'account'
+      : f?.bound === 'other' || (this.halt === 'account' && f?.bound !== 'none') ? 'account'
       : this.halt === 'auth' && f?.bound !== 'none' ? 'signin'
       : !bound ? (this.joining || (this.abort && !f) ? 'working' : 'off')
       : this.error === 'full' || this.error === 'offline' ? this.error
@@ -597,7 +610,7 @@ export class SyncEngine {
     let error: unknown;
     try {
       await this.leaving;
-      const existing = readState(await this.backend.readSync());
+      const existing = readState(await this.load());
       this.alive(signal);
       if (existing) return this.start();
       this.pause();
@@ -607,7 +620,7 @@ export class SyncEngine {
       error = cloud.error;
       const device = newId().replace(/-/g, '');
       for (let attempt = 1; ; attempt++) {
-        const read = await this.backend.readSync('all');
+        const read = await this.load('all');
         this.alive(signal);
         if (readState(read)) return this.start();
         const local = new Map(read.notes.map(([id, raw]) => [id, parseRaw(raw)]));
@@ -665,7 +678,7 @@ export class SyncEngine {
     // A read that failed while joining: the rest is read by the next exchanges, at the cloud's pace.
     if (error) {
       if (!signal.aborted) this.fail(error);
-      return this.observe(await this.load());
+      return this.observe(await this.load().catch(() => null));
     }
     // The first exchange uploads this device's pages; with a lock, once the lock is granted.
     await this.ready;
@@ -686,26 +699,23 @@ export class SyncEngine {
       this.observe(read);
       const state = this.check(read);
       if (state) {
-        // Storage moved under another engine (another tab, maybe connected again): the pull must
-        // see what storage holds, or a full listing would skip packets the old state had applied.
+        // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
         if (!this.replica || this.gen !== state.gen) this.rebuild(read, state);
         const pulled = await this.pull(state, this.replica!, signal);
         const done = await this.store(pulled, signal);
-        if (!done) moved = true;
-        else {
-          if (pulled.error) throw pulled.error;
-          await this.upload(done.outbox, signal);
-          stored = done;
-        }
+        // Storage moved: the old picture goes, but an error met on the way still counts.
+        moved = !done;
+        if (pulled.error) throw pulled.error;
+        if (done) await this.upload((stored = done).outbox, signal);
       }
     } catch (e) {
       failure = e;
     }
-    // However the exchange ended (done, failed, stopped, halted), one fresh read of storage is
-    // what the status shows. Unreadable: the facts are unknown.
+    // However it ended (done, failed, stopped, halted), one fresh read is what the status shows.
     const read = await this.load().catch(() => null);
     this.observe(read);
     if (stored && !failure) moved = !(await this.finish(read, stored, signal).catch((e: unknown) => ((failure = e), true)));
+    if (failure instanceof Stale) [failure, moved] = [null, true];
     if (failure && !signal.aborted && !this.halt) this.fail(failure);
     // Storage moved under it (another connection or engine): nothing more on the old picture; the next starts now.
     if (moved) {
@@ -728,6 +738,9 @@ export class SyncEngine {
   private check(read: SyncRead): State | null {
     const state = readState(read);
     if (state?.account === this.account) return state;
+    const mark = this.marks.get(read)!;
+    // Begun before the last announcement or edit, "not connected" or "another account" decides nothing.
+    if (mark.news < this.news || mark.edits < this.edits) throw new Stale();
     this.pause();
     if (state) this.halt = 'account';
     else this.reset();
@@ -903,9 +916,8 @@ export class SyncEngine {
         continue;
       }
       let replica = this.replica;
-      // Someone else made packets under this device id, listed or named as a base: a restored
-      // backup or a copied profile. Its numbers are taken, so this device goes on under a new id.
-      // A packet the listing missed because files were deleted is checked with cleanup, later.
+      // Packets under this id, listed or named as a base, that it did not make (a restored backup): its
+      // numbers are taken, so it goes on under a new id. One a deletion hid is checked with cleanup, later.
       const own = replica.device;
       const taken = Math.max(pulled.listed[own] ?? 0, tops([...pulled.packets, ...replica.waiting()])[own] ?? 0);
       if (taken > (replica.applied()[own] ?? 0)) {
@@ -1007,8 +1019,7 @@ export class SyncEngine {
         this.edits++;
       }
     }
-    // Housekeeping, last: a snapshot that fails touches neither the exchange nor its pace, and is
-    // tried again an hour later. The next listing shows one that was written.
+    // Housekeeping, last: a failed snapshot touches nothing else and is tried an hour later.
     const replica = this.replica!;
     const covers = total(replica.applied());
     if (covers - state.snapshot >= this.snapshotEvery && time >= this.snapshotAt) {

@@ -57,7 +57,7 @@ function webLocks() {
   } as unknown as LockManager;
 }
 
-type Tab = { engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number };
+type Tab = { engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number; lateRead?: boolean };
 type Device = {
   backend: ReturnType<typeof memoryBackend>; store: Store; tabs: Tab[]; locks: LockManager | null; clock: Record<string, number>; id: string;
   /** Its cloud never takes a snapshot. */
@@ -82,7 +82,8 @@ async function simulate(seed: number, steps: number, slow: boolean) {
 async function run(seed: number, steps: number, rnd: () => number, slow: boolean) {
   // Slow storage: each call waits a few turns before and after, one at a time per device.
   const lat = random(seed ^ 0x1234567);
-  let typing = 0;
+  /** Devices whose storage is between two states: typing inside a commit. */
+  const typing = new Set<Device>();
   const pick = <T>(list: T[]) => list[Math.floor(rnd() * list.length)];
   const clock = { now: 1e12 };
   const timers = new Map<object, { run: () => void; at: number }>();
@@ -99,8 +100,9 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const missingOnce = new Set<string>();
   const expired = new Set<string>();
   const late: Array<() => void> = [];
-  /** Every packet name ever uploaded: a snapshot may cover only those. */
+  /** Every packet name ever uploaded: a snapshot may cover only those; and with its bytes. */
   const ever = new Set<string>();
+  const uploaded = new Set<string>();
   const problems: string[] = [];
   let faults = true;
   let label = 'connect';
@@ -165,6 +167,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         const file = await inner.create(name, data, signal);
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
         ever.add(name);
+        uploaded.add(name + '\n' + new TextDecoder().decode(data));
         if (name.startsWith('s.')) {
           for (const [dev, top] of Object.entries((JSON.parse(new TextDecoder().decode(data)) as { clock: Record<string, number> }).clock)) {
             for (let i = 1; i <= top; i++) if (!ever.has(`p.${dev}.${i}.json`)) problems.push(`${label}: snapshot ${name} covers p.${dev}.${i}, never uploaded`);
@@ -190,12 +193,12 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     // Typing lands between a read and its commit.
     const commitSync: SyncBackend['commitSync'] = async (commit) => {
       if (faults && rnd() < 0.08) {
-        typing++;
+        typing.add(d);
         const ids = Object.keys(d.store.getSnapshot().notes);
         d.store.update(pick(ids), { title: 'набрано ' + Math.floor(rnd() * 100) });
         await d.store.flush();
         for (const t of d.tabs) if (!t.dead) t.engine.edited();
-        typing--;
+        typing.delete(d);
       }
       await backend.commitSync(commit);
       // Storage tells the device's other tabs of a write, and the app calls start() and edited() on
@@ -206,7 +209,15 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         t.engine.edited();
       }
     };
-    return { ...backend, readSync: wrap(backend.readSync), commitSync: wrap(commitSync) };
+    // A read whose answer comes long after: the next one of this tab, when asked to.
+    const readSync: SyncBackend['readSync'] = async (ids) => {
+      const late = tab.lateRead;
+      tab.lateRead = false;
+      const read = await backend.readSync(ids);
+      if (late) await ticks(80);
+      return read;
+    };
+    return { ...backend, readSync: wrap(readSync), commitSync: wrap(commitSync) };
   }
 
   function tabFor(d: Device): Tab {
@@ -228,7 +239,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     const backend = memoryBackend();
     if (slow) {
       let turn: Promise<unknown> = Promise.resolve();
-      const delayed = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
+      const delayed = <A extends unknown[], R>(fn: (...a: A) => Promise<R>, reads = false) => (...a: A): Promise<R> => {
         const call = turn.then(async () => {
           await ticks(Math.floor(lat() * 4));
           const out = await fn(...a);
@@ -236,9 +247,11 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
           return out;
         });
         turn = call.catch(() => {});
+        // Now and then a read's answer comes long after later calls answered.
+        if (reads && lat() < 0.1) return call.then(async (out) => (await ticks(20 + Math.floor(lat() * 60)), out));
         return call;
       };
-      Object.assign(backend, { readSync: delayed(backend.readSync), commitSync: delayed(backend.commitSync), write: delayed(backend.write) });
+      Object.assign(backend, { readSync: delayed(backend.readSync, true), commitSync: delayed(backend.commitSync), write: delayed(backend.write) });
     }
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
@@ -259,9 +272,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const holder = (d: Device) => live(d).find((t) => t.engine['held'] as boolean);
 
   function check(when: string) {
-    // Typing inside a commit: storage is between two states.
-    if (typing) return;
     for (const d of devices) {
+      if (typing.has(d)) continue;
       const state = stateOf(d);
       // What a device applied never goes back. Connected again, or a new id after a restored
       // backup: a new device.
@@ -278,7 +290,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       // pending pages plus packets whose upload this engine has not seen confirmed. Edits since the
       // last read count as one: never zero, never more than storage holds.
       const only = d.tabs.length === 1 ? d.tabs[0] : null;
-      if (only && !only.dead && !only.engine['running'] && !only.engine['joining'] && only.engine['facts']?.bound === 'this') {
+      // Skipped while storage is empty: a disconnect that emptied it has not reported yet.
+      if (state && only && !only.dead && !only.engine['running'] && !only.engine['joining'] && only.engine['facts']?.bound === 'this') {
         const sent = only.engine['sent'] as Set<string>;
         const expected = d.backend.data.pending.size + [...d.backend.data.records.keys()].filter((k) => k.startsWith('out:') && !sent.has(k)).length;
         const shown = only.engine.status().unsent;
@@ -286,11 +299,13 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         if (!ok) problems.push(`${when}: unsent ${shown}, storage ${expected}`);
       }
       if (!tab || tab.engine.status().state !== 'synced') continue;
-      const names = new Map([...cloud.values()].map((f) => [f.name + '\n' + f.text, true]));
+      // A disconnect that emptied storage and has not reported yet.
+      if (!state) continue;
+      // Uploaded, even if a step deleted the file later: the engine was right to count it sent.
       const out = [...d.backend.data.records].filter(([key]) => key.startsWith('out:'));
       const unsent = out.filter(([key, text]) => {
         const [dev, seq] = key.slice(4).split('.');
-        return !names.has(`p.${dev}.${seq}.json\n${text}`);
+        return !uploaded.has(`p.${dev}.${seq}.json\n${text}`);
       });
       if (d.backend.data.pending.size) problems.push(`${when}: synced with ${d.backend.data.pending.size} pending`);
       if (unsent.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unsent.length} packets not in the cloud`);
@@ -390,9 +405,24 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       what = 'unreadable file';
       const ids = [...cloud.keys()].filter((id) => cloud.get(id)!.name.startsWith('p.'));
       if (ids.length) unreadable.add(pick(ids));
-    } else {
+    } else if (roll < 0.99 || d.tabs.length < 2) {
       what = 'racy listing';
       racy = true;
+    } else {
+      // The other tab disconnects; the exchanging tab's next read, of no connection, answers only after
+      // the other tab connected again.
+      what = 'reconnect beside a late read';
+      const one = holder(d);
+      const other = d.tabs.find((t) => t !== one && !t.dead);
+      if (one && other) {
+        await Promise.race([other.engine.disconnect().catch(() => {}), ticks(200)]);
+        one.lateRead = true;
+        bg(one.engine.sync());
+        await ticks(3);
+        await Promise.race([other.engine.connect().catch(() => {}), ticks(200)]);
+        // That tab is then closed: the exchanging one alone goes on.
+        other.engine.stop();
+      }
     }
     // A killed tab is gone, its lock too: the app starts again on the same storage.
     for (const dev of devices) {
@@ -492,7 +522,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   assert.equal(devices.flatMap((d) => d.tabs).reduce((n, t) => n + t.calls, 0), 0, `seed ${seed}: no request before the interval`);
   clock.now += INTERVAL / 2 + 1;
   fire();
-  await ticks();
+  // With slow storage a read may answer long after: give the exchange time to reach the cloud.
+  await ticks(slow ? 400 : 40);
   assert.deepEqual(devices.map((d) => d.tabs.reduce((n, t) => n + t.calls, 0)), devices.map(() => 1), `seed ${seed}: one check per idle device`);
 }
 

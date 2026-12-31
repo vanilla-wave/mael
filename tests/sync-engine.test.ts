@@ -1,10 +1,11 @@
 // The sync engine over real stores and backends, a cloud in memory or the fake Drive, with faults.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type Store, type SyncBackend } from '../src/core';
 import { SyncEngine, UpdateNeeded, exampleSeed, type SyncOptions } from '../src/sync/engine';
 import { Replica, encodePacket, parsePacket, parseSnapshot, type Packet } from '../src/sync/merge';
-import { CloudError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
+import { CloudError, abortError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { googleDriveProvider } from '../src/sync/google/drive';
 import { FakeDrive } from './fake-drive';
 import { notes as seedNotes } from './sync-seed';
@@ -1729,6 +1730,178 @@ test('a halt shows even when the last read of storage fails', async () => {
   await a.engine.sync();
   a.backend.readSync = read;
   assert.equal(a.engine.status().state, 'signin');
+});
+
+test('storage is read in one place only, so every read carries when it began', () => {
+  const source = readFileSync('src/sync/engine.ts', 'utf8');
+  assert.equal(source.match(/\.readSync\(/g)?.length, 1, 'readSync is called by load() alone');
+});
+
+test('a read that began earlier never replaces what a later one showed', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  a.engine.stop();
+  await edit(x, (s) => s.update('travel', { title: 'Издалека' }));
+  await x.engine.sync();
+  // The startup read, of a storage with nothing pending, answers last of all.
+  const read = a.backend.readSync;
+  let first = true;
+  let late = () => {};
+  a.backend.readSync = async (ids) => {
+    const result = await read(ids);
+    if (first) {
+      first = false;
+      await new Promise<void>((r) => (late = r));
+    }
+    return result;
+  };
+  // An edit lands right after the exchange stored x's packet: the exchange's last read shows it pending.
+  const commit = a.backend.commitSync;
+  a.backend.commitSync = async (commitment) => {
+    await commit(commitment);
+    a.backend.commitSync = commit;
+    await edit(a, (s) => s.update('weekly', { title: 'Между чтениями' }));
+  };
+  a.engine = engineFor(a.backend, c.provider, {}, a.timers);
+  a.engine.start();
+  await a.engine.sync();
+  assert.equal(a.engine.status().state, 'working');
+  late();
+  for (let i = 0; i < 4; i++) await tick();
+  a.backend.readSync = read;
+  assert.ok(a.backend.data.pending.size > 0);
+  assert.notEqual(a.engine.status().state, 'synced', 'the old read changes nothing');
+  assert.ok(a.engine.status().unsent > 0);
+});
+
+test('"not connected" from a read older than an announcement decides nothing', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const a = await device(c, { locks });
+  // Tab A runs on a notebook not connected yet; one exchange's read answers late.
+  const read = a.backend.readSync;
+  let arm = false;
+  let late = () => {};
+  a.backend.readSync = async (ids) => {
+    const result = await read(ids);
+    if (arm) {
+      arm = false;
+      await new Promise<void>((r) => (late = r));
+    }
+    return result;
+  };
+  a.engine.start();
+  for (let i = 0; i < 10; i++) await tick();
+  arm = true;
+  const exchanging = a.engine.sync();
+  for (let i = 0; i < 10; i++) await tick();
+  // Tab B connects; storage announces it, and the app calls start() and edited() in A.
+  const b = engineFor(a.backend, { ...c.provider }, { locks });
+  await b.connect();
+  b.stop();
+  a.engine.start();
+  a.engine.edited();
+  late();
+  await exchanging;
+  for (let i = 0; i < 10; i++) await tick();
+  a.backend.readSync = read;
+  await edit(a, (s) => s.update('weekly', { title: 'После подключения в другой вкладке' }));
+  a.engine.wake();
+  await a.engine.sync();
+  assert.ok((await c.files()).some((f) => f.text.includes('После подключения в другой вкладке')), 'A still exchanges');
+  a.engine.stop();
+});
+
+test('an exchange that ends because storage moved still reports the error it met', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  await edit(x, (s) => s.update('weekly', { title: 'Прочтётся позже' }));
+  await x.engine.sync();
+  // a's packet read waits; meanwhile another tab connects again; then the read gets a 429.
+  let refuse = () => {};
+  c.fault((call) => (call.op === 'read' ? new Promise<void>((_, reject) => (refuse = () => reject(new CloudError('rate', 'Slow down', 120)))) : undefined));
+  const syncing = a.engine.sync();
+  for (let i = 0; i < 10; i++) await tick();
+  const tab = engineFor(a.backend, { ...c.provider });
+  await tab.disconnect();
+  await tab.connect();
+  tab.stop();
+  refuse();
+  await syncing;
+  for (let i = 0; i < 10; i++) await tick();
+  assert.notEqual(a.engine.status().state, 'synced');
+  c.calls.length = 0;
+  clock.now += 3000;
+  fire();
+  await tick();
+  assert.deepEqual(c.calls, [], 'nothing before retryAfter');
+});
+
+test('a preview in progress is stopped by stop(), connect() and disconnect() and frees the line', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  const d = await device(c);
+  let hold = true;
+  // A request that never answers, but stops on abort as every provider does.
+  const never = (signal?: AbortSignal) => new Promise<never>((_, reject) => signal?.addEventListener('abort', () => reject(abortError())));
+  d.engine = engineFor(d.backend, { ...c.provider, changes: (cursor, signal) => (hold ? never(signal) : c.provider.changes(cursor, signal)) }, {}, d.timers);
+  for (const stop of [() => d.engine.stop(), () => d.engine.disconnect()]) {
+    const previewing = d.engine.preview().then(() => 'done', () => 'stopped');
+    await tick();
+    await stop();
+    assert.equal(await previewing, 'stopped');
+  }
+  const previewing = d.engine.preview().then(() => 'done', () => 'stopped');
+  await tick();
+  hold = false;
+  await d.engine.connect();
+  assert.equal(await previewing, 'stopped');
+  assert.ok(d.backend.data.records.has('state'), 'the line was free for connect()');
+});
+
+test("the engine's own refusal does not move the cloud's deadline; only sync() ends a wait for signing in", async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  c.fault((x) => (x.op === 'changes' ? new CloudError('rate', 'Slow down', 1) : undefined));
+  await a.engine.sync();
+  clock.now += 999;
+  await assert.rejects(a.engine.preview());
+  clock.now += 1;
+  await a.engine.preview();
+  // An announcement from another tab (start()) does not resume after access expired.
+  c.fault((x) => (x.op === 'changes' ? new CloudError('auth', 'Expired') : undefined));
+  await a.engine.sync();
+  assert.equal(a.engine.status().state, 'signin');
+  c.calls.length = 0;
+  a.engine.start();
+  a.engine.edited();
+  for (let i = 0; i < 6; i++) await tick();
+  clock.now += EDIT;
+  fire();
+  await tick();
+  assert.deepEqual(c.calls, []);
+  assert.equal(a.engine.status().state, 'signin');
+  // Nor after a newer format: only a new app version ends that.
+  await a.engine.sync();
+  await c.inner.create('p.Future.1.json', bytes('{"format":2,"kind":"packet","device":"Future","seq":1,"pages":[]}'));
+  await a.engine.sync();
+  assert.equal(a.engine.status().state, 'update');
+  c.calls.length = 0;
+  a.engine.start();
+  a.engine.edited();
+  clock.now += EDIT;
+  fire();
+  await tick();
+  assert.deepEqual(c.calls, []);
+  assert.equal(a.engine.status().state, 'update');
 });
 
 test('random runs with faults and restarts converge', async () => {
