@@ -11,6 +11,9 @@ export type JobOptions = {
 type Waiting = { abort: AbortController; name?: string; lasting: boolean; done: Promise<unknown> };
 
 export class Jobs {
+  /** `idle` is called whenever the last job has settled and none waits, however it ended. */
+  constructor(private readonly idle: () => void = () => {}) {}
+
   private tail: Promise<unknown> = Promise.resolve();
   private running: Waiting | null = null;
   private readonly waiting = new Set<Waiting>();
@@ -29,12 +32,16 @@ export class Jobs {
     const job: Waiting = { abort: new AbortController(), name: options.name, lasting: !!options.lasting, done: Promise.resolve() };
     const run = async () => {
       this.waiting.delete(job);
-      if (job.abort.signal.aborted) return undefined;
+      if (job.abort.signal.aborted) {
+        this.settled();
+        return undefined;
+      }
       this.running = job;
       try {
         return await work(job.abort.signal);
       } finally {
         if (this.running === job) this.running = null;
+        this.settled();
       }
     };
     const done = this.tail.then(run, run);
@@ -44,13 +51,28 @@ export class Jobs {
     return done;
   }
 
-  /** Aborts the running job and every waiting one, except lasting jobs. A job asked for later is a new one. */
-  abort(): void {
-    if (this.running && !this.running.lasting) this.running.abort.abort();
-    for (const job of this.waiting) {
+  private settled() {
+    if (!this.busy) this.idle();
+  }
+
+  /**
+   * Aborts the running job and every waiting one, except lasting jobs. A job asked for later is a new
+   * one. True when something was aborted.
+   */
+  abort(): boolean {
+    // Those waiting now: a job that an abort listener adds is a new one, and runs.
+    const waiting = [...this.waiting];
+    let any = false;
+    if (this.running && !this.running.lasting) {
+      any = true;
+      this.running.abort.abort();
+    }
+    for (const job of waiting) {
       if (job.lasting) continue;
+      any = true;
       job.abort.abort();
       this.waiting.delete(job);
     }
+    return any;
   }
 }

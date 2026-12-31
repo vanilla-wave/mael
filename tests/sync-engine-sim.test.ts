@@ -28,12 +28,14 @@ function random(seed: number) {
 }
 
 /** Web Locks as browsers grant them: always later, never inside the request call. */
-function webLocks() {
+function webLocks(refuse: () => boolean = () => false) {
   let taken = false;
   const queue: Array<() => void> = [];
   return {
     request(_name: string, options: { ifAvailable?: boolean; signal?: AbortSignal }, run: (lock: object | null) => unknown) {
       return new Promise((resolve, reject) => {
+        // Now and then a request is refused, not granted and not aborted.
+        if (refuse()) return setImmediate(() => reject(new Error('Lock refused')));
         const grant = () => {
           taken = true;
           setImmediate(async () => {
@@ -59,12 +61,14 @@ function webLocks() {
 
 type Tab = {
   engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number;
-  lateRead?: boolean; hang?: boolean; future?: boolean; stuck?: number; hung?: number;
+  lateRead?: boolean; hang?: boolean; future?: boolean; stuck?: number; hung?: number; checks?: number; refused?: number;
 };
 type Device = {
   backend: ReturnType<typeof memoryBackend>; store: Store; tabs: Tab[]; locks: LockManager | null; clock: Record<string, number>; id: string;
   /** Its cloud never takes a snapshot. */
   refusesSnapshots: boolean;
+  /** Commits on their way: storage may show them before the other tabs are told. */
+  committing: number;
 };
 
 async function simulate(seed: number, steps: number, slow: boolean) {
@@ -119,6 +123,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   function providerFor(tab: Tab, refusesSnapshots: boolean): CloudProvider {
     async function call<T>(op: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
       if (tab.dead) return new Promise<T>(() => {});
+      if (signal?.aborted) problems.push(`${label}: ${op} by a job that was aborted`);
       // A request that never answers, and stops on abort as every provider does.
       if (tab.stuck && tab.stuck-- > 0) {
         tab.hung = (tab.hung ?? 0) + 1;
@@ -128,6 +133,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         }));
       }
       tab.calls++;
+      if (op === 'changes') tab.checks = (tab.checks ?? 0) + 1;
       if (clock.now < tab.notBefore) problems.push(`${label}: ${op} ${tab.notBefore - clock.now} ms before retryAfter`);
       if (tab.killAt > 0 && --tab.killAt === 0) {
         tab.dead = true;
@@ -182,7 +188,10 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         return inner.read(id, signal);
       }, signal),
       create: (name, data, signal) => call('create', async () => {
-        if (refusesSnapshots && name.startsWith('s.')) throw new CloudError('other', 'Too large');
+        if (refusesSnapshots && name.startsWith('s.')) {
+          tab.refused = (tab.refused ?? 0) + 1;
+          throw new CloudError('other', 'Too large');
+        }
         const file = await inner.create(name, data, signal);
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
         ever.add(name);
@@ -211,23 +220,27 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     };
     // Typing lands between a read and its commit.
     const commitSync: SyncBackend['commitSync'] = async (commit) => {
+      d.committing++;
+      try {
+        await commitAndAnnounce(commit);
+      } finally {
+        d.committing--;
+      }
+    };
+    const commitAndAnnounce = async (commit: Parameters<SyncBackend['commitSync']>[0]) => {
       await hold();
       if (faults && rnd() < 0.08) {
         typing.add(d);
         const ids = Object.keys(d.store.getSnapshot().notes);
         d.store.update(pick(ids), { title: 'набрано ' + Math.floor(rnd() * 100) });
         await d.store.flush();
-        for (const t of d.tabs) if (!t.dead) t.engine.edited();
+        announce(d, pick(live(d)));
         typing.delete(d);
       }
       await backend.commitSync(commit);
-      // Storage tells the device's other tabs of a write, and the app calls start() and edited() on
-      // them: the wiring PR does that.
-      for (const t of d.tabs) {
-        if (t === tab || t.dead) continue;
-        t.engine.start();
-        t.engine.edited();
-      }
+      // Storage tells the device's other tabs of a write, and the app calls start() on them: the
+      // wiring PR does that.
+      for (const t of d.tabs) if (t !== tab && !t.dead) t.engine.start();
     };
     // A read whose answer comes long after, or a storage call that hangs until the late answers are
     // released: the next one of this tab, when asked to.
@@ -240,6 +253,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       const slowly = tab.lateRead;
       tab.lateRead = false;
       await hold();
+      // Now and then storage does not answer a read.
+      if (faults && rnd() < 0.03) throw new Error('Storage busy');
       const read = await backend.readSync(ids);
       if (slowly) await ticks(80);
       return read;
@@ -282,7 +297,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     }
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
-    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks() : null, clock: {}, id: '', refusesSnapshots };
+    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, committing: 0 };
     for (let i = 0; i < tabs; i++) d.tabs.push(tabFor(d));
     return d;
   }
@@ -295,12 +310,27 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const live = (d: Device) => d.tabs.filter((t) => !t.dead);
   const bg = (p: Promise<unknown>) => void p.catch(() => {});
 
+  /** A save in one tab: that tab calls edited(); storage announces it to the others, which call start(). */
+  function announce(d: Device, saver: Tab | undefined) {
+    for (const t of live(d)) {
+      if (t === saver) t.engine.edited();
+      else t.engine.start();
+    }
+  }
+
   /** The tab that exchanges for a device: the only one, or the one holding the lock. */
   const holder = (d: Device) => live(d).find((t) => t.engine['held'] as boolean);
 
   function check(when: string) {
     for (const d of devices) {
       if (typing.has(d)) continue;
+      // On, connected, not halted: a job, a timer, or a wait for the lock. Otherwise nobody calls again.
+      for (const t of d.committing ? [] : live(d)) {
+        const e = t.engine;
+        const bound = stateOf(d) !== null;
+        if (!e['on'] || !bound || e['halt'] || (e['jobs'] as { busy?: boolean } | undefined)?.busy || e['timer'] !== undefined) continue;
+        if (e['held'] || !e['lock']) problems.push(`${when}: device ${devices.indexOf(d)} tab ${d.tabs.indexOf(t)} has no next step`);
+      }
       const state = stateOf(d);
       // What a device applied never goes back. Connected again, or a new id after a restored
       // backup: a new device.
@@ -361,8 +391,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       else if (r < 0.85) d.store.update(id, { title: 'т' + Math.floor(rnd() * 100) });
       else d.store.trash(id);
       await d.store.flush();
-      // The app tells every tab of the device; storage announcing writes is another PR.
-      for (const t of live(d)) t.engine.edited();
+      announce(d, pick(live(d)));
     } else if (roll < 0.45) {
       what = 'time';
       clock.now += pick([500, EDIT, 30_000, INTERVAL]);
@@ -400,7 +429,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       await Promise.race([tab.engine.disconnect().catch(() => {}), ticks(100)]);
       await Promise.race([tab.engine.connect().catch(() => {}), ticks(100)]);
       // The other tab learns of it as of any write here: storage announcing writes is the wiring PR.
-      for (const t of live(d)) if (t !== tab) t.engine.edited();
+      for (const t of live(d)) if (t !== tab) t.engine.start();
     } else if (roll < 0.8) {
       what = 'expire';
       const state = d.backend.data.records.get('state');
@@ -522,14 +551,27 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       d.tabs[i].engine.start();
     }
   }
+  // A connect or disconnect that failed left a device with no tab on: the person presses "Connect" again.
+  const off = (d: Device) => !stateOf(d) || !live(d).some((t) => t.engine['on']);
   for (const d of devices) {
-    if (!stateOf(d)) {
-      for (let i = 0; i < 20 && !stateOf(d); i++) {
+    if (off(d)) {
+      for (let i = 0; i < 20 && off(d); i++) {
         await Promise.race([(live(d).find((t) => !t.future) ?? live(d)[0]).engine.connect().catch(() => {}), ticks(2000)]);
         clock.now += INTERVAL;
       }
     }
   }
+  const tops = () => {
+    const top: Record<string, number> = {};
+    for (const f of cloud.values()) {
+      const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(f.name);
+      if (m) top[m[1]] = Math.max(top[m[1]] ?? 0, Number(m[2]));
+    }
+    return top;
+  };
+  // Every device has seen every packet in the cloud: without a sync() at the end, the last upload
+  // reaches the others on their next interval.
+  const covered = () => devices.every((d) => Object.entries(tops()).every(([dev, seq]) => (stateOf(d)?.clock[dev] ?? 0) >= seq));
   let rounds = 0;
   for (let before = -1; ; rounds++) {
     if (rounds >= 60 || problems.length) break;
@@ -540,26 +582,20 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     await ticks();
     for (const d of devices) {
       // A disconnect that was still running when the faults stopped may have the last word.
-      if (!stateOf(d)) await Promise.race([(live(d).find((t) => !t.future) ?? live(d)[0]).engine.connect().catch(() => {}), ticks(2000)]);
+      if (off(d)) await Promise.race([(live(d).find((t) => !t.future) ?? live(d)[0]).engine.connect().catch(() => {}), ticks(2000)]);
       // Signed in again: a halted tab asks for the lock again.
       for (const t of live(d)) if (t.engine.status().state === 'signin') await Promise.race([t.engine.sync(), ticks(400)]);
-      const tab = holder(d);
-      if (tab) await Promise.race([tab.engine.sync(), ticks(400)]);
     }
     await ticks();
     check(`seed ${seed} end round ${rounds}`);
     const settled = devices.every((d) => holder(d)?.engine.status().state === 'synced');
-    if (settled && cloud.size === before) break;
+    if (settled && cloud.size === before && covered()) break;
     before = cloud.size;
   }
   assert.deepEqual(problems, [], `seed ${seed}`);
   assert.ok(rounds < 60, `seed ${seed}: devices settle (${devices.map((d) => holder(d)?.engine.status().state).join(', ')})`);
   const notes = (d: Device) => JSON.stringify([...d.backend.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)));
-  const top: Record<string, number> = {};
-  for (const f of cloud.values()) {
-    const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(f.name);
-    if (m) top[m[1]] = Math.max(top[m[1]] ?? 0, Number(m[2]));
-  }
+  const top = tops();
   for (const d of devices) {
     assert.equal(notes(d), notes(devices[0]), `seed ${seed}: devices hold the same notes`);
     assert.equal(d.backend.data.pending.size, 0, `seed ${seed}: nothing pending`);
@@ -568,36 +604,33 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       assert.ok((stateOf(d)!.clock[dev] ?? 0) >= seq, `seed ${seed}: ${dev}.${seq} applied everywhere`);
     }
   }
-  // Idle: nothing before the interval, then one change check per device. First an hour goes by, so
-  // a snapshot held back after a failure (housekeeping, at most once an hour) is written.
+  // Idle: in any window of one interval, one change check per device and nothing else. First an hour
+  // goes by, so a snapshot held back after a failure (housekeeping, at most once an hour) is written.
   flaky = 0;
-  clock.now += 3600_000;
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 7; i++) {
+    clock.now += INTERVAL;
     fire();
-    await ticks();
-    for (const d of devices) {
-      const tab = holder(d);
-      if (tab) await Promise.race([tab.engine.sync(), ticks(400)]);
-    }
+    await ticks(slow ? 400 : 40);
   }
-  for (const d of devices) for (const t of d.tabs) t.calls = 0;
-  clock.now += INTERVAL / 2;
-  fire();
-  await ticks();
-  assert.equal(devices.flatMap((d) => d.tabs).reduce((n, t) => n + t.calls, 0), 0, `seed ${seed}: no request before the interval`);
-  clock.now += INTERVAL / 2 + 1;
-  fire();
-  // With slow storage a read may answer long after: give the exchange time to reach the cloud.
-  await ticks(slow ? 400 : 40);
-  assert.deepEqual(devices.map((d) => d.tabs.reduce((n, t) => n + t.calls, 0)), devices.map(() => 1), `seed ${seed}: one check per idle device`);
+  for (const d of devices) for (const t of d.tabs) [t.calls, t.checks, t.refused] = [0, 0, 0];
+  for (let i = 0; i < 10; i++) {
+    clock.now += INTERVAL / 10;
+    fire();
+    // With slow storage a read may answer long after: give each exchange time to reach the cloud.
+    await ticks(slow ? 400 : 40);
+  }
+  // A snapshot the cloud refuses is tried again at most once an hour, also while idle (a known limit).
+  const sum = (d: Device, k: 'calls' | 'refused') => d.tabs.reduce((n, t) => n + (t[k] ?? 0), 0);
+  assert.deepEqual(devices.map((d) => [sum(d, 'calls') - sum(d, 'refused'), sum(d, 'refused') <= 1]), devices.map(() => [1, true]), `seed ${seed}: one check per idle device`);
   // Typing in the other tab is announced on every save: the tab with the lock keeps the usual pace.
   const two = devices.find((d) => d.tabs.length > 1)!;
   const lead = holder(two);
   if (lead) {
-    lead.calls = 0;
+    lead.checks = 0;
     for (let i = 0; i < 30; i++) {
+      two.store.update('weekly', { title: 'набрано в другой вкладке ' + i });
+      await two.store.flush();
       lead.engine.start();
-      lead.engine.edited();
       clock.now += 100;
       fire();
       await ticks(10);
@@ -605,7 +638,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     clock.now += EDIT;
     fire();
     await ticks(slow ? 400 : 40);
-    assert.ok(lead.calls <= 2, `seed ${seed}: ${lead.calls} requests for 30 announcements`);
+    assert.ok((lead.checks ?? 0) <= 1, `seed ${seed}: ${lead.checks} exchanges for 30 announcements`);
   }
 }
 

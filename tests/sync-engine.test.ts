@@ -1408,7 +1408,7 @@ test('disconnect() waits for a commit of connect() or of an exchange, and connec
   assert.ok(state && (JSON.parse(state) as { device: string }).device !== first, 'connected again as a new device');
 });
 
-test('an engine whose storage another engine moved rebuilds before it commits', async () => {
+test('an engine whose storage another engine moved starts again from storage before it commits', async () => {
   const c = cloud();
   const [a, x] = [await device(c), await device(c)];
   await a.engine.connect();
@@ -1449,6 +1449,119 @@ test('an engine whose storage another engine moved rebuilds before it commits', 
   assert.equal(noteOf(x, 'weekly')?.title, 'Отсюда');
   assert.equal(noteOf(x, 'packing')?.title, 'Тоже отсюда');
   assert.equal(noteOf(a, 'japan')?.title, 'Ещё издалека');
+});
+
+test('a pull during which another engine committed writes nothing: names that engine still has to read stay', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  a.engine.stop();
+  // Two engines on one storage, no locks: `one` lists and holds the answer, `two` commits meanwhile.
+  let hold: Promise<void> | null = null;
+  let go = () => {};
+  const one = engineFor(a.backend, {
+    ...c.provider,
+    changes: async (cursor, signal) => {
+      const page = await c.provider.changes(cursor, signal);
+      if (hold) await hold;
+      return page;
+    },
+  });
+  const two = engineFor(a.backend, { ...c.provider });
+  one.start();
+  two.start();
+  await spin();
+  hold = new Promise<void>((r) => (go = r));
+  const syncing = one.sync();
+  await spin();
+  hold = null;
+  await edit(x, (s) => s.update('travel', { title: 'Прочтётся потом' }));
+  await x.engine.sync();
+  // `two` lists the new packet, cannot read it yet, and stores its name to read later.
+  c.fault((k) => (k.op === 'read' ? new CloudError('offline', 'Network unreachable') : undefined));
+  await two.sync();
+  const written = a.backend.data.records.get('state');
+  assert.match(written!, new RegExp(Object.keys(JSON.parse(written!).files)[0] ?? 'no name'), 'a name to read later');
+  go();
+  await syncing;
+  assert.equal(a.backend.data.records.get('state'), written, 'what the other engine wrote stays');
+  for (let i = 0; i < 3; i++) await advance(INTERVAL);
+  await Promise.all([one.sync(), two.sync()]);
+  assert.equal(noteOf(a, 'travel')?.title, 'Прочтётся потом');
+  one.stop();
+  two.stop();
+});
+
+test('two engines without locks catching up at once both finish, also while typing', async () => {
+  live.clear();
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  a.engine.stop();
+  for (let i = 0; i < 300; i++) {
+    await edit(x, (s) => s.update('travel', { title: 'Издалека ' + i }));
+    await x.engine.sync();
+  }
+  const one = engineFor(a.backend, { ...c.provider });
+  const two = engineFor(a.backend, { ...c.provider });
+  c.calls.length = 0;
+  one.start();
+  two.start();
+  for (let i = 0; i < 40; i++) {
+    if (i < 10) {
+      a.store.update(i % 2 ? 'weekly' : 'places', { title: 'Здесь ' + i });
+      await a.store.flush();
+      (i % 2 ? one : two).edited();
+    }
+    await advance(EDIT);
+  }
+  assert.equal(noteOf(a, 'travel')?.title, 'Издалека 299', 'both caught up');
+  assert.ok(await inCloud(c, 'Здесь 9') && await inCloud(c, 'Здесь 8'), 'and sent what was typed');
+  assert.equal(one.status().state, 'synced');
+  assert.equal(two.status().state, 'synced');
+  // 300 packets: each read once by each engine at most, plus listings and uploads.
+  assert.ok(c.calls.length < 2 * 300 + 120, `${c.calls.length} requests`);
+  one.stop();
+  two.stop();
+});
+
+test('typing during a pull is no move: the exchange stores what it pulled and goes on', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  await edit(x, (s) => s.update('travel', { title: 'Издалека' }));
+  await x.engine.sync();
+  // Typing lands while the pull is on its way, and again between store's read and its commit.
+  let typed = 0;
+  const commit = a.backend.commitSync;
+  a.backend.commitSync = async (change) => {
+    if (typed === 1) {
+      typed++;
+      a.store.update('weekly', { title: 'Набрано у самого коммита' });
+      await a.store.flush();
+    }
+    return commit(change);
+  };
+  c.fault((k) => {
+    if (k.op !== 'changes' || typed) return undefined;
+    typed++;
+    a.store.update('places', { title: 'Набрано во время тяги' });
+    return a.store.flush();
+  });
+  c.calls.length = 0;
+  await a.engine.sync();
+  assert.equal(typed, 2);
+  assert.equal(noteOf(a, 'travel')?.title, 'Издалека', 'what was pulled is stored');
+  assert.equal(c.calls.filter((k) => k.op === 'changes').length, 1, 'one pull, not started again');
+  assert.ok(await inCloud(c, 'Набрано во время тяги') && await inCloud(c, 'Набрано у самого коммита'));
+  a.backend.commitSync = commit;
+  a.engine.stop();
 });
 
 test('after another tab connected again, a pull starts from what storage holds, not from the old state', async () => {
@@ -1801,12 +1914,11 @@ test('"not connected" from a read older than an announcement decides nothing', a
   arm = true;
   const exchanging = a.engine.sync();
   for (let i = 0; i < 10; i++) await tick();
-  // Tab B connects; storage announces it, and the app calls start() and edited() in A.
+  // Tab B connects; storage announces it, and the app calls start() in A.
   const b = engineFor(a.backend, { ...c.provider }, { locks });
   await b.connect();
   b.stop();
   a.engine.start();
-  a.engine.edited();
   late();
   await exchanging;
   for (let i = 0; i < 10; i++) await tick();
@@ -1885,7 +1997,6 @@ test("the engine's own refusal does not move the cloud's deadline; only sync() e
   assert.equal(a.engine.status().state, 'signin');
   c.calls.length = 0;
   a.engine.start();
-  a.engine.edited();
   for (let i = 0; i < 6; i++) await tick();
   clock.now += EDIT;
   fire();
@@ -1899,7 +2010,6 @@ test("the engine's own refusal does not move the cloud's deadline; only sync() e
   assert.equal(a.engine.status().state, 'update');
   c.calls.length = 0;
   a.engine.start();
-  a.engine.edited();
   clock.now += EDIT;
   fire();
   await tick();
@@ -1958,7 +2068,6 @@ for (const announced of [true, false]) {
     await fresh.sync();
     if (announced) {
       old.start();
-      old.edited();
     }
     await advance(0);
     fresh.stop();
@@ -1996,7 +2105,6 @@ test('a tab waiting for a sign-in never takes the lock from the tab where the pe
   await advance(0);
   assert.equal(halted.status().state, 'signin');
   halted.start();
-  halted.edited();
   await advance(0);
   const other = engineFor(a.backend, { ...provider }, { locks });
   other.start();
@@ -2036,7 +2144,6 @@ test('a tab waiting for a sign-in shows the truth when the other tab connects ag
   halted.edited();
   await other.connect();
   halted.start();
-  halted.edited();
   for (let i = 0; i < 3; i++) await advance(INTERVAL);
   await Promise.race([other.sync(), spin(200)]);
   assert.ok(await inCloud(c, 'Новое подключение'));
@@ -2060,7 +2167,6 @@ for (const locked of [false, true]) {
     await other.connect();
     await spin();
     engine.start();
-    engine.edited();
     await spin();
     offline = true;
     late.go();
@@ -2148,7 +2254,6 @@ test('announcements during reads queue one look each at most, and a notebook not
       const read = await a.backend.readSync(ids);
       if (left-- > 0) {
         engine.start();
-        engine.edited();
       }
       await tick();
       return read;
@@ -2179,7 +2284,6 @@ test("typing in another tab is announced on every save; the tab with the lock ke
     a.store.update('weekly', { title: 'Печатаю ' + i });
     await a.store.flush();
     holder.start();
-    holder.edited();
     clock.now += 100;
     fire();
     await spin(10);
@@ -2246,6 +2350,304 @@ test('an exchange cut short by connect() on a connected notebook shows nothing a
   release();
   a.backend.readSync = read;
   await connecting;
+  a.engine.stop();
+});
+
+/** An edit on x reaches a within a few intervals, by a's own steps only. */
+async function arrives(c: Cloud, a: Device, x: Device, title: string) {
+  await edit(x, (s) => s.update('weekly', { title }));
+  await x.engine.sync();
+  c.calls.length = 0;
+  for (let i = 0; i < 3 && noteOf(a, 'weekly')?.title !== title; i++) await advance(INTERVAL);
+  assert.equal(noteOf(a, 'weekly')?.title, title, 'it arrives');
+}
+
+for (const path of ['connect during an exchange', 'a look that cannot read', 'a refused lock', 'connect whose read fails'] as const) {
+  test(`an engine that is on and connected always has a next step: ${path}`, async () => {
+    live.clear();
+    const c = cloud();
+    const x = await device(c);
+    await x.engine.connect();
+    const inner = webLocks();
+    let refuse = 0;
+    // Locks that refuse the wait in line, `refuse` times.
+    const locks = {
+      request: (name: string, options: { ifAvailable?: boolean; signal?: AbortSignal }, run: (lock: object | null) => unknown) =>
+        !options.ifAvailable && refuse > 0 ? (refuse--, Promise.reject(new Error('Lock refused'))) : inner.request(name, options, run as never),
+    } as unknown as LockManager;
+    const a = await device(c, path === 'a refused lock' ? { locks } : {});
+    await a.engine.connect();
+    await settle(c, [a, x]);
+    const read = a.backend.readSync;
+    if (path === 'connect during an exchange') {
+      // A second tap on "Connect" while the first one's exchange runs.
+      let go = () => {};
+      c.fault((call) => (call.op === 'changes' ? new Promise<void>((r) => (go = r)) : undefined));
+      const syncing = a.engine.sync();
+      await spin();
+      await a.engine.connect();
+      go();
+      await syncing;
+      await spin();
+    } else if (path === 'a look that cannot read') {
+      // Started again, and its first look cannot read.
+      a.engine.stop();
+      await spin();
+      a.backend.readSync = async () => {
+        a.backend.readSync = read;
+        throw new Error('Storage busy');
+      };
+      a.engine.start();
+      await spin();
+    } else if (path === 'a refused lock') {
+      // Another tab holds the lock; this one stops and starts again, and its wait in line is refused.
+      a.engine.stop();
+      await spin();
+      const other = engineFor(a.backend, c.provider, { locks });
+      other.start();
+      await spin();
+      refuse = 1;
+      a.engine.start();
+      await spin();
+      other.stop();
+      await spin();
+    } else {
+      // connect() on the connected notebook cuts an exchange short; its own read fails.
+      let go = () => {};
+      c.fault((call) => (call.op === 'changes' ? new Promise<void>((r) => (go = r)) : undefined));
+      const syncing = a.engine.sync();
+      await spin();
+      a.backend.readSync = async () => {
+        a.backend.readSync = read;
+        throw new Error('Storage busy');
+      };
+      await assert.rejects(a.engine.connect(), /Storage busy/);
+      go();
+      await syncing;
+      await spin();
+    }
+    // After an abort at once; after a failed read or lock request at the first step of the backoff.
+    const wait = { 'connect during an exchange': 0, 'a look that cannot read': 2000, 'a refused lock': 2000, 'connect whose read fails': 0 }[path];
+    assert.ok(a.engine['timer'] !== undefined && a.engine['due'] - clock.now <= wait, `a next step within ${wait} ms`);
+    await arrives(c, a, x, `Дошло: ${path}`);
+    assert.ok(c.calls.length <= 8, 'at the usual pace');
+    a.engine.stop();
+    x.engine.stop();
+  });
+}
+
+test('an announcement makes what the status shows old until the look has read', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  await settle(c, [a]);
+  // Another tab saves and announces; this tab is told only by start().
+  a.store.update('weekly', { title: 'Из другой вкладки' });
+  await a.store.flush();
+  a.engine.start();
+  assert.notEqual(a.engine.status().state, 'synced', 'an edit may wait in storage');
+  await spin();
+  assert.equal(a.engine.status().unsent, 1);
+  await advance(EDIT);
+  assert.ok(await inCloud(c, 'Из другой вкладки'));
+  assert.equal(a.engine.status().state, 'synced');
+  a.engine.stop();
+});
+
+test('a read that began before an announcement never shows "synced"', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  await settle(c, [a]);
+  // Every read of storage waits to be let through.
+  const read = a.backend.readSync;
+  const waiting: Array<() => void> = [];
+  a.backend.readSync = async (ids) => {
+    const r = await read(ids);
+    await new Promise<void>((go) => waiting.push(go));
+    return r;
+  };
+  a.engine.start();
+  await spin();
+  assert.equal(waiting.length, 1, 'a look reads');
+  // Meanwhile another tab saves and announces it.
+  a.store.update('weekly', { title: 'Из другой вкладки' });
+  await a.store.flush();
+  a.engine.start();
+  waiting.shift()!();
+  await spin();
+  assert.equal(waiting.length, 1, 'the next look reads');
+  assert.notEqual(a.engine.status().state, 'synced', 'the first read began before the save');
+  a.backend.readSync = read;
+  waiting.shift()!();
+  await spin();
+  assert.equal(a.engine.status().unsent, 1);
+  a.engine.stop();
+});
+
+test('stopped while a commit runs, a job changes nothing more and calls no cloud', async () => {
+  for (const which of ['store', 'finish'] as const) {
+    const c = cloud();
+    const [a, x] = [await device(c), await device(c)];
+    await a.engine.connect();
+    await x.engine.connect();
+    await settle(c, [a, x]);
+    await edit(x, (s) => s.update('weekly', { title: 'Оттуда' }));
+    await x.engine.sync();
+    await edit(a, (s) => s.update('travel', { title: 'Отсюда' }));
+    const commit = a.backend.commitSync;
+    let go = () => {};
+    let held = false;
+    // store: the commit of what was pulled; finish: the one after the upload.
+    a.backend.commitSync = async (change) => {
+      if (!held && (which === 'store' || c.calls.some((k) => k.op === 'create'))) {
+        held = true;
+        await new Promise<void>((r) => (go = r));
+      }
+      return commit(change);
+    };
+    c.calls.length = 0;
+    const syncing = a.engine.sync();
+    for (let i = 0; i < 20 && !held; i++) await spin(5);
+    assert.ok(held, which);
+    const before = { gen: a.engine['gen'], sent: [...a.engine['sent']], replica: a.engine['replica'] };
+    const calls = c.calls.length;
+    a.engine.stop();
+    go();
+    await syncing;
+    await spin();
+    assert.equal(c.calls.length, calls, `${which}: no cloud call after the stop`);
+    assert.deepEqual({ gen: a.engine['gen'], sent: [...a.engine['sent']], replica: a.engine['replica'] }, before, `${which}: no field changed`);
+    a.backend.commitSync = commit;
+    a.engine.start();
+    await settle(c, [a, x]);
+    a.engine.stop();
+    x.engine.stop();
+  }
+});
+
+test('stopped while a commit fails, the merge state goes back to what storage holds', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  await settle(c, [a]);
+  await edit(a, (s) => s.update('travel', { title: 'Не потерять' }));
+  const commit = a.backend.commitSync;
+  let fail = () => {};
+  a.backend.commitSync = () => new Promise((_, reject) => (fail = () => reject(new Error('Disk full'))));
+  const syncing = a.engine.sync();
+  await spin();
+  a.engine.stop();
+  fail();
+  await syncing;
+  a.backend.commitSync = commit;
+  a.engine.start();
+  await spin();
+  await a.engine.sync();
+  assert.ok(await inCloud(c, 'Не потерять'), 'the edit is sent');
+  assert.equal(a.backend.data.pending.size, 0);
+  a.engine.stop();
+});
+
+test('stopped by a listener of the report that ends joining, connect() asks for nothing more', async () => {
+  const c = cloud();
+  const a = await device(c);
+  let stopped = false;
+  const off = a.engine.subscribe(() => {
+    if (!stopped && a.engine['joining'] === false && a.backend.data.records.has('state')) {
+      stopped = true;
+      a.engine.stop();
+    }
+  });
+  c.calls.length = 0;
+  await a.engine.connect();
+  off();
+  const calls = c.calls.length;
+  for (let i = 0; i < 3; i++) await advance(INTERVAL);
+  assert.ok(stopped);
+  assert.equal(a.engine['on'], false);
+  assert.equal(a.engine['lock'], null);
+  assert.equal(c.calls.length, calls, 'stopped');
+});
+
+test('connect() while another tab holds the lock shows the notebook connected', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const a = await device(c, { locks });
+  await a.engine.connect();
+  const b = await device(c, { locks });
+  await b.engine.connect();
+  assert.equal(b.engine['held'], false);
+  assert.notEqual(b.engine.status().state, 'off', 'connected, waiting for the lock');
+  a.engine.stop();
+  b.engine.stop();
+});
+
+test('a provider that throws at once is paced like one that rejects', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  let n = 0;
+  const provider: CloudProvider = {
+    ...c.provider,
+    changes: (cursor, signal) => {
+      n++;
+      if (n === 1) throw new CloudError('rate', '429', 60);
+      return c.provider.changes(cursor, signal);
+    },
+  };
+  a.engine.stop();
+  const engine = engineFor(a.backend, provider);
+  engine.start();
+  await spin();
+  await engine.sync();
+  assert.equal(n, 1);
+  await engine.sync();
+  assert.equal(n, 1, 'no call before retryAt');
+  await advance(61_000);
+  await engine.sync();
+  assert.ok(n > 1);
+  engine.stop();
+});
+
+test('a sign-in met on the way wins over a storage error after it', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  await edit(x, (s) => s.update('weekly', { title: 'Оттуда' }));
+  await x.engine.sync();
+  c.fault((k) => (k.op === 'read' ? new CloudError('auth', 'Sign in again') : undefined));
+  const commit = a.backend.commitSync;
+  a.backend.commitSync = async () => {
+    a.backend.commitSync = commit;
+    throw new Error('Disk full');
+  };
+  await a.engine.sync();
+  assert.equal(a.engine.status().state, 'signin');
+  a.engine.stop();
+});
+
+test('a connect() or disconnect() that fails shows storage as it is', async () => {
+  const c = cloud();
+  const a = await device(c);
+  a.engine.start();
+  await spin();
+  c.fault((k) => (k.op === 'changes' ? new CloudError('offline', 'Network unreachable') : undefined));
+  await assert.rejects(a.engine.connect());
+  await spin();
+  assert.equal(a.engine.status().state, 'off', 'not connected');
+  await a.engine.connect();
+  await spin();
+  const read = a.backend.readSync;
+  a.backend.readSync = async () => {
+    a.backend.readSync = read;
+    throw new Error('Storage busy');
+  };
+  await assert.rejects(a.engine.disconnect(), /Storage busy/);
+  await spin();
+  assert.equal(a.engine.status().state, 'synced', 'still connected, and nothing unsent');
   a.engine.stop();
 });
 

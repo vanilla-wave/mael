@@ -200,9 +200,10 @@ function paced(provider: CloudProvider, now: () => number) {
   const deadline = deadlines.get(provider) ?? { at: 0 };
   deadlines.set(provider, deadline);
   const call = async <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
+    if (signal?.aborted) throw abortError();
     const left = deadline.at - now();
     if (left > 0) throw new CloudError('rate', 'Waiting as the cloud asked', Math.ceil(left / 1000));
-    const answer = run();
+    const answer = Promise.resolve().then(() => (signal?.aborted ? Promise.reject(abortError()) : run()));
     // Recorded when the answer arrives, also when the caller stopped waiting for it.
     answer.catch((e: unknown) => {
       if (e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
@@ -266,10 +267,13 @@ export class SyncEngine {
   /** Edits saved, and how many the last observed read can show: counted when that read began. */
   private edits = 0;
   private seen = 0;
-  private readonly marks = new WeakMap<SyncRead, number>();
+  /** Likewise, times the facts became old (storage announced as moved, a job cut short) and how many a read can show. */
+  private told = 0;
+  private heard = 0;
+  private readonly marks = new WeakMap<SyncRead, [edits: number, told: number]>();
   private get dirty() { return this.edits > this.seen; }
+  private get stale() { return this.told > this.heard; }
   private busy = false;
-  private stale = false;
   private joining = false;
   private error: 'offline' | 'full' | 'other' | null = null;
   private halt: 'auth' | 'account' | 'update' | null = null;
@@ -278,7 +282,10 @@ export class SyncEngine {
   private snapshotAt = 0; // No snapshot before this: one failed.
 
   /** One job at a time; at most one exchange and one look wait, asking again joins the waiting one. */
-  private readonly jobs = new Jobs();
+  private readonly jobs = new Jobs(() => this.next());
+  /** What the next step after an empty queue follows: jobs were aborted, or a look or the lock failed. */
+  private cut = false;
+  private stumbled = false;
   /** The look that waits is to exchange at once: after a lock grant, or the first one of a start(). */
   private eager = false;
 
@@ -320,8 +327,14 @@ export class SyncEngine {
   }
 
   // Begins exchanging, if this notebook is connected to this account. The caller calls it again on
-  // every write another tab announces: each call queues a look, and the look decides.
+  // every write another tab announces (and only then; edited() is for this tab's own saves): each call
+  // queues a look, and the look decides.
   start(): void {
+    // Running already: an announcement, storage moved, and the facts are old until the look reads.
+    if (this.on) {
+      this.told++;
+      this.report();
+    }
     void this.look(!this.on);
     this.on = true;
   }
@@ -385,13 +398,23 @@ export class SyncEngine {
    */
   async connect(): Promise<void> {
     this.abort();
-    if (!(await this.jobs.add((signal) => this.join(signal)))) return;
+    const joined = await this.jobs.add((signal) => this.join(signal)).catch((e: unknown) => {
+      // Failed: a look shows storage as it is.
+      void this.look();
+      throw e;
+    });
+    if (!joined) return;
     // The first exchange uploads this device's pages; with a lock, once the lock is granted.
     await this.ready;
-    if (this.held) await this.exchange();
+    // Another tab has the lock: the status shows storage, and the grant brings the exchange.
+    await (this.held ? this.exchange() : this.look());
   }
 
-  /** Stops, and forgets the connection: every note stays here and every file stays in the cloud. */
+  /**
+   * Stops, and forgets the connection: every note stays here and every file stays in the cloud. When it
+   * rejects, the notebook is still connected and this engine stays stopped: the caller shows the error
+   * and offers to try again.
+   */
   async disconnect(): Promise<void> {
     this.on = false;
     this.abort();
@@ -412,15 +435,38 @@ export class SyncEngine {
       }
       this.reset();
       this.report();
-    }, { lasting: true });
+    }, { lasting: true }).catch((e: unknown) => {
+      void this.look();
+      throw e;
+    });
   }
 
 
   /** Aborts the running and waiting jobs: the facts are then old until the next read, never "synced". */
   private abort() {
-    this.jobs.abort();
-    this.stale = true;
+    if (this.jobs.abort()) this.cut = true;
+    this.told++;
     this.report();
+  }
+
+  /**
+   * The queue ran empty, whatever its last job did. An engine that is on, not halted and not known to
+   * be unconnected always has a next step: a job, a timer, or a wait for the lock. If it has none, a
+   * look that exchanges: at once after an abort, after a look or the lock failed at a growing delay,
+   * otherwise at the usual interval.
+   */
+  private next() {
+    if (this.jobs.busy) return;
+    const [cut, stumbled] = [this.cut, this.stumbled];
+    [this.cut, this.stumbled] = [false, false];
+    if (!this.on || this.halt || this.timer !== undefined || (this.lock && !this.held)) return;
+    if (this.facts && this.facts.bound !== 'this') return;
+    const ms = cut ? 0 : stumbled ? this.delay() : this.interval;
+    this.due = this.now() + ms;
+    this.timer = this.setTimer(() => {
+      this.clear();
+      void this.look(true);
+    }, ms);
   }
 
   /**
@@ -433,7 +479,11 @@ export class SyncEngine {
     return this.jobs.add(async (signal) => {
       const eager = this.eager;
       this.eager = false;
-      const read = await this.load(signal);
+      const read = await this.load(signal).catch((e: unknown) => {
+        // Storage did not answer: the facts are unknown, and the next step tries again, later.
+        if (!signal.aborted) [this.stumbled, this.facts] = [true, null];
+        throw e;
+      });
       const state = readState(read);
       if (this.on && (!state || state.account !== this.account)) {
         // Not connected, or connected to another account: off, ready for the next announcement.
@@ -479,14 +529,21 @@ export class SyncEngine {
       // Granted: a fresh look decides, and exchanges at once.
       void this.look(true);
     });
+    // Refused (not given up by release()): the next look asks again.
+    const refused = () => {
+      known();
+      if (this.lock !== lock || lock.signal.aborted) return;
+      [this.lock, this.stumbled] = [null, true];
+      this.next();
+    };
     const locks = this.locks;
     if (!locks) return void hold();
     // Granted later, as Web Locks are.
     locks.request(this.lockName, { ifAvailable: true }, (granted) => {
       if (granted) return hold();
       known();
-      if (!lock.signal.aborted) locks.request(this.lockName, { signal: lock.signal }, hold).catch(() => {});
-    }).catch(() => known());
+      if (!lock.signal.aborted) locks.request(this.lockName, { signal: lock.signal }, hold).catch(refused);
+    }).catch(refused);
   }
 
   /** Lets go of the lock (or the place in its line), and of a scheduled exchange. */
@@ -498,9 +555,9 @@ export class SyncEngine {
   }
 
 
-  /** A storage read for the running job, marked with the edits saved when it began. */
+  /** A storage read for the running job, marked with the edits saved and the facts made old when it began. */
   private async load(signal?: AbortSignal, ids?: readonly string[] | 'all'): Promise<SyncRead> {
-    const mark = this.edits;
+    const mark: [number, number] = [this.edits, this.told];
     const read = await untilAborted(this.backend.readSync(ids), signal);
     this.marks.set(read, mark);
     return read;
@@ -514,9 +571,9 @@ export class SyncEngine {
   /** Replaces every storage fact from one read; none: they are unknown. */
   private observe(read: SyncRead | null) {
     const state = read && readState(read);
-    // An edit is news until a read that began after it shows it.
-    if (read) this.seen = Math.max(this.seen, this.marks.get(read) ?? 0);
-    this.stale = false;
+    // An edit, or an announcement, is news until a read that began after it shows it.
+    const [edits, told] = (read && this.marks.get(read)) || [0, 0];
+    [this.seen, this.heard] = [Math.max(this.seen, edits), Math.max(this.heard, told)];
     if (!read) this.facts = null;
     else if (!state || state.account !== this.account) {
       this.facts = { bound: state ? 'other' : 'none', unsent: 0, due: false, open: false, synced: null };
@@ -590,9 +647,13 @@ export class SyncEngine {
     }, Math.min(at - now, 2 ** 31 - 1));
   }
 
+  /** A wait that grows with every failure in a row, with jitter. */
+  private delay() {
+    return Math.min(MAX_BACKOFF, 2000 * 2 ** Math.min(this.failures++, 12)) * (0.5 + this.random() / 2);
+  }
+
   private backoff() {
-    const base = Math.min(MAX_BACKOFF, 2000 * 2 ** Math.min(this.failures++, 12));
-    this.backoffAt = this.now() + base * (0.5 + this.random() / 2);
+    this.backoffAt = this.now() + this.delay();
     // Replaces any exchange scheduled sooner.
     this.clear();
     this.kick(0);
@@ -689,12 +750,15 @@ export class SyncEngine {
       this.joining = false;
       this.report();
     }
+    // Stopped by a listener of that report: nothing more.
+    if (signal.aborted) return false;
     this.on = true;
     this.ask();
     // A read that failed while joining: the rest is read by the next exchanges, at the cloud's pace.
     if (!error) return true;
     this.fail(error);
-    this.observe(await this.load(signal).catch(() => null));
+    const read = await this.load(signal).catch(() => null);
+    if (!signal.aborted) this.observe(read);
     return false;
   }
 
@@ -718,7 +782,7 @@ export class SyncEngine {
       if (done) await this.upload((stored = done).outbox, signal);
     } catch (e) {
       // Not connected any more: the job ends, and only an error met on the way still counts.
-      failure = e instanceof Unbound ? met : e;
+      failure = e instanceof Unbound || met instanceof UpdateNeeded || (met instanceof CloudError && met.kind === 'auth') ? met : e;
       if (e instanceof Unbound && !met) return;
     }
     // Aborted: nothing more. Otherwise one fresh read is what the status shows, however it ended.
@@ -923,14 +987,9 @@ export class SyncEngine {
       const read = await this.load(signal);
       this.alive(signal);
       const state = this.check(read);
-      // Pulled under a connection that is gone: it ends the exchange, or it would drop names the new one still reads.
-      if (state.device !== pulled.device) return null;
-      if (this.gen !== state.gen || !this.replica) {
-        // Another engine committed. Rebuilt outside the read-to-commit window, then read again.
-        if (attempt > 2 * ATTEMPTS) throw new StaleWrite();
-        this.rebuild(read, state);
-        continue;
-      }
+      // Pulled under a state that is gone (another connection, or another engine committed): it ends the
+      // exchange, or its names, cursor and listing would replace newer ones. The next starts now.
+      if (state.device !== pulled.device || this.gen !== state.gen || !this.replica) return null;
       let replica = this.replica;
       // Packets under this id, listed or named as a base, that it did not make (a restored backup): its
       // numbers are taken, so it goes on under a new id. One a deletion hid is checked with cleanup, later.
@@ -982,11 +1041,15 @@ export class SyncEngine {
           clear,
         });
       } catch (e) {
-        // Whether or not it was applied, the next read tells; the replica must match storage again.
+        // Whether or not it was applied, the next read tells; the replica must match storage again, also
+        // when the job was stopped meanwhile.
         this.rebuild(read, state);
+        this.alive(signal);
         if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
         throw e;
       }
+      // Stopped while the commit ran: nothing more; the next exchange rebuilds from storage.
+      this.alive(signal);
       this.gen = gen;
       for (const key of arrived) this.sent.delete(key);
       return { state: next, outbox };
@@ -1026,9 +1089,11 @@ export class SyncEngine {
           putRecords: [[STATE, JSON.stringify({ ...now, gen, synced: complete ? time : now.synced })]],
           removeRecords: done,
         });
+        this.alive(signal);
         this.gen = gen;
         for (const key of done) this.sent.delete(key);
       } catch (e) {
+        this.alive(signal);
         // Storage moved: typing got in first. The next exchange drops what arrived and sends what is new.
         if (!(e instanceof StaleWrite)) throw e;
         this.edits++;

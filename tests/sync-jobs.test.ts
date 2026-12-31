@@ -94,3 +94,37 @@ test('a job that adds a job: the new one runs after it, also under its own name'
   await inner;
   assert.deepEqual(log, ['outer', 'inner']);
 });
+
+test('a job that an abort listener adds is a new one, and runs', async () => {
+  const jobs = new Jobs();
+  let added: Promise<unknown> = Promise.resolve();
+  const running = jobs.add((signal) => new Promise((_, reject) => signal.addEventListener('abort', () => {
+    added = jobs.add(async () => 'ran');
+    reject(new Error('aborted'));
+  })));
+  await tick();
+  jobs.abort();
+  await running.catch(() => {});
+  assert.equal(await added, 'ran');
+});
+
+test('idle is called when the queue runs empty, however the last job ended', async () => {
+  let idle = 0;
+  const jobs: Jobs = new Jobs(() => {
+    assert.ok(!jobs.busy, 'nothing runs or waits');
+    idle++;
+  });
+  await jobs.add(async () => 'done');
+  assert.equal(idle, 1);
+  await jobs.add(async () => {
+    throw new Error('broken');
+  }).catch(() => {});
+  assert.equal(idle, 2);
+  const first = held();
+  const a = jobs.add(first.job).catch(() => {});
+  const b = jobs.add(async () => 'b');
+  await tick();
+  jobs.abort();
+  await Promise.all([a, b]);
+  assert.ok(idle >= 3, 'also after an abort');
+});
