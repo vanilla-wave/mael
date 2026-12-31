@@ -4,6 +4,8 @@ name: Native builds
 # once on an emulator without Google Play services, and an iOS simulator app.
 on:
   workflow_dispatch:
+  push:
+    branches: [sync-signin-mobile]
 
 permissions:
   contents: read
