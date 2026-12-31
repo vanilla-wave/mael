@@ -4,10 +4,14 @@
 // still depend on it:
 // - `packets[name]`: a packet listed and neither applied nor waiting here, with its copies and how
 //   reading them went. It goes once applied or waiting, or when a full listing no longer shows it.
-// - `snaps[id]`: a recovery snapshot while it is listed. An ordinary snapshot only as the newest one of
-//   its maker whose clock is known (what it covers rules out downloading it or its older ones again), as
-//   one that is no snapshot, or as a needed read that failed. It goes when no longer listed, or when this
-//   device holds a newer one of the same maker.
+// - `snaps[id]`: of each maker, the newest recovery snapshot, and the newest ordinary one whose clock is
+//   known (what it covers rules out downloading it or its older ones again); a file newer than these that is
+//   no snapshot; a needed read that failed while it is still needed. The others go: a maker's older snapshots
+//   hold no more, and a full listing shows them again when a newer one goes. An entry goes when its file is
+//   no longer listed.
+// - `fed` on an entry: the feed added that file and no full listing has shown it yet. Such an entry stays
+//   through full listings until the feed removes it; one that only a listing showed goes with the first full
+//   listing that does not show it.
 // - `gone`: a file the feed reported removed, until a clean full listing no longer shows it.
 // - `lost` and `held`: recomputed by every clean full listing.
 // - `checkAt`: a full listing with no feed from an old cursor after it (on joining, or when the cursor
@@ -48,9 +52,9 @@ const MAX_RELIST = 4 * 3600_000;
 const CHECK = 3600_000;
 
 /** A packet name listed and not applied yet: its copies, and how reading them went if it failed. */
-type Listed = { ids: string[]; failed?: 'missing' | 'broken' };
+type Listed = { ids: string[]; failed?: 'missing' | 'broken'; fed?: string[] };
 /** A snapshot file: what it covers once read, or that it is no snapshot, or that a needed read failed. */
-type Snap = { name: string; clock?: Clock; broken?: true; failed?: true };
+type Snap = { name: string; clock?: Clock; broken?: true; failed?: true; fed?: true };
 
 export type CloudFiles = {
   cursor: string | null;
@@ -249,23 +253,36 @@ export function startPull(files: CloudFiles, feeds: readonly Feed[], holding: Ho
   const seenIds = new Set<string>();
   const listedFiles = (full ? [listing, ...tail] : feeds.filter((f) => !f.expired)).flatMap((f) => f.files).filter((f) => !seenIds.has(f.id) && seenIds.add(f.id));
   const cursor = (tail.length ? tail[tail.length - 1] : listing).cursor;
+  // In the cloud: what a listing shows or the feed added, minus what the feed removed. A full listing drops
+  // only what an earlier listing alone showed; what the feed added stays (`fed`) while search does not show it
+  // yet. Without an old cursor the listing is all there is.
+  const known = !full || tail.length > 0;
+  const fromFeed = new Set((full ? tail : feeds.filter((f) => !f.expired)).flatMap((f) => f.files.map((x) => x.id)));
+  const fed = (id: string, before: boolean) => (before || fromFeed.has(id)) && !(full && shown.has(id));
+  const stays = (id: string, before: boolean) => !removed.has(id) && (!full || shown.has(id) || fromFeed.has(id) || before);
   const packets: Record<string, Listed> = {};
-  if (!full) for (const [name, f] of Object.entries(files.packets)) {
-    const ids = f.ids.filter((id) => !removed.has(id));
-    if (ids.length) packets[name] = { ...f, ids };
+  if (known) for (const [name, f] of Object.entries(files.packets)) {
+    const ids = f.ids.filter((id) => stays(id, !!f.fed?.includes(id)));
+    if (ids.length) packets[name] = { ids, ...(f.failed ? { failed: f.failed } : {}), fed: ids.filter((id) => fed(id, !!f.fed?.includes(id))) };
   }
   const snaps: Record<string, Snap> = {};
-  if (!full) for (const [id, snap] of Object.entries(files.snaps)) if (!removed.has(id)) snaps[id] = snap;
-  let most = full ? 0 : files.total;
+  if (known) for (const [id, snap] of Object.entries(files.snaps)) if (stays(id, !!snap.fed)) snaps[id] = snap;
+  let most = known ? files.total : 0;
   const listed: Clock = {};
   const present: Record<string, Set<number>> = {};
   const seen: string[] = [];
+  // What the feed added and search does not show yet is in the cloud too.
+  for (const [name, f] of Object.entries(packets)) if (f.fed?.length) {
+    const m = PACKET.exec(name)!;
+    (present[m[1]] ??= new Set()).add(Number(m[2]));
+  }
   for (const f of listedFiles) {
     if (removed.has(f.id)) continue;
     const s = SNAPSHOT.exec(f.name);
     if (s) {
       most = Math.max(most, Number(s[1]));
-      snaps[f.id] = files.snaps[f.id] ?? { name: f.name };
+      const { fed: _, ...snap } = snaps[f.id] ?? files.snaps[f.id] ?? { name: f.name };
+      snaps[f.id] = fed(f.id, !!(snaps[f.id] ?? files.snaps[f.id])?.fed) ? { ...snap, fed: true } : snap;
     }
     const p = PACKET.exec(f.name);
     if (!p || !isDevice(p[1])) continue;
@@ -274,12 +291,15 @@ export function startPull(files: CloudFiles, feeds: readonly Feed[], holding: Ho
     (present[p[1]] ??= new Set()).add(seq);
     if (seq <= (holding.clock[p[1]] ?? 0)) continue;
     const entry = (packets[f.name] ??= { ids: [] });
-    // A new copy of a name that gave no packet is worth a try.
+    // A new copy of a name that gave no packet is worth a try, and a full listing tries every name again.
+    if (full) delete entry.failed;
     if (!entry.ids.includes(f.id)) {
       entry.ids.push(f.id);
       delete entry.failed;
       seen.push(f.name);
     }
+    entry.fed = (entry.fed ?? []).filter((id) => id !== f.id);
+    if (fed(f.id, false)) entry.fed.push(f.id);
   }
   return {
     files, holding, ...options, full, racy, clean: full && !racy, cursor, packets, snaps, total: most, listed, seen,
@@ -382,7 +402,9 @@ function stageReads(p: Pull): Read[] {
       // joins judges what it holds the same way.
       const present = shown(p);
       if (!present) return [];
+      // What the pull ends up holding, the packets it read included.
       const holds = known(p);
+      for (const got of p.got.values()) raise(holds, { [got.device]: got.seq });
       const lost = [...Object.entries(lostFrom(holds, present, p.holding.outbox ?? [])),
         ...unlisted(present, p.holding.waiting).map((key) => key.split('.'))];
       const covered = paid(p.snaps);
@@ -399,7 +421,7 @@ function stageReads(p: Pull): Read[] {
         else if (p.contents.has(id)) p.takes.push(p.contents.get(id)!), p.paid.add(maker);
         else if (untried(id)) asked.add(maker), reads.push(snapshot(id, 'before-paying'));
         // A gap asked for it and the read failed: now it is needed, and is read again with the next listing.
-        else if (!snap.clock) p.snaps[id] = { name, failed: true };
+        else if (!snap.clock) p.snaps[id] = { ...snap, failed: true };
       }
       return reads;
     }
@@ -461,8 +483,9 @@ export function done(p: Pull, read: Read, result: Result) {
     return;
   }
   const { name } = p.snaps[read.id];
+  const fed = p.snaps[read.id].fed ? { fed: true as const } : {};
   if (typeof result === 'object' && 'snapshot' in result) {
-    p.snaps[read.id] = { name, clock: result.snapshot.clock };
+    p.snaps[read.id] = { name, clock: result.snapshot.clock, ...fed };
     p.contents.set(read.id, result.snapshot);
     if (read.why === 'base') p.base = result.snapshot;
     else if (read.why === 'gap') {
@@ -472,9 +495,9 @@ export function done(p: Pull, read: Read, result: Result) {
       p.paid.add(makerOf(name));
       if (!covers(known(p), result.snapshot.clock)) p.takes.push(result.snapshot);
     } else p.read.push(result.snapshot);
-  } else if (result === 'broken') p.snaps[read.id] = { name, broken: true };
+  } else if (result === 'broken') p.snaps[read.id] = { name, broken: true, ...fed };
   // A request that failed says nothing of the file. Only a gap asked for this one: it asks again.
-  else if (read.why !== 'gap') p.snaps[read.id] = { name, failed: true };
+  else if (read.why !== 'gap') p.snaps[read.id] = { name, failed: true, ...fed };
 }
 
 /** A request failed for want of a connection: what was read stays, the rest waits for the next pull. */
@@ -489,7 +512,7 @@ export function endPull(p: Pull, after: Holding, now: number): CloudFiles {
   const packets = Object.fromEntries(Object.entries(p.packets).filter(([name]) => {
     const m = PACKET.exec(name)!;
     return Number(m[2]) > (after.clock[m[1]] ?? 0) && !waiting.has(name);
-  }).map(([name, f]) => [name, { ids: f.ids, ...(f.failed ? { failed: f.failed } : {}) }]));
+  }).map(([name, f]) => [name, { ids: f.ids, ...(f.failed ? { failed: f.failed } : {}), ...(f.fed?.length ? { fed: f.fed } : {}) }]));
   let lost = files.lost;
   let held = files.held;
   const present = shown(p);
@@ -520,17 +543,24 @@ export function endPull(p: Pull, after: Holding, now: number): CloudFiles {
   };
 }
 
-/** The snapshot entries worth keeping: recovery snapshots, and of ordinary ones what saves a download or a retry. */
+/**
+ * The snapshot entries worth keeping, per maker: the newest recovery snapshot that is no broken file and no
+ * failed read, the newest ordinary one whose clock is known, broken files newer than these, and failed
+ * reads still needed. A maker's older snapshots hold no more; a full listing shows them again if needed.
+ */
 function keep(snaps: Record<string, Snap>, holds: Clock): Record<string, Snap> {
   const need = needs(snaps, holds);
   const out: Record<string, Snap> = {};
-  const known = new Set<string>();
+  const settled = new Set<string>();
   for (const { id, name } of byNewest(snaps)) {
     const snap = snaps[id];
-    const maker = makerOf(name);
-    const newest = snap.clock && !known.has(maker);
-    if (snap.clock) known.add(maker);
-    if (RECOVERY.test(name) || snap.broken || newest || (snap.failed && need(id))) out[id] = snap;
+    const kind = makerOf(name) + name[0];
+    if (snap.failed) {
+      if (need(id)) out[id] = snap;
+    } else if (!settled.has(kind)) {
+      if (snap.broken) out[id] = snap;
+      else if (RECOVERY.test(name) || snap.clock) (out[id] = snap), settled.add(kind);
+    }
   }
   return out;
 }

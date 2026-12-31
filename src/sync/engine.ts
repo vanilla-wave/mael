@@ -222,6 +222,9 @@ function fromCloud(device: string, cloud: { base: SyncSnapshot | null; takes: Sy
   return { replica, made: made.filter((p): p is Packet => !!p) };
 }
 
+/** A failed read that stops an exchange before its upload: access, or the cloud's pace. */
+const stops = (e: unknown) => e instanceof CloudError && (e.kind === 'auth' || e.kind === 'rate');
+
 /** An error that halts the engine (signing in, an app update): it wins over an error met after it. */
 const halts = (e: unknown) => e instanceof UpdateNeeded || (e instanceof CloudError && e.kind === 'auth');
 
@@ -794,8 +797,10 @@ export class SyncEngine {
       // Storage moved: the old picture goes, but an error met on the way still counts.
       moved = !done;
       if (done) this.behind.clear();
+      // The listing went through, so the line is there: this device's own packets go up, and a read that
+      // failed is reported after them. Only access and the cloud's pace stop them.
+      if (done && !stops(met)) await this.upload((stored = done).outbox, signal);
       if (met) throw met;
-      if (done) await this.upload((stored = done).outbox, signal);
     } catch (e) {
       // Not connected any more: the job ends, and only an error met on the way still counts.
       failure = e instanceof Unbound || halts(met) ? met : e;
@@ -912,7 +917,8 @@ export class SyncEngine {
             done(pull, read, 'failed');
             continue;
           }
-          if (read.why !== 'packet') throw e;
+          // A new device needs its snapshots; an exchange stores what it read and goes on to upload.
+          if (pull.joining && read.why !== 'packet') throw e;
           cut(pull);
           return e;
         }
@@ -1073,9 +1079,10 @@ export class SyncEngine {
     // or, when owed, after the backoff of an error about the connection.
     const replica = this.replica!;
     const count = total(replica.applied());
-    const owed = facts(now.cloud, holding(now), time).pay;
+    const cloud = facts(now.cloud, holding(now), time);
+    const owed = cloud.pay;
     const kind = owed ? 'owed' : 'housekeeping';
-    if ((owed || count - state.cloud.total >= this.snapshotEvery) && time >= this.snapshotAt[kind]) {
+    if ((owed || count - cloud.total >= this.snapshotEvery) && time >= this.snapshotAt[kind]) {
       // What is owed goes in a recovery snapshot: every device reads it, a new device too.
       const clock = replica.applied();
       const name = snapshotName(owed, clock, replica.device);

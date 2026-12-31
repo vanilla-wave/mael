@@ -38,6 +38,8 @@ type Device = { id: string; files: CloudFiles; clock: Clock; waiting: Packet[]; 
 const packet = (device: string, seq: number): Packet => ({ format: 1, kind: 'packet', device, seq, pages: [] } as unknown as Packet);
 const snapshot = (clock: Clock): SyncSnapshot => ({ format: 1, kind: 'snapshot', clock: { ...clock }, pages: [] } as unknown as SyncSnapshot);
 
+/** How often a read fails: FILES_FAIL=0.4 makes failures common. */
+const FAIL = Number(process.env.FILES_FAIL ?? 0.08);
 let lagging = false;
 let lag = () => 0;
 function create(cloud: Cloud, name: string, content: Content): CloudFile {
@@ -97,7 +99,7 @@ const holdingOf = (d: Device) => ({ clock: { ...d.clock }, waiting: d.waiting, o
 function readFile(cloud: Cloud, id: string, rnd: () => number): Result {
   const f = cloud.files.get(id);
   if (!f) return 'gone';
-  if (rnd() < 0.08) return 'failed';
+  if (rnd() < FAIL) return 'failed';
   return f.content;
 }
 
@@ -162,6 +164,7 @@ const quiet = (d: Device, now: number) => {
   return !f.open && !f.file && f.dueIn === null && !d.outbox.length && !d.waiting.length;
 };
 
+const misses: string[] = [];
 function simulate(seed: number) {
   const rnd = random(seed);
   const cloud: Cloud = { files: new Map(), log: [], ghosts: new Map(), fresh: new Map(), next: 1, now: 1e12 };
@@ -219,9 +222,28 @@ function simulate(seed: number) {
     for (const d of present) exchange(cloud, d, now, () => 0.5);
     if (cloud.log.length === before && present.every((d) => quiet(d, now))) break;
   }
+  // The cloud as a newcomer finds it.
+  const before = new Map(cloud.files);
   const newcomer: Device = { id: 'N', files: emptyFiles(), clock: {}, waiting: [], outbox: [], away: false };
   exchange(cloud, newcomer, now, () => 0.5, true);
   for (let round = 0; round < 20 && !quiet(newcomer, now); round++) exchange(cloud, newcomer, (now += 5 * 3600_000), () => 0.5);
+  // And every device still here holds what a newcomer gets, but for the stated limit: the newest snapshot is
+  // an ordinary one of a device gone for good, its name does not say it covers more than this device holds,
+  // and the packet is in no other file.
+  const sum = (c: Clock) => Object.values(c).reduce((a, b) => a + b, 0);
+  const snaps = [...before.entries()].filter(([, f]) => 'snapshot' in f.content)
+    .sort(([a, x], [b, y]) => Number(y.name.split('.')[1]) - Number(x.name.split('.')[1]) || (x.name < y.name ? 1 : x.name > y.name ? -1 : 0) || (a < b ? 1 : -1));
+  const newest = snaps[0]?.[1];
+  for (const d of present) {
+    for (const [k, n] of Object.entries(newcomer.clock)) {
+      if ((d.clock[k] ?? 0) >= n) continue;
+      const only = newest && newest.name.startsWith('s.') && devices.find((x) => x.id === newest.name.split('.')[2])?.gone &&
+        Number(newest.name.split('.')[1]) <= sum(d.clock) && ![...before.values()].some((f) => f.name === packetName(k, n)) &&
+        snaps.slice(1).every(([, f]) => 'snapshot' in f.content && (f.content.snapshot.clock[k] ?? 0) < n);
+      assert.ok(only, `seed ${seed}: ${d.id} lacks ${k}.${n}, which a newcomer gets`);
+      misses.push(`seed ${seed}: ${d.id} lacks ${k}.${n}`);
+    }
+  }
   for (const d of present) {
     for (const [k, s] of Object.entries(d.clock)) assert.ok((newcomer.clock[k] ?? 0) >= s, `seed ${seed}: the newcomer holds ${k}.${s} that ${d.id} holds`);
   }
@@ -230,9 +252,10 @@ function simulate(seed: number) {
 test('the cloud files rules: once every device is quiet, a newcomer holds everything any device holds', () => {
   const runs = Number(process.env.FILES_RUNS ?? 400);
   for (let seed = 1; seed <= runs; seed++) simulate(seed);
+  console.log('the stated limit, a device here lacking what the newest snapshot of a gone device holds:', misses.length, 'of', runs, 'runs');
 });
 
-test('the files state keeps no entry for applied packets: 10,000 packets later it is small', () => {
+test('the files state keeps no entry for applied packets nor for old snapshots: 10,000 packets and 20 losses later it is small', () => {
   const cloud: Cloud = { files: new Map(), log: [], ghosts: new Map(), fresh: new Map(), next: 1, now: 1e12 };
   lagging = false;
   const rnd = () => 0.5;
@@ -242,10 +265,13 @@ test('the files state keeps no entry for applied packets: 10,000 packets later i
     const d = i % 2 ? a : b;
     edit(d);
     if (i % 50 === 49) for (const x of [a, b]) exchange(cloud, x, (now += 60_000), rnd);
+    // Every 500 packets the packets are deleted: each loss is paid in a recovery snapshot.
+    if (i % 500 === 499) for (const [id, f] of [...cloud.files]) if (f.name.startsWith('p.')) remove(cloud, id, false);
   }
   for (let i = 0; i < 300; i++) for (const x of [a, b]) exchange(cloud, x, (now += 60_000), rnd);
   for (const x of [a, b]) {
     assert.deepEqual(x.clock, { A: 5000, B: 5000 });
     assert.ok(JSON.stringify(x.files).length < 2000, `${JSON.stringify(x.files).length} bytes`);
   }
+  assert.ok([...cloud.files.values()].filter((f) => f.name.startsWith('r.')).length >= 10, 'losses were paid');
 });
