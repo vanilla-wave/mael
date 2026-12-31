@@ -88,8 +88,10 @@ export class FakeGoogle {
   private async route(path: string, form: URLSearchParams): Promise<Reply> {
     const invalid = (error: string, status = 400): Reply => ({ status, body: { error, error_description: 'Bad Request' } });
     if (path === '/revoke') {
+      // Revocation ends the grant for the whole project: every client, every device.
       const token = form.get('token') ?? '';
-      if (!this.refreshTokens.delete(token)) return invalid('invalid_token');
+      if (!this.refreshTokens.has(token)) return invalid('invalid_token');
+      this.refreshTokens.clear();
       this.revoked.push(token);
       return { status: 200, body: {} };
     }

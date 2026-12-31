@@ -198,6 +198,7 @@ function sameText(a, b) {
  */
 function loopback(state, signal, timeout) {
   return new Promise((resolveListening, rejectListening) => {
+    if (signal.aborted) return rejectListening(aborted());
     let settle;
     const answer = new Promise((resolve, reject) => {
       settle = { resolve, reject };
@@ -207,7 +208,12 @@ function loopback(state, signal, timeout) {
     let host = '';
     const server = http.createServer((req, res) => {
       if (done) return reply(res, 410, PAGES.stale);
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      let url;
+      try {
+        url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      } catch {
+        return reply(res, 400, PAGES.stale);
+      }
       const one = (name) => {
         const values = url.searchParams.getAll(name);
         return values.length === 1 ? values[0] : null;
@@ -228,8 +234,13 @@ function loopback(state, signal, timeout) {
         finish(() => settle.reject(new Failure('other', `Google sign-in failed (${errorCode(error)})`)));
       }
     });
-    const timer = setTimeout(() => finish(() => settle.reject(aborted())), timeout);
-    const onAbort = () => finish(() => settle.reject(aborted()));
+    // Stopping before the listener is up also rejects the wait for it; afterwards that is a no-op.
+    const onAbort = () =>
+      finish(() => {
+        settle.reject(aborted());
+        rejectListening(aborted());
+      });
+    const timer = setTimeout(onAbort, timeout);
     function finish(outcome) {
       if (done) return;
       done = true;
@@ -244,7 +255,6 @@ function loopback(state, signal, timeout) {
       finish(() => settle.reject(new Failure('other', 'Could not wait for the Google answer')));
       rejectListening(new Failure('other', 'Could not wait for the Google answer'));
     });
-    if (signal.aborted) return rejectListening(aborted());
     signal.addEventListener('abort', onAbort, { once: true });
     server.listen(0, '127.0.0.1', () => {
       if (done) return rejectListening(aborted());
@@ -259,6 +269,10 @@ function loopback(state, signal, timeout) {
  * nowhere. On Linux without a keyring safeStorage falls back to `basic_text`, a hardcoded
  * key, so then nothing is written and the account lasts for this session only.
  * https://www.electronjs.org/docs/latest/api/safe-storage
+ * The selected backend names the desktop, not a keyring that answers: when the keyring
+ * daemon is missing, Chromium's async encryptor still seals with its hardcoded key and marks
+ * that "v10". On Linux only data a keyring ("v11") or the secret portal ("v12") sealed is written.
+ * https://source.chromium.org/chromium/chromium/src/+/main:components/os_crypt/async/browser/
  */
 function safeStore(safeStorage, file, platform = process.platform) {
   async function encrypted() {
@@ -271,13 +285,14 @@ function safeStore(safeStorage, file, platform = process.platform) {
       return false;
     }
   }
+  const sealed = (data) => platform !== 'linux' || ['v11', 'v12'].includes(data.subarray(0, 3).toString('latin1'));
   async function write(text) {
-    if (!(await encrypted())) {
+    const data = (await encrypted()) ? await safeStorage.encryptStringAsync(text) : null;
+    if (!data || !sealed(data)) {
       // An older account written while a keyring was there must not come back later.
       await fs.rm(file, { force: true });
       return;
     }
-    const data = await safeStorage.encryptStringAsync(text);
     const temp = `${file}.${process.pid}.tmp`;
     await fs.writeFile(temp, data, { mode: 0o600 });
     await fs.rename(temp, file);
@@ -416,22 +431,22 @@ function googleAuth(options) {
     return access.token;
   }
 
-  /** A valid access token. Callers share one refresh; each can stop waiting on its own signal. */
-  async function accessToken(signal) {
-    await load();
-    for (;;) {
-      throwIfAborted(signal);
-      const current = session;
-      if (!current) throw new Failure('auth', 'Not signed in to Google');
-      if (current.access && current.access.expires - EXPIRY_MARGIN > now()) return current.access.token;
-      if (!current.refreshToken || !client) throw new Failure('auth', 'Google access expired or was revoked');
-      current.refreshing ??= refresh(current).finally(() => {
-        current.refreshing = null;
-      });
-      const token = await untilAborted(current.refreshing, signal);
-      // Signed out or in again meanwhile: start over with whatever is current.
-      if (session === current) return token;
-    }
+  /**
+   * A valid access token for `owner`, the session a request began in. Callers share one
+   * refresh; each can stop waiting on its own signal. Once the user signs out or connects
+   * another account, the old session's requests get 'auth' and never another account's token.
+   */
+  async function accessToken(owner, signal) {
+    throwIfAborted(signal);
+    if (!owner || session !== owner) throw new Failure('auth', 'Not signed in to this Google account');
+    if (owner.access && owner.access.expires - EXPIRY_MARGIN > now()) return owner.access.token;
+    if (!owner.refreshToken || !client) throw new Failure('auth', 'Google access expired or was revoked');
+    owner.refreshing ??= refresh(owner).finally(() => {
+      owner.refreshing = null;
+    });
+    const token = await untilAborted(owner.refreshing, signal);
+    if (session !== owner) throw new Failure('auth', 'Not signed in to this Google account');
+    return token;
   }
 
   async function about(token, signal) {
@@ -461,7 +476,6 @@ function googleAuth(options) {
     const attempt = new AbortController();
     pending = attempt;
     const stop = AbortSignal.any([attempt.signal, closing.signal, ...(signal ? [signal] : [])]);
-    let tokens = null;
     try {
       const verifier = base64url(crypto.randomBytes(48));
       const state = base64url(crypto.randomBytes(32));
@@ -498,7 +512,6 @@ function googleAuth(options) {
       );
       if (!response.ok) throw tokenFailure(response, body);
       if (typeof body.access_token !== 'string' || !body.access_token) throw new Failure('other', 'Google sign-in returned no token');
-      tokens = body;
       // With granular consent the user may untick Drive; the scope list says what was granted.
       const granted = typeof body.scope === 'string' ? body.scope.split(' ') : [];
       if (!granted.includes(DRIVE_SCOPE)) throw new Failure('auth', 'Google Drive access was not granted');
@@ -511,12 +524,12 @@ function googleAuth(options) {
         access: { token: body.access_token, expires: now() + Math.max(0, Number(body.expires_in) || 0) * 1000 },
         refreshing: null,
       };
-      tokens = null;
       await persist(session);
       return account;
     } catch (error) {
-      // Tokens granted to an attempt that did not finish are given back.
-      if (tokens) void revoke(tokens.refresh_token || tokens.access_token);
+      // Tokens of an attempt that did not finish are only dropped. Revoking them would end
+      // the grant for the whole project, so every other device of this account too:
+      // https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke
       if (error instanceof Failure && error.kind !== 'abort') throw error;
       throwIfAborted(stop);
       throw error instanceof Failure ? error : new Failure('other', 'Google sign-in failed');
@@ -540,8 +553,10 @@ function googleAuth(options) {
   async function drive(request, signal) {
     const checked = driveRequest(request);
     const stop = signal ? AbortSignal.any([signal, closing.signal]) : closing.signal;
+    await load();
+    const owner = session;
     for (let attempt = 0; ; attempt++) {
-      const token = await accessToken(stop);
+      const token = await accessToken(owner, stop);
       let response;
       try {
         response = await net(checked.url, {
@@ -558,7 +573,7 @@ function googleAuth(options) {
       // Google may revoke a token before it expires: renew once and try again.
       if (response.status === 401 && attempt === 0) {
         await response.body?.cancel().catch(() => {});
-        if (session?.access?.token === token) session.access = null;
+        if (owner.access?.token === token) owner.access = null;
         continue;
       }
       const headers = [];
@@ -625,21 +640,39 @@ function serveIpc(ipcMain, auth, trusted) {
     }
   }
 
+  /**
+   * Calls of a page stop with it: when its window closes, its renderer dies, or it is
+   * reloaded or replaced. The next page counts ids from 1 again, so they are freed at once.
+   */
+  function watch(sender) {
+    if (watched.has(sender)) return;
+    watched.add(sender);
+    const prefix = `${sender.id}:`;
+    const stopAll = () => {
+      for (const [name, c] of running) {
+        if (name.startsWith(prefix)) {
+          c.abort();
+          running.delete(name);
+        }
+      }
+    };
+    sender.on('did-start-navigation', (details) => {
+      if (details.isMainFrame && !details.isSameDocument) stopAll();
+    });
+    sender.on('render-process-gone', stopAll);
+    sender.once('destroyed', stopAll);
+  }
+
   function cancellable(event, id, work) {
     if (!Number.isSafeInteger(id) || id < 0) return answer(() => Promise.reject(notAllowed()));
     const k = key(event, id);
     if (running.has(k)) return answer(() => Promise.reject(notAllowed()));
     const controller = new AbortController();
     running.set(k, controller);
-    if (!watched.has(event.sender)) {
-      watched.add(event.sender);
-      const prefix = `${event.sender.id}:`;
-      // A closed window cannot abort any more; its requests stop with it.
-      event.sender.once('destroyed', () => {
-        for (const [name, c] of running) if (name.startsWith(prefix)) c.abort();
-      });
-    }
-    return answer(() => work(controller.signal)).finally(() => running.delete(k));
+    watch(event.sender);
+    return answer(() => work(controller.signal)).finally(() => {
+      if (running.get(k) === controller) running.delete(k);
+    });
   }
 
   const refused = { error: { kind: 'other', message: 'Not allowed' } };

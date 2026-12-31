@@ -20,6 +20,9 @@ export type DesktopBridge = {
   abort(id: number): void;
 };
 
+// Ids of running calls, for the whole page: two adapters over one bridge must not share one.
+let next = 0;
+
 const KINDS = new Set<string>(['auth', 'offline', 'full', 'rate', 'missing', 'cursor', 'other']);
 // Statuses a Response must be built without a body for.
 const NO_BODY = new Set([204, 205, 304]);
@@ -45,7 +48,6 @@ export function desktopGoogleSignIn(
 ): GoogleSignIn | null {
   if (!bridge) return null;
   const main = bridge;
-  let next = 0;
 
   /** Runs one call that `signal` can stop, here and in the main process. */
   async function cancellable<T>(call: (id: number) => Promise<Result<T>>, signal?: AbortSignal | null): Promise<T> {

@@ -3,7 +3,9 @@
 // fake Google OAuth and Drive servers.
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import { request as httpRequest } from 'node:http';
+import { connect } from 'node:net';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -41,13 +43,16 @@ const isKind = (kind: CloudError['kind']) => (e: unknown) => e instanceof CloudE
 const isAbort = (e: unknown) => e instanceof Error && e.name === 'AbortError';
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A keyring stand-in: safeStorage's async API with a reversible scramble. */
-function keyring(backend = 'gnome_libsecret', available = true) {
+/**
+ * A keyring stand-in: safeStorage's async API with a reversible scramble. Chromium marks data
+ * sealed by a keyring "v11" and data sealed with its hardcoded fallback key "v10".
+ */
+function keyring(backend = 'gnome_libsecret', available = true, prefix = backend === 'basic_text' ? 'v10' : 'v11') {
   const scramble = (data: Buffer) => Buffer.from(data.map((b) => b ^ 0xa5));
   return {
     isAsyncEncryptionAvailable: async () => available,
     getSelectedStorageBackend: () => backend,
-    encryptStringAsync: async (text: string) => Buffer.concat([Buffer.from('v11'), scramble(Buffer.from(text))]),
+    encryptStringAsync: async (text: string) => Buffer.concat([Buffer.from(prefix), scramble(Buffer.from(text))]),
     decryptStringAsync: async (data: Buffer) => ({ result: scramble(data.subarray(3)).toString(), shouldReEncrypt: false }),
   };
 }
@@ -92,7 +97,7 @@ class App {
   signIn!: GoogleSignIn;
   handlers = new Map<string, Handler>();
   listeners = new Map<string, Handler>();
-  sender = { id: 1, once: () => {} };
+  sender = Object.assign(new EventEmitter(), { id: 1 });
   event = { sender: this.sender, senderFrame: { parent: null, origin: 'listy://app' } };
 
   net = (url: string, init: RequestInit = {}) => {
@@ -180,6 +185,19 @@ async function withApp(run: (app: App) => Promise<void>, setup: (app: App) => vo
 async function opened(app: App, count = 1) {
   for (let i = 0; i < 200 && app.opened.length < count; i++) await tick(5);
   assert.equal(app.opened.length, count, 'browser opened');
+}
+
+/** Sends a request line as written, for targets an HTTP client would not send. */
+function raw(base: string, line: string): Promise<string> {
+  const { hostname, port } = new URL(base);
+  return new Promise((resolve, reject) => {
+    const socket = connect(Number(port), hostname, () => socket.write(`${line}\r\nHost: ${hostname}:${port}\r\nConnection: close\r\n\r\n`));
+    let text = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => (text += chunk));
+    socket.on('end', () => resolve(text));
+    socket.on('error', reject);
+  });
 }
 
 const closed = (redirectUri: string) =>
@@ -276,6 +294,8 @@ test('the refresh token is kept encrypted, and the account comes back without ne
 for (const [name, storage] of [
   ['basic_text', keyring('basic_text')],
   ['no encryption', keyring('gnome_libsecret', false)],
+  // A GNOME or KDE session whose keyring daemon is not running.
+  ['a keyring backend that falls back to the hardcoded key', keyring('gnome_libsecret', true, 'v10')],
 ] as const) {
   test(`with ${name} the account lasts for the session and nothing is written`, () =>
     withApp(
@@ -318,6 +338,7 @@ test('the listener ignores other local requests and serves only the one answer',
       assert.equal((await get(base + q(grant.state) + '&state=' + grant.state)).status, 400, 'state given twice');
       assert.equal((await get(base + '/other' + q(grant.state))).status, 404);
       assert.equal((await get(base + q(grant.state), { host: 'evil.example' })).status, 404, 'rebinding host');
+      assert.match(await raw(base, 'GET //:80 HTTP/1.1'), /^HTTP\/1\.1 400/, 'a target no URL parser takes');
       assert.equal((await get(base + q(grant.state))).status, 200);
       await pending;
       await closed(base);
@@ -369,9 +390,39 @@ test('cancel, timeout, abort, a newer sign-in and quit all close the listener', 
     await third;
     await closed(app.redirectUri());
   });
+  // A double click: the second sign-in replaces the first before its listener is up.
+  await withApp(async (app) => {
+    app.browse = () => {};
+    const first = app.signIn.signIn();
+    const controller = new AbortController();
+    const second = app.signIn.signIn(controller.signal);
+    await assert.rejects(first, isAbort);
+    await opened(app);
+    controller.abort();
+    await assert.rejects(second, isAbort);
+  });
+  // The window is reloaded: its calls stop, and the new page may reuse their ids.
+  await withApp(async (app) => {
+    app.browse = () => {};
+    const before = app.invoke('google:sign-in', 7) as Promise<{ error?: { kind: string } }>;
+    await opened(app);
+    app.sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+    assert.equal((await before).error?.kind, 'abort');
+    await tick();
+    await closed(app.redirectUri());
+    const after = app.invoke('google:sign-in', 7) as Promise<{ error?: { kind: string } }>;
+    await opened(app, 2);
+    app.sender.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false });
+    app.sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
+    await tick();
+    const third = app.invoke('google:sign-in', 7) as Promise<{ error?: { kind: string; message: string } }>;
+    assert.equal((await third).error?.message, 'Request not allowed', 'a frame or in-page navigation leaves the call running');
+    app.sender.emit('destroyed');
+    assert.equal((await after).error?.kind, 'abort');
+  });
 });
 
-test('a Drive scope left unticked is not a connection, and its tokens are revoked', () =>
+test('a Drive scope left unticked is not a connection', () =>
   withApp(async (app) => {
     app.browse = (url) => {
       const grant = app.oauth.consent(url, 'openid');
@@ -379,9 +430,19 @@ test('a Drive scope left unticked is not a connection, and its tokens are revoke
     };
     await assert.rejects(app.signIn.signIn(), isKind('auth'));
     assert.equal(await app.signIn.account(), null);
-    await tick(50);
-    assert.equal(app.oauth.revoked.length, 1);
     assert.ok(!existsSync(app.file));
+  }));
+
+test('a sign-in that fails after consent revokes nothing, so other devices stay connected', () =>
+  withApp(async (app) => {
+    const account = await app.signIn.signIn();
+    app.drive.fail((r) => r.path === '/drive/v3/about', { status: 503, body: {} });
+    await assert.rejects(app.signIn.signIn(), isKind('rate'));
+    await tick(50);
+    assert.deepEqual(app.oauth.revoked, [], 'revoking would end the grant on every device');
+    assert.equal(app.oauth.refreshTokens.size, 2);
+    assert.deepEqual(await app.signIn.account(), account, 'the earlier connection here stays too');
+    assert.equal((await app.signIn.fetch(`${DRIVE}/about?fields=user`)).status, 200);
   }));
 
 test('only Drive v3 on www.googleapis.com is reachable, checked before any network', () =>
@@ -501,6 +562,22 @@ test('a request waiting on a refresh does not go out after sign-out', () =>
     assert.equal(app.drive.requests.filter((r) => r.path === '/drive/v3/about').length, 1, 'only the sign-in asked Drive');
   }));
 
+test('a request begun for one account never goes out with another account\'s token', () =>
+  withApp(async (app) => {
+    await app.signIn.signIn();
+    app.clock.now += 2 * 3600_000;
+    let release!: () => void;
+    app.oauth.hold = new Promise((resolve) => (release = resolve));
+    const waiting = app.signIn.fetch(`${DRIVE}/files`, { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } });
+    await tick(50);
+    app.drive.user = { permissionId: '09999999999999999999', emailAddress: 'other@example.com' };
+    const other = await app.signIn.signIn();
+    assert.equal(other.email, 'other@example.com');
+    release();
+    await assert.rejects(waiting, isKind('auth'));
+    assert.ok(!app.calls.some((c) => c.url === `${DRIVE}/files`), 'the old request did not go out');
+  }));
+
 test('a token Google rejects early is renewed once', () =>
   withApp(async (app) => {
     await app.signIn.signIn();
@@ -569,7 +646,7 @@ test('IPC is answered only for the app top frame of the window', () =>
       { sender: app.sender, senderFrame: { parent: null, origin: 'https://evil.example' } },
       { sender: app.sender, senderFrame: { parent: null, origin: 'null' } },
       { sender: app.sender, senderFrame: null },
-      { sender: { id: 2, once() {} }, senderFrame: frame },
+      { sender: Object.assign(new EventEmitter(), { id: 2 }), senderFrame: frame },
     ];
     for (const event of strangers) {
       assert.equal(main.fromAppFrame(event, app.sender), false);
