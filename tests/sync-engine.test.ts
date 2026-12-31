@@ -4176,3 +4176,146 @@ test('the files state stays small however many losses are paid', async () => {
   const size = a.backend.data.records.get('state')!.length;
   assert.ok(size < 1500, `${size} bytes after 200 losses`);
 });
+
+test('an ordinary snapshot the feed added survives a full listing that does not show it yet', async () => {
+  const { c, hidden, inner } = lagCloud();
+  const d = await newcomer(c);
+  await hours(d, 2);
+  const a = Replica.create('A');
+  const packet = await putPacket(c, made(a, 'only'));
+  const snap = await putSnapshot(c, a, 's');
+  hidden.add(snap.id);
+  c.fault(q=>q.op === 'read'?'reject':undefined);
+  await d.engine.sync();
+  await inner.remove(packet.id);
+  clock.now += 10000;
+  await d.engine.sync();
+  hidden.clear();
+  await hours(d, 10);
+  assert.deepEqual(namesOf(d), ['only']);
+});
+test('only a listing begun at the check date or later is the check', async () => {
+  const inner = memoryProvider();
+  let ghosts:CloudFile[]=[];
+  let expire = false;
+  const c = cloud({...inner, changes:async(cursor,signal)=>{
+    if(expire && cursor!==null){expire=false;throw new CloudError('cursor','expired')}
+    const page=await inner.changes(cursor,signal);
+    return cursor===null ? {...page,files:[...page.files,...ghosts]}:page;
+  }});
+  const d = await device(c, {}, {mine:plain('mine')});
+  await d.engine.connect();
+  await hours(d,2);
+  ghosts = await c.files();
+  for(const f of ghosts) await inner.remove(f.id);
+  expire=true;
+  await d.engine.sync();
+  const deadline = filesOf(d).checkAt;
+  clock.now=deadline-10000;
+  await unrelatedRemoval(c);
+  const x=Replica.create('X');
+  await putPacket(c,made(x,'new'));
+  c.fault(q=>q.op==='read'?(async()=>{clock.now=deadline-5000; ghosts=[]; clock.now=deadline+1000})():undefined);
+  await d.engine.sync();
+  await hours(d,10);
+  const m=await newcomer(c);
+  assert.deepEqual(namesOf(m),namesOf(d));
+});
+test('a pull cut short later takes in the recovery snapshots it read before',async()=>{
+  const c = cloud();
+  const d = await newcomer(c);
+  await hours(d,2);
+  const a=Replica.create('A'), b=Replica.create('B');
+  made(a,'first'); made(a,'second'); made(b,'third');
+  const ok=await putSnapshot(c,a);
+  const fail=await putSnapshot(c,b);
+  const original=c.provider.read;
+  let reads=0;
+  c.provider.read=async(id,sig)=>{
+    if(id===ok.id) reads++;
+    if(id===fail.id) throw new CloudError('offline','timeout');
+    return original(id,sig);
+  };
+  await hours(d,10);
+  assert.deepEqual(namesOf(d),['first','second']);
+});
+test('a recovery snapshot read in a pull that was cut short is not lost with a second loss',async()=>{
+  const c = cloud();
+  const d = await newcomer(c);
+  await hours(d,2);
+  const a=Replica.create('A'), b=Replica.create('B');
+  made(a,'first'); made(a,'second'); made(b,'third');
+  const ok=await putSnapshot(c,a);
+  const fail=await putSnapshot(c,b);
+  const original=c.provider.read;
+  const reads:string[] = [];
+  c.provider.read=async(id,sig)=>{
+    if(id===fail.id) throw new CloudError('offline','timeout');
+    const result=await original(id,sig);
+    reads.push(id);
+    return result;
+  };
+  await d.engine.sync();
+  assert.deepEqual(reads,[ok.id]);
+  c.provider.read=original;
+  await c.inner.remove(ok.id);
+  await hours(d,10);
+  assert.deepEqual(namesOf(d),['first','second','third']);
+});
+test('a deleted snapshot no longer counts for housekeeping after a full listing',async()=>{
+  const c=cloud();
+  const d=await device(c,{ snapshotEvery:1 }, {one:plain('one')});
+  await d.engine.connect();
+  await hours(d,2);
+  await lose(c,f=>f.name.startsWith('s.'));
+  await hours(d,10);
+  assert.equal((await c.files()).filter(f=>f.name.startsWith('s.')).length,1);
+});
+test('a recovery snapshot the feed added matters again when its successor goes',async()=>{
+  const { c, inner, hidden } = lagCloud();
+  const d = await newcomer(c);
+  await hours(d,2);
+  const a=Replica.create('A');
+  made(a,'stillHere');
+  const s1=await putSnapshot(c,a);
+  hidden.add(s1.id);
+  made(a,'gone');
+  const s2=await putSnapshot(c,a);
+  hidden.add(s2.id);
+  c.fault(q=>q.op==='read'?'reject':undefined);
+  await d.engine.sync();
+  await inner.remove(s2.id);
+  clock.now+=10000;
+  await d.engine.sync();
+  hidden.clear();
+  await hours(d,10);
+  assert.deepEqual(namesOf(d),['stillHere']);
+});
+test('a full listing retries a failed packet that only the feed knows',async()=>{
+  const { c, hidden }=lagCloud();
+  const d=await newcomer(c);
+  await hours(d,2);
+  const a=Replica.create('A');
+  const f=await putPacket(c,made(a,'present'));
+  hidden.add(f.id);
+  c.fault(q=>q.op==='read'?new CloudError('other','once'):undefined);
+  await d.engine.sync();
+  c.calls.length=0;
+  clock.now+=10000;
+  await d.engine.sync();
+  assert.deepEqual(namesOf(d),['present']);
+});
+test('a corrected clock does not bring a full listing with every exchange',async()=>{
+  const c=cloud();
+  const d=await newcomer(c);
+  const original=clock.now;
+  clock.now-=86400000*7;
+  c.calls.length=0;
+  for (let i=0;i<24;i++) {
+    clock.now+=INTERVAL;
+    await d.engine.sync();
+  }
+  const fulls=c.calls.filter(x=>x.name==='start').length;
+  clock.now=original;
+  assert.ok(fulls<=2);
+});

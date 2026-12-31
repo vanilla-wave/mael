@@ -112,7 +112,7 @@ function exchange(cloud: Cloud, d: Device, now: number, rnd: () => number, joini
     // Something goes between this drain and the next.
     if (rnd() < 0.1 && cloud.files.size) remove(cloud, [...cloud.files.keys()][Math.floor(rnd() * cloud.files.size)], rnd() < 0.5);
   }
-  const pull = startPull(d.files, feeds, holdingOf(d), { joining, limit: joining ? Infinity : 50 });
+  const pull = startPull(d.files, feeds, holdingOf(d), { joining, limit: joining ? Infinity : 50, began: now });
   reading: for (let reads = nextReads(pull); reads.length; reads = nextReads(pull)) {
     for (const r of reads) {
       // The connection goes: on a packet the pull is stored as far as it got; on a snapshot it is dropped.

@@ -936,8 +936,9 @@ export class SyncEngine {
 
   /** One pass: the listing and the reads the files state asks for, a batch of packets at most. */
   private async pull(state: State, replica: Replica, outbox: string[], signal: AbortSignal): Promise<Pulled> {
+    const began = this.now();
     const feeds = await this.listing(state.cloud, false, signal);
-    const pull = startPull(state.cloud, feeds, { clock: replica.applied(), waiting: replica.waiting(), outbox }, { joining: false, limit: BATCH });
+    const pull = startPull(state.cloud, feeds, { clock: replica.applied(), waiting: replica.waiting(), outbox }, { joining: false, limit: BATCH, began });
     // Seen in the cloud and in no storage read yet, however this exchange ends.
     for (const name of pull.seen) this.behind.add(name);
     const error = await this.readAll(pull, signal);
@@ -1128,8 +1129,9 @@ export class SyncEngine {
   // What a new device needs: the newest snapshot that reads, the recovery snapshots, the packets they do
   // not cover, the cursor. Listing and snapshots must succeed; packets are read until a request fails.
   private async fetchCloud(signal: AbortSignal) {
+    const began = this.now();
     const feeds = await this.listing(emptyFiles(), true, signal);
-    const pull = startPull(emptyFiles(), feeds, { clock: {}, waiting: [] }, { joining: true, limit: Infinity });
+    const pull = startPull(emptyFiles(), feeds, { clock: {}, waiting: [] }, { joining: true, limit: Infinity, began });
     const error = await this.readAll(pull, signal);
     return { pull, error };
   }
