@@ -41,6 +41,13 @@ const storage = {
   removeItem: (key: string) => void Storage.removeItemSync(key),
 };
 
+let instance: GoogleSignIn | null = null;
+
+/**
+ * The app's one GoogleSignIn. The native session is one per process, so every call returns the
+ * object the first call made. The ids are build constants: a later call with other ids gets the first.
+ */
 export function mobileGoogleSignIn(options: MobileGoogleSignInOptions): GoogleSignIn {
-  return nativeGoogleSignIn({ native: nativeLayer(options), storage });
+  instance ??= nativeGoogleSignIn({ native: nativeLayer(options), storage });
+  return instance;
 }

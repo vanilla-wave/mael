@@ -570,9 +570,8 @@ test('iOS: requests at once after a restart restore the session once and all set
   env.nitro.choose({ account: ALICE });
   await signing;
   env.nitro.current = null;
-  // Two instances over the one GoogleSignIn of the process.
-  const [a, b] = [env.make(), env.make()];
-  const responses = await Promise.all([a.fetch(FILES), b.fetch(FILES), a.fetch(FILES), b.fetch(FILES)]);
+  const restarted = env.make();
+  const responses = await Promise.all([restarted.fetch(FILES), restarted.fetch(FILES), restarted.fetch(FILES), restarted.fetch(FILES)]);
   assert.deepEqual(responses.map((r) => r.status), [200, 200, 200, 200]);
   assert.equal(env.nitro.restores, 1);
 });

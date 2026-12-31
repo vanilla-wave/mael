@@ -92,6 +92,11 @@ async function native<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Make it once per native session, as mobileGoogleSignIn does: the order of sign-ins and the checked
+ * token live in this object, the session in the process. Tests make a second one only to stand for
+ * the app after a restart.
+ */
 export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSignIn {
   const layer = options.native;
   const storage = options.storage;
