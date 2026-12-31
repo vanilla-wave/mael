@@ -112,7 +112,10 @@ function needs(snaps: Record<string, Snap>, holds: Clock): (id: string) => boole
   return (id) => !snaps[id].broken && !moot.has(id);
 }
 
-/** Per maker, the newest recovery snapshot that is no broken file, if this device still needs it. */
+/**
+ * Per maker, the newest recovery snapshot that is no broken file, if this device still needs it, or if what
+ * it covers is not known yet: every device reads it once, since it tells what the cloud gives back.
+ */
 function recoveries(snaps: Record<string, Snap>, holds: Clock): string[] {
   const need = needs(snaps, holds);
   const done = new Set<string>();
@@ -120,7 +123,9 @@ function recoveries(snaps: Record<string, Snap>, holds: Clock): string[] {
   for (const { id, name } of byNewest(snaps)) {
     if (!RECOVERY.test(name) || snaps[id].broken || done.has(makerOf(name))) continue;
     done.add(makerOf(name));
-    if (need(id)) out.push(id);
+    // Under a newer snapshot this device holds, it is read only for what it covers: if that read fails,
+    // nothing is missing here, and at worst a loss is paid twice.
+    if (need(id) || (!snaps[id].clock && !snaps[id].failed)) out.push(id);
   }
   return out;
 }
@@ -216,7 +221,7 @@ export function nextListing(files: CloudFiles, feeds: readonly Feed[], now: numb
   if (listed < 0) {
     // A due time further away than the longest delay comes from a wrong clock: list now.
     const due = old === null || (files.suspect && (now >= files.relistAt || files.relistAt - now > MAX_RELIST)) ||
-      (!!files.checkAt && now >= files.checkAt);
+      (!!files.checkAt && (now >= files.checkAt || files.checkAt - now > CHECK));
     if (!feeds.length) return { from: due ? null : old };
     // Something was deleted, or the cursor expired: only a full listing tells what the cloud still holds.
     const last = feeds[feeds.length - 1];
@@ -508,7 +513,7 @@ export function endPull(p: Pull, after: Holding, now: number): CloudFiles {
   // A snapshot may have filled what was missing: the listing that tells is due now.
   if (p.takes.length && suspect && !p.full) relistAt = now;
   // A listing with no feed after it is checked an hour later; that check stands on its own date.
-  const checkAt = p.unchecked ? now + CHECK : p.clean && now >= (files.checkAt ?? 0) ? 0 : files.checkAt ?? 0;
+  const checkAt = p.unchecked ? now + CHECK : p.clean && !unswept && now >= (files.checkAt ?? 0) ? 0 : files.checkAt ?? 0;
   return {
     cursor: p.cursor, packets, snaps, gone: p.gone, lost, held, suspect, relistAt, relistDelay, total: p.total,
     ...(checkAt ? { checkAt } : {}), ...(unswept ? { unswept: true as const } : {}),

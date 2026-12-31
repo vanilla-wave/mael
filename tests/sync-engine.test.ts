@@ -4035,3 +4035,59 @@ test('a failed recovery read is retried while this device does not hold the newe
   assert.equal(d.engine.status().state, 'synced');
   assert.ok(namesOf(d).includes('m1'));
 });
+
+test('a recovery snapshot is read once for what it covers, also under a newer snapshot of its maker: no loss is paid twice', async () => {
+  // Joining from the newer snapshot: the older recovery snapshot already gave back what is gone.
+  {
+    const c = cloud();
+    const a = Replica.create('A');
+    for (let i = 1; i <= 5; i++) made(a, 'a' + i);
+    await putSnapshot(c, a);
+    for (let i = 6; i <= 10; i++) await putPacket(c, made(a, 'a' + i));
+    await putSnapshot(c, a, 's');
+    const n = await newcomer(c);
+    await hours(n, 2);
+    assert.equal(await snapshotsIn(c), 1);
+  }
+  // A device here that holds the maker's housekeeping snapshot of the same total.
+  {
+    const c = cloud();
+    const a = await device(c, { snapshotEvery: 1 }, { n1: plain('n1') });
+    await a.engine.connect();
+    const b = await newcomer(c);
+    await lose(c, (f) => f.name.startsWith('p.'));
+    await a.engine.sync();
+    assert.equal(await snapshotsIn(c), 1);
+    await b.engine.sync();
+    await hours(b, 2);
+    assert.equal(await snapshotsIn(c), 1, 'b reads what a paid and pays nothing');
+  }
+});
+
+test('a device that joins and is cut short before judging a payment pays only after a pull that ran to the end', async () => {
+  const c = cloud();
+  const [x, y, z] = [Replica.create('X'), Replica.create('Y'), Replica.create('Z')];
+  for (const n of ['x1', 'x2', 'x3', 'x4']) made(x, n);
+  for (const n of ['y1', 'y2', 'y3']) made(y, n);
+  await putSnapshot(c, x, 's');
+  await putSnapshot(c, y, 's');
+  await putPacket(c, made(z, 'z1'));
+  // The connection goes on the packet read while joining.
+  const read = c.provider.read;
+  let once = true;
+  c.provider.read = async (id, signal) => {
+    const name = (await c.files()).find((f) => f.id === id)?.name;
+    if (once && name?.startsWith('p.')) {
+      once = false;
+      throw new CloudError('offline', 'Network unreachable');
+    }
+    return read(id, signal);
+  };
+  const n = await newcomer(c);
+  // The network is back ten seconds later: an exchange that only follows the feed.
+  clock.now += 10_000;
+  await n.engine.sync();
+  await hours(n);
+  assert.deepEqual(namesOf(n), ['x1', 'x2', 'x3', 'x4', 'y1', 'y2', 'y3', 'z1']);
+  assert.deepEqual(namesOf(await newcomer(c)), namesOf(n));
+});
