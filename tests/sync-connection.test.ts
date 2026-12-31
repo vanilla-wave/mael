@@ -413,9 +413,11 @@ test('a disconnect that fails leaves everything as it was, connected and syncing
   assert.equal(await bound(tab), true);
   assert.ok(p.storage.getItem('mael:google-account'), 'still signed in');
   assert.notEqual(state(tab), 'off');
-  // Syncing as before: another tab's save reaches the cloud.
+  // Syncing as before: another tab's save reaches the cloud, and that tab, which has no token of its
+  // own, does not keep asking for a sign-in it took from holding the lock a moment.
   await edit(other, 'weekly', 'Пока не отключено');
   await until('sent', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('Пока не отключено')));
+  await until('the other tab says so', () => state(other) !== 'signin', 2000);
   await tab.sync.disconnect();
   assert.equal(await bound(tab), false);
   assert.equal(p.storage.getItem('mael:google-account'), null);
@@ -1189,7 +1191,8 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
     const sent = (text: string) => [...drive.files.values()].some((f) => new TextDecoder().decode(f.data).includes(text));
     // As it is, before anything that repairs: it sends, or it says honestly that it needs a sign-in.
     await edit(tab, 'weekly', `as is ${seed}`);
-    let arrived = await until('sent as is', () => sent(`as is ${seed}`), 1500).then(() => true, () => false);
+    // After a storage fault the engine may wait out a backoff of a few seconds first.
+    let arrived = await until('sent as is', () => sent(`as is ${seed}`), rate ? 7000 : 1500).then(() => true, () => false);
     if (!arrived && state(tab) === 'offline') {
       // What the app does when the window comes back to the front.
       tab.sync.wake();
