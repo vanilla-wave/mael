@@ -285,14 +285,28 @@ function safeStore(safeStorage, file, platform = process.platform) {
     }
   }
   const sealed = (data) => platform !== 'linux' || ['v11', 'v12'].includes(data.subarray(0, 3).toString('latin1'));
+  // One app instance runs at a time (requestSingleInstanceLock), so one temp name will do.
+  const temp = `${file}.tmp`;
+  /** Nothing of any account stays on disk; rejects when something does. */
+  async function remove() {
+    await fs.rm(temp, { force: true });
+    await fs.rm(file, { force: true });
+  }
+  /**
+   * Afterwards the disk holds this account or none: never an older one that would come back
+   * at the next launch, nor a temp file. Rejects if the account could not be saved.
+   */
   async function write(text) {
-    const data = (await encrypted()) ? await safeStorage.encryptStringAsync(text) : null;
-    if (!data || !sealed(data)) {
-      // An older account written while a keyring was there must not come back later.
-      await fs.rm(file, { force: true });
-      return;
+    try {
+      await save(text);
+    } catch (error) {
+      await remove().catch(() => {});
+      throw error;
     }
-    const temp = `${file}.${process.pid}.tmp`;
+  }
+  async function save(text) {
+    const data = (await encrypted()) ? await safeStorage.encryptStringAsync(text) : null;
+    if (!data || !sealed(data)) return remove();
     await fs.writeFile(temp, data, { mode: 0o600 });
     await fs.rename(temp, file);
   }
@@ -308,14 +322,15 @@ function safeStore(safeStorage, file, platform = process.platform) {
       if (!(await encrypted())) return null;
       try {
         const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(data);
-        if (shouldReEncrypt) await write(result).catch(() => {});
+        // The same account again: if that fails, the file it was read from still serves.
+        if (shouldReEncrypt) await save(result).catch(() => fs.rm(temp, { force: true }).catch(() => {}));
         return result;
       } catch {
         return null;
       }
     },
     write,
-    remove: () => fs.rm(file, { force: true }),
+    remove,
   };
 }
 
@@ -639,8 +654,11 @@ function serveIpc(ipcMain, auth, trusted) {
   }
 
   /**
-   * Calls of a page stop with it: when its window closes, its renderer dies, or it is
-   * reloaded or replaced. The next page counts ids from 1 again, so they are freed at once.
+   * Calls of a page stop with it: when its window closes, its renderer dies, or another
+   * document replaces it. `did-navigate` fires once a main-frame navigation has committed,
+   * before the new document runs; a navigation that will-navigate cancels never gets there.
+   * https://www.electronjs.org/docs/latest/api/web-contents#event-did-navigate
+   * The next page counts ids from 1 again, so they are freed at once.
    */
   function watch(sender) {
     if (watched.has(sender)) return;
@@ -654,9 +672,7 @@ function serveIpc(ipcMain, auth, trusted) {
         }
       }
     };
-    sender.on('did-start-navigation', (details) => {
-      if (details.isMainFrame && !details.isSameDocument) stopAll();
-    });
+    sender.on('did-navigate', stopAll);
     sender.on('render-process-gone', stopAll);
     sender.once('destroyed', stopAll);
   }

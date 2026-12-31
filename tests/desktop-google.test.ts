@@ -313,6 +313,27 @@ for (const [name, storage] of [
     ));
 }
 
+test('a save that fails leaves no account on disk: neither an older one nor a temp file', () =>
+  withApp(async (app) => {
+    await app.signIn.signIn();
+    assert.ok(existsSync(app.file));
+    // The keyring refuses the next encryption, as when its unlock prompt is dismissed.
+    const encrypt = app.safeStorage.encryptStringAsync;
+    app.safeStorage.encryptStringAsync = async () => {
+      throw new Error('locked');
+    };
+    app.drive.user = { permissionId: '09999999999999999999', emailAddress: 'other@example.com' };
+    const other = await app.signIn.signIn();
+    assert.deepEqual(await app.signIn.account(), other, 'the new account lasts for this session');
+    assert.deepEqual(readdirSync(app.dir), [], 'the older account does not come back');
+    app.safeStorage.encryptStringAsync = encrypt;
+    // A temp file left by a save that died before its rename does not outlive sign-out.
+    await app.signIn.signIn();
+    writeFileSync(app.file + '.tmp', 'sealed token');
+    await app.signIn.signOut();
+    assert.deepEqual(readdirSync(app.dir), []);
+  }));
+
 test('an account saved with a keyring is not overwritten in clear later, and is dropped when replaced', () =>
   withApp(async (app) => {
     await app.signIn.signIn();
@@ -406,17 +427,19 @@ test('cancel, timeout, abort, a newer sign-in and quit all close the listener', 
     app.browse = () => {};
     const before = app.invoke('google:sign-in', 7) as Promise<{ error?: { kind: string } }>;
     await opened(app);
-    app.sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+    // The main frame committed a new document (a reload or another page of the app).
+    app.sender.emit('did-navigate', {}, 'listy://app/');
     assert.equal((await before).error?.kind, 'abort');
     await tick();
     await closed(app.redirectUri());
     const after = app.invoke('google:sign-in', 7) as Promise<{ error?: { kind: string } }>;
     await opened(app, 2);
-    app.sender.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false });
-    app.sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
+    // A link the window refuses in will-navigate starts a navigation that never commits.
+    app.sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false, url: 'https://myaccount.google.com/permissions' });
+    app.sender.emit('did-navigate-in-page', {}, 'listy://app/#x', true);
     await tick();
     const third = app.invoke('google:sign-in', 7) as Promise<{ error?: { kind: string; message: string } }>;
-    assert.equal((await third).error?.message, 'Request not allowed', 'a frame or in-page navigation leaves the call running');
+    assert.equal((await third).error?.message, 'Request not allowed', 'a navigation that does not replace the page leaves the call running');
     app.sender.emit('destroyed');
     assert.equal((await after).error?.kind, 'abort');
   });
