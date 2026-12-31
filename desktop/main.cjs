@@ -6,7 +6,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { Readable } = require('node:stream');
-const { app, BrowserWindow, Menu, protocol, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, protocol, safeStorage, session, shell } = require('electron');
+const { fromAppFrame, googleAuth, safeStore, serveIpc } = require('./google.cjs');
 
 // Keep the original origin and profile so existing IndexedDB notes remain accessible.
 const SCHEME = 'listy';
@@ -122,6 +123,36 @@ function lockDownSession() {
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'clipboard-sanitized-write');
 }
 
+// Google client of this build: written by desktop:pack from MAEL_GOOGLE_DESKTOP_CLIENT_ID and
+// MAEL_GOOGLE_DESKTOP_CLIENT_SECRET, or taken from the environment in development. Without one
+// sign-in is unavailable and nothing else changes.
+function googleClient() {
+  let source = null;
+  if (app.isPackaged) {
+    try {
+      source = JSON.parse(fs.readFileSync(path.join(__dirname, 'google-client.json'), 'utf8'));
+    } catch {}
+  } else {
+    source = { clientId: process.env.MAEL_GOOGLE_DESKTOP_CLIENT_ID, clientSecret: process.env.MAEL_GOOGLE_DESKTOP_CLIENT_SECRET };
+  }
+  if (!source || typeof source.clientId !== 'string' || !source.clientId) return null;
+  return { clientId: source.clientId, clientSecret: typeof source.clientSecret === 'string' && source.clientSecret ? source.clientSecret : undefined };
+}
+
+let google = null;
+
+// Sign-in and Drive requests run here, never in the window, which keeps its network lock.
+function setUpGoogle() {
+  google = googleAuth({
+    client: googleClient(),
+    store: safeStore(safeStorage, path.join(app.getPath('userData'), 'google-account')),
+    // Fixed https://accounts.google.com URL built in google.cjs.
+    openBrowser: (url) => shell.openExternal(url),
+  });
+  serveIpc(ipcMain, google, (event) => fromAppFrame(event, mainWindow?.webContents));
+  app.on('will-quit', () => google.close());
+}
+
 function openExternalSafely(url) {
   if (/^(https?|mailto):/i.test(url)) shell.openExternal(url).catch(() => {});
 }
@@ -198,6 +229,8 @@ function createWindow() {
     webPreferences: {
       contextIsolation: true,
       sandbox: true,
+      preload: path.join(__dirname, 'preload.cjs'),
+      additionalArguments: google?.available ? ['--mael-google-available'] : [],
       nodeIntegration: false,
       webSecurity: true,
       spellcheck: true,
@@ -255,6 +288,7 @@ if (!app.requestSingleInstanceLock()) {
     }
     registerAppProtocol(webRoot);
     lockDownSession();
+    setUpGoogle();
     buildMenu(!app.isPackaged);
     createWindow();
 

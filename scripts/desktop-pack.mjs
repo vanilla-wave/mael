@@ -21,7 +21,20 @@ const stageWeb = path.join(root, 'build', 'desktop-web');
 await rm(stage, { recursive: true, force: true });
 await rm(stageWeb, { recursive: true, force: true });
 await mkdir(stage, { recursive: true });
-await cp(path.join(root, 'desktop', 'main.cjs'), path.join(stage, 'main.cjs'));
+for (const file of ['main.cjs', 'google.cjs', 'preload.cjs']) {
+  await cp(path.join(root, 'desktop', file), path.join(stage, file));
+}
+// Клиент Google для входа в Drive берётся из окружения сборки и в репозиторий не попадает.
+// Google называет секрет desktop-клиента неконфиденциальным, поэтому он лежит в пакете.
+if (process.env.MAEL_GOOGLE_DESKTOP_CLIENT_ID) {
+  await writeFile(
+    path.join(stage, 'google-client.json'),
+    JSON.stringify({
+      clientId: process.env.MAEL_GOOGLE_DESKTOP_CLIENT_ID,
+      clientSecret: process.env.MAEL_GOOGLE_DESKTOP_CLIENT_SECRET || undefined,
+    }) + '\n',
+  );
+}
 await cp(path.join(root, 'desktop', 'icon.png'), path.join(stage, 'icon.png'));
 await cp(path.join(root, 'dist'), stageWeb, { recursive: true });
 
