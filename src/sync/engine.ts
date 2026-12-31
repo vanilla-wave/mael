@@ -226,10 +226,10 @@ const byNewest = (snaps: Record<string, Snap>) => newestFirst(Object.entries(sna
 
 /**
  * Per maker, the newest recovery snapshot that may read counts: a maker's snapshots only grow, so an older
- * one never holds more. `read`: those still to read, failed ones too, since until then the cloud may hold
- * more than this device. `clock`: what the recovery snapshots read cover.
+ * one never holds more. `read`: those still to read and take in, failed ones too, since until then the
+ * cloud may hold more than this device. `clock`: what the recovery snapshots read cover.
  */
-function recoveries(snaps: Record<string, Snap>): { read: string[]; clock: Clock } {
+function recoveries(snaps: Record<string, Snap>, applied?: Clock): { read: string[]; clock: Clock } {
   const read: string[] = [];
   const clock: Clock = {};
   const done = new Set<string>();
@@ -240,7 +240,8 @@ function recoveries(snaps: Record<string, Snap>): { read: string[]; clock: Clock
     const maker = SNAPSHOT.exec(name)![2];
     if (done.has(maker) || snap.broken) continue;
     done.add(maker);
-    if (!snap.clock) read.push(id);
+    // Knowing what one covers is not holding it: one that holds more than `applied` is still to take in.
+    if (!snap.clock || (applied && !covers(applied, snap.clock))) read.push(id);
   }
   return { read, clock };
 }
@@ -736,7 +737,7 @@ export class SyncEngine {
         file: names.find((name) => state.files[name].failed) ?? (gap && !state.files[gap] ? gap : undefined),
         // A snapshot owed or to read is as open as a file to read: the cloud cannot serve a new device yet,
         // or this device does not hold what the cloud has.
-        open: state.suspect || owes(state) || recoveries(state.snaps).read.length > 0 || names.some((name) => !state.files[name].failed),
+        open: state.suspect || owes(state) || recoveries(state.snaps, state.clock).read.length > 0 || names.some((name) => !state.files[name].failed),
         synced: state.synced,
       };
     }
@@ -1105,11 +1106,13 @@ export class SyncEngine {
   }
 
   /** Reads the recovery snapshots that count and are not read yet; a broken one gives way to the maker's next older one. */
-  private async readRecoveries(snaps: Record<string, Snap>, signal: AbortSignal): Promise<SyncSnapshot[]> {
+  private async readRecoveries(snaps: Record<string, Snap>, applied: Clock, signal: AbortSignal): Promise<SyncSnapshot[]> {
     const got: SyncSnapshot[] = [];
-    const next = () => recoveries(snaps).read.filter((id) => !snaps[id].failed);
+    const tried = new Set<string>();
+    const next = () => recoveries(snaps, applied).read.filter((id) => !snaps[id].failed && !tried.has(id));
     for (let ids = next(); ids.length; ids = next()) {
       for (const id of ids) {
+        tried.add(id);
         const snapshot = await this.readSnapshot(snaps, id, signal);
         if (snapshot) got.push(snapshot);
       }
@@ -1181,7 +1184,7 @@ export class SyncEngine {
     const clean = full && !racy;
     // Every recovery snapshot that counts is read once. A snapshot that was needed and failed to read is
     // read again with each full listing. One that holds what this device lacks is taken in.
-    const read = await this.readRecoveries(snaps, signal);
+    const read = await this.readRecoveries(snaps, clock, signal);
     if (full) for (const id of stuck(snaps)) read.push(...[await this.readSnapshot(snaps, id, signal)].filter((t) => !!t));
     // Something this device applied is gone and no recovery snapshot has it: before paying, the newest
     // snapshot of every maker is read once, so that what is paid holds all the cloud still has.
@@ -1193,7 +1196,7 @@ export class SyncEngine {
         for (const { id, name } of byNewest(snaps)) {
           const maker = SNAPSHOT.exec(name)![2];
           if (makers.has(maker) || snaps[id].broken || snaps[id].failed) continue;
-          if (snaps[id].clock) {
+          if (snaps[id].clock && covers(clock, snaps[id].clock!)) {
             makers.add(maker);
             continue;
           }
@@ -1421,7 +1424,11 @@ export class SyncEngine {
       this.gen = gen;
       // The status shows it now, not at the next exchange.
       const after = await this.load(signal).catch(() => null);
-      if (!signal.aborted) this.observe(after);
+      if (signal.aborted) return true;
+      this.observe(after);
+      // Paid, and nothing else open: complete now, not at the next exchange.
+      const f = this.facts;
+      if (f?.bound === 'this' && !f.unsent && !f.file && !f.page && !f.open) (this.full = time), this.report();
     }
     return true;
   }
@@ -1449,7 +1456,7 @@ export class SyncEngine {
     // The newest snapshot that reads starts the replica; the recovery snapshots are taken in.
     let snapshot: SyncSnapshot | null = null;
     for (const { id } of byNewest(snaps)) if ((snapshot = await this.readSnapshot(snaps, id, signal))) break;
-    const rest = (await this.readRecoveries(snaps, signal)).filter((t) => t !== snapshot && !(snapshot && covers(snapshot.clock, t.clock)));
+    const rest = (await this.readRecoveries(snaps, {}, signal)).filter((t) => t !== snapshot && !(snapshot && covers(snapshot.clock, t.clock)));
     const covered: Clock = {};
     for (const t of [snapshot, ...rest]) for (const [d, s] of Object.entries(t?.clock ?? {})) covered[d] = Math.max(covered[d] ?? 0, s);
     for (const name of Object.keys(files)) {

@@ -3712,3 +3712,61 @@ test('a gap search takes a maker\'s newest snapshot and leaves its older ones al
   assert.deepEqual(namesOf(d), ['x1', 'x2', 'x3']);
   assert.equal(d.engine.status().file, 'p.Y.1.json');
 });
+
+test('a snapshot a gap search or a payment only looked into is still taken in where it counts', async () => {
+  // A recovery snapshot looked into for a gap becomes its maker's newest once the newer one goes.
+  {
+    const c = cloud();
+    const b = await newcomer(c);
+    const a = Replica.create('A');
+    made(a, 'a1');
+    await putSnapshot(c, a);
+    made(a, 'a2');
+    const newer = await putSnapshot(c, a);
+    const x = Replica.create('X');
+    const x1 = made(x, 'x1');
+    await putPacket(c, made(x, 'x2'));
+    const read = c.provider.read;
+    c.provider.read = (id, signal) => (id === newer.id ? Promise.reject(new CloudError('missing', 'Gone')) : read(id, signal));
+    await b.engine.sync();
+    clock.now += 10_000;
+    await b.engine.sync();
+    c.provider.read = read;
+    await c.inner.remove(newer.id);
+    await putPacket(c, x1);
+    await hours(b, 2);
+    assert.deepEqual(namesOf(b), ['a1', 'x1', 'x2']);
+    assert.equal(b.engine.status().state, 'synced');
+  }
+  // A housekeeping snapshot looked into for a gap is taken in before this device pays a loss.
+  {
+    const c = cloud();
+    const b = await device(c, {}, { b1: plain('b1') });
+    await b.engine.connect();
+    await edit(b, (s) => s.update('b1', { title: 'снова' }));
+    await b.engine.sync();
+    const m = Replica.create('M');
+    made(m, 'm1');
+    await putSnapshot(c, m, 's');
+    const x = Replica.create('X');
+    made(x, 'x1');
+    await putPacket(c, made(x, 'x2'));
+    await b.engine.sync();
+    clock.now += 10_000;
+    await b.engine.sync();
+    await lose(c, (f) => f.name.startsWith('p.'));
+    await b.engine.sync();
+    const fresh = await newcomer(c);
+    assert.ok(namesOf(fresh).includes('m1'));
+  }
+});
+
+test('a device that has just paid a loss and has nothing else open says when it was complete', async () => {
+  const c = cloud();
+  const x = Replica.create('X');
+  made(x, 'x1');
+  await putSnapshot(c, x, 's');
+  const n = await newcomer(c);
+  assert.equal(n.engine.status().state, 'synced');
+  assert.notEqual(n.engine.status().synced, null);
+});
