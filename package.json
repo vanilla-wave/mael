@@ -42,6 +42,8 @@
     "react": "19.2.0",
     "react-dom": "19.2.0",
     "react-native": "0.83.10",
+    "react-native-nitro-google-signin": "2.4.0",
+    "react-native-nitro-modules": "0.37.2",
     "react-native-safe-area-context": "~5.6.2",
     "react-native-svg": "15.15.3",
     "react-native-web": "^0.21.0"
@@ -60,5 +62,15 @@
   "allowScripts": {
     "esbuild@0.28.2": true,
     "electron-winstaller@5.4.0": true
+  },
+  "expo": {
+    "autolinking": {
+      "android": {
+        "exclude": [
+          "react-native-nitro-google-signin",
+          "react-native-nitro-modules"
+        ]
+      }
+    }
   }
 }
