@@ -79,6 +79,13 @@ export type SyncCommit = {
   clear?: string[];
 };
 
+/**
+ * A write to storage that the engine of this tab did not make. 'saved': a note write of this tab
+ * (a save, or a journal it replayed) is stored. 'edited': another tab wrote notes. 'synced': another
+ * tab made a sync commit, with or without notes: an exchange, connecting or disconnecting.
+ */
+export type Written = 'saved' | 'edited' | 'synced';
+
 /** Storage that keeps sync records and pending marks in the same database as the notes. */
 export type SyncBackend = Backend & {
   /** `ids`: notes to return besides the pending ones, or 'all'. */
@@ -86,6 +93,12 @@ export type SyncBackend = Backend & {
   /** Applies the whole commit atomically or nothing. */
   commitSync(commit: SyncCommit): Promise<void>;
   watch(changed: () => void): () => void;
+  /**
+   * Calls back once per write the engine of this tab did not make; never for this tab's sync commits,
+   * so an engine that answers with a look hears no echo. Stores do not listen: a write of another tab
+   * reaches a store as StaleWrite, and a sync commit that changed notes through watch. Returns an unsubscribe.
+   */
+  written(listener: (what: Written) => void): () => void;
 };
 
 /** Ids whose pending mark a store write sets. */
@@ -100,22 +113,22 @@ export const syncToken = (syncRevision: string, localWrites: number) => `${syncR
 
 export const changesNotes = (commit: SyncCommit) => !!(commit.put?.length || commit.remove?.length);
 
-/** Subscriptions to sync commits. */
-export function listeners() {
-  const set = new Set<() => void>();
+/** Subscriptions to sync commits, or to writes. */
+export function listeners<T extends unknown[] = []>() {
+  const set = new Set<(...args: T) => void>();
   return {
     get size() {
       return set.size;
     },
-    add(changed: () => void) {
-      const entry = () => changed();
+    add(changed: (...args: T) => void) {
+      const entry = (...args: T) => changed(...args);
       set.add(entry);
       return () => void set.delete(entry);
     },
-    notify() {
+    notify(...args: T) {
       for (const fn of [...set]) {
         try {
-          fn();
+          fn(...args);
         } catch (e) {
           setTimeout(() => {
             throw e;
@@ -150,6 +163,7 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
   };
   const writes: WriteBatch[] = [];
   const watchers = listeners();
+  const written = listeners<[Written]>();
   return {
     data,
     writes,
@@ -167,6 +181,7 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       for (const id of marks) data.pending.add(id);
       if (batch.ui !== undefined) data.ui = batch.ui;
       if (batch.initialize) data.initialized = true;
+      if (marks.length) written.notify('saved');
     },
     async readSync(ids = []) {
       const pending = [...data.pending];
@@ -189,5 +204,6 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       }
     },
     watch: watchers.add,
+    written: written.add,
   };
 }

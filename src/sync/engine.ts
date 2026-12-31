@@ -179,6 +179,9 @@ function readState(read: SyncRead): State | null {
   return raw ? (JSON.parse(raw) as State) : null;
 }
 
+/** The account storage shows the notebook connected to, or null. */
+export const boundAccount = (read: SyncRead): string | null => readState(read)?.account ?? null;
+
 /** Per device, the highest packet the given packets are or name as a base. */
 function tops(packets: readonly Packet[]): Clock {
   const top: Clock = {};
