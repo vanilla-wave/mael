@@ -27,7 +27,8 @@ export type NativeGrant = { token: string; scopes: string[]; login: string | nul
 export type NativeGoogle = {
   /**
    * Asks the user for Drive access with any account on the phone. Null when the user closed the
-   * window, or when `wanted` says no right before a window would open.
+   * window, or when `wanted` says no right before a window would open or right after it answered;
+   * a session the answer left behind is then dropped, as it is when the answer brings no token.
    */
   authorize(wanted: () => boolean): Promise<NativeGrant | null>;
   /** A current access token for `login`, renewed when needed. Never opens a window. */
@@ -196,21 +197,16 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
       const stale = () => mine !== generation;
       const wanted = () => !stale() && !signal?.aborted;
       // On iOS a grant is also a GoogleSignIn session, saved in the Keychain before mael sees it.
-      // One mael does not keep is dropped, through the same queue, unless a newer sign-in or a
+      // An answer no longer wanted, or one without tokens, is dropped by `authorize` itself. One mael
+      // rejects after that is dropped here, through the same queue, unless a newer sign-in or a
       // sign-out came meanwhile: they own the session now. GoogleSignIn holds one session, so an
       // account connected before then needs a new sign-in too. On Android there is no session.
+      // Accepted: replaced while its about.get runs, and the newer sign-in then cancelled, the
+      // older session stays until the next sign-in or sign-out.
       const drop = () => {
         if (!stale()) void layer.signOut().catch(() => {});
       };
-      const authorizing = native(() => layer.authorize(wanted));
-      let grant: NativeGrant | null;
-      try {
-        grant = await untilAborted(authorizing, signal);
-      } catch (error) {
-        // Aborted with the window open: an answer that still comes is not kept.
-        authorizing.then((late) => late && drop(), () => {});
-        throw error;
-      }
+      const grant = await untilAborted(native(() => layer.authorize(wanted)), signal);
       if (!grant || stale()) throw abortError();
       try {
         // Granular consent lets the user untick Drive; without it there is nothing to connect.
@@ -262,7 +258,8 @@ export function nativeGoogleSignIn(options: NativeGoogleSignInOptions): GoogleSi
           continue;
         }
         // Expired or revoked early: sendWith dropped it; renew once. A 401 was never carried out.
-        const response = await sendWith(value, url, init ?? {});
+        // Wrapped like tokenFor: on a 401 sendWith waits for clearToken, which on iOS may queue behind a window.
+        const response = await untilAborted(sendWith(value, url, init ?? {}), signal ?? undefined);
         if (response.status !== 401 || attempt > 0) return response;
       }
     },
@@ -363,8 +360,18 @@ export function iosGoogle(load: () => Promise<NitroSignIn>, ids: { ios: string; 
         const response = await nitro.presentExplicitSignIn();
         if (response.type === 'cancelled') return null;
         if (response.type !== 'success' || !response.data) throw { code: 'failed' };
-        const { accessToken } = await nitro.getTokens();
-        return { token: accessToken, scopes: response.data.scopes, login: response.data.user.email };
+        // The answer saved a session. Not wanted any more, or without tokens, it goes here, in this
+        // slot of the queue: before any newer sign-in's window, so a newer session is never touched.
+        let tokens: { accessToken: string };
+        try {
+          if (!wanted()) throw abortError();
+          tokens = await nitro.getTokens();
+        } catch (error) {
+          await nitro.signOut().catch(() => {});
+          if ((error as Error).name === 'AbortError') return null;
+          throw error;
+        }
+        return { token: tokens.accessToken, scopes: response.data.scopes, login: response.data.user.email };
       }),
     token: () =>
       call(true, async (nitro) => {

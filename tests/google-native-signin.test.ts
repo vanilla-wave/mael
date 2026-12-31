@@ -670,6 +670,54 @@ test('iOS: an aborted sign-in whose window still answers keeps no session', { ti
   assert.equal(await env.signIn.account(), null);
 });
 
+test('iOS: a window that answers without tokens leaves no session', { timeout: 2000 }, async () => {
+  const env = ios();
+  env.nitro.refresh = 'offline';
+  const signing = env.signIn.signIn();
+  await tick();
+  env.nitro.choose({ account: BOB });
+  await assert.rejects(signing, isKind('other'));
+  assert.equal(env.nitro.keychain, null);
+  assert.equal(await env.signIn.account(), null);
+});
+
+test('iOS: a replaced sign-in whose window answers, then a newer one cancelled, leaves no session', { timeout: 2000 }, async () => {
+  const env = ios();
+  const older = env.signIn.signIn().catch((e) => e);
+  await tick();
+  const newer = env.signIn.signIn().catch((e) => e);
+  env.nitro.choose({ account: ALICE });
+  assert.ok(isAbort(await older));
+  await tick();
+  env.nitro.choose('cancel');
+  assert.ok(isAbort(await newer));
+  assert.equal(env.nitro.keychain, null);
+  assert.equal(await env.signIn.account(), null);
+});
+
+test('iOS: an aborted request settles while its 401 clean-up waits behind a window', { timeout: 2000 }, async () => {
+  const env = await iosConnected();
+  // The token checked at sign-in comes back from the cache, so the request itself gets the 401.
+  const [cached] = env.drive.tokens();
+  env.nitro.getTokens = async () => ({ idToken: 'id-token', accessToken: cached });
+  env.drive.refuseAll = true;
+  const controller = new AbortController();
+  let release!: () => void;
+  env.drive.hold = new Promise<void>((resolve) => (release = resolve));
+  const request = env.signIn.fetch(FILES, { signal: controller.signal }).catch((e) => e);
+  await tick();
+  // A window opens and holds the queue; the 401 then waits for clearToken behind it.
+  const picker = env.signIn.signIn().catch((e) => e);
+  await tick();
+  env.drive.hold = null;
+  release();
+  await tick();
+  controller.abort();
+  assert.ok(isAbort(await request));
+  env.nitro.choose('cancel');
+  await picker;
+});
+
 test('iOS: an older sign-in that fails after a newer one connected leaves the newer session', { timeout: 2000 }, async () => {
   const env = ios();
   let release!: () => void;
