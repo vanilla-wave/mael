@@ -64,7 +64,7 @@ type Device = {
   refusesSnapshots: boolean;
 };
 
-async function simulate(seed: number, steps: number) {
+async function simulate(seed: number, steps: number, slow: boolean) {
   const rnd = random(seed);
   // Device ids and note ids from the seed too, so a seed replays the same run.
   const ids = random(seed ^ 0x5bd1e995);
@@ -73,13 +73,16 @@ async function simulate(seed: number, steps: number) {
   const original = globalThis.crypto.randomUUID;
   Object.defineProperty(globalThis.crypto, 'randomUUID', { value: uuid, configurable: true, writable: true });
   try {
-    await run(seed, steps, rnd);
+    await run(seed, steps, rnd, slow);
   } finally {
     Object.defineProperty(globalThis.crypto, 'randomUUID', { value: original, configurable: true, writable: true });
   }
 }
 
-async function run(seed: number, steps: number, rnd: () => number) {
+async function run(seed: number, steps: number, rnd: () => number, slow: boolean) {
+  // Slow storage: each call waits a few turns before and after, one at a time per device.
+  const lat = random(seed ^ 0x1234567);
+  let typing = 0;
   const pick = <T>(list: T[]) => list[Math.floor(rnd() * list.length)];
   const clock = { now: 1e12 };
   const timers = new Map<object, { run: () => void; at: number }>();
@@ -96,6 +99,8 @@ async function run(seed: number, steps: number, rnd: () => number) {
   const missingOnce = new Set<string>();
   const expired = new Set<string>();
   const late: Array<() => void> = [];
+  /** Every packet name ever uploaded: a snapshot may cover only those. */
+  const ever = new Set<string>();
   const problems: string[] = [];
   let faults = true;
   let label = 'connect';
@@ -159,6 +164,12 @@ async function run(seed: number, steps: number, rnd: () => number) {
         if (refusesSnapshots && name.startsWith('s.')) throw new CloudError('other', 'Too large');
         const file = await inner.create(name, data, signal);
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
+        ever.add(name);
+        if (name.startsWith('s.')) {
+          for (const [dev, top] of Object.entries((JSON.parse(new TextDecoder().decode(data)) as { clock: Record<string, number> }).clock)) {
+            for (let i = 1; i <= top; i++) if (!ever.has(`p.${dev}.${i}.json`)) problems.push(`${label}: snapshot ${name} covers p.${dev}.${i}, never uploaded`);
+          }
+        }
         return file;
       }),
       remove: (id, signal) => call('remove', () => inner.remove(id, signal)),
@@ -179,14 +190,21 @@ async function run(seed: number, steps: number, rnd: () => number) {
     // Typing lands between a read and its commit.
     const commitSync: SyncBackend['commitSync'] = async (commit) => {
       if (faults && rnd() < 0.08) {
+        typing++;
         const ids = Object.keys(d.store.getSnapshot().notes);
         d.store.update(pick(ids), { title: 'набрано ' + Math.floor(rnd() * 100) });
         await d.store.flush();
         for (const t of d.tabs) if (!t.dead) t.engine.edited();
+        typing--;
       }
       await backend.commitSync(commit);
-      // Storage tells the device's other tabs of a write: the wiring PR does that for the app.
-      for (const t of d.tabs) if (t !== tab && !t.dead) t.engine.edited();
+      // Storage tells the device's other tabs of a write, and the app calls start() and edited() on
+      // them: the wiring PR does that.
+      for (const t of d.tabs) {
+        if (t === tab || t.dead) continue;
+        t.engine.start();
+        t.engine.edited();
+      }
     };
     return { ...backend, readSync: wrap(backend.readSync), commitSync: wrap(commitSync) };
   }
@@ -208,6 +226,20 @@ async function run(seed: number, steps: number, rnd: () => number) {
 
   async function makeDevice(tabs: number, refusesSnapshots = false): Promise<Device> {
     const backend = memoryBackend();
+    if (slow) {
+      let turn: Promise<unknown> = Promise.resolve();
+      const delayed = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) => (...a: A): Promise<R> => {
+        const call = turn.then(async () => {
+          await ticks(Math.floor(lat() * 4));
+          const out = await fn(...a);
+          await ticks(Math.floor(lat() * 3));
+          return out;
+        });
+        turn = call.catch(() => {});
+        return call;
+      };
+      Object.assign(backend, { readSync: delayed(backend.readSync), commitSync: delayed(backend.commitSync), write: delayed(backend.write) });
+    }
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
     const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks() : null, clock: {}, id: '', refusesSnapshots };
@@ -227,6 +259,8 @@ async function run(seed: number, steps: number, rnd: () => number) {
   const holder = (d: Device) => live(d).find((t) => t.engine['held'] as boolean);
 
   function check(when: string) {
+    // Typing inside a commit: storage is between two states.
+    if (typing) return;
     for (const d of devices) {
       const state = stateOf(d);
       // What a device applied never goes back. Connected again, or a new id after a restored
@@ -240,11 +274,11 @@ async function run(seed: number, steps: number, rnd: () => number) {
         d.clock = { ...state.clock };
       } else d.clock = {};
       const tab = holder(d);
-      // The count matches storage whenever no exchange runs, also right after an error or a stop:
+      // The count matches storage whenever no exchange or connect runs, also right after an error or a stop:
       // pending pages plus packets whose upload this engine has not seen confirmed. Edits since the
       // last read count as one: never zero, never more than storage holds.
       const only = d.tabs.length === 1 ? d.tabs[0] : null;
-      if (only && !only.dead && !only.engine['running'] && only.engine['facts']?.bound === 'this') {
+      if (only && !only.dead && !only.engine['running'] && !only.engine['joining'] && only.engine['facts']?.bound === 'this') {
         const sent = only.engine['sent'] as Set<string>;
         const expected = d.backend.data.pending.size + [...d.backend.data.records.keys()].filter((k) => k.startsWith('out:') && !sent.has(k)).length;
         const shown = only.engine.status().unsent;
@@ -369,7 +403,7 @@ async function run(seed: number, steps: number, rnd: () => number) {
         dev.tabs[i].engine.start();
       }
     }
-    await ticks();
+    await ticks(slow ? Math.floor(lat() * 30) : 40);
     check(`seed ${seed} step ${step} (${what})`);
     if (problems.length) break;
   }
@@ -391,6 +425,7 @@ async function run(seed: number, steps: number, rnd: () => number) {
       if (!d.tabs[i].dead) continue;
       d.tabs[i].engine.stop();
       d.tabs[i] = tabFor(d);
+      d.tabs[i].engine.start();
     }
   }
   for (const d of devices) {
@@ -400,7 +435,6 @@ async function run(seed: number, steps: number, rnd: () => number) {
         clock.now += INTERVAL;
       }
     }
-    for (const t of live(d)) t.engine.start();
   }
   let rounds = 0;
   for (let before = -1; ; rounds++) {
@@ -410,6 +444,8 @@ async function run(seed: number, steps: number, rnd: () => number) {
     fire();
     await ticks();
     for (const d of devices) {
+      // A disconnect that was still running when the faults stopped may have the last word.
+      if (!stateOf(d)) await live(d)[0].engine.connect().catch(() => {});
       // Signed in again: a halted tab asks for the lock again.
       for (const t of live(d)) if (t.engine.status().state === 'signin') await Promise.race([t.engine.sync(), ticks(400)]);
       const tab = holder(d);
@@ -460,18 +496,23 @@ async function run(seed: number, steps: number, rnd: () => number) {
   assert.deepEqual(devices.map((d) => d.tabs.reduce((n, t) => n + t.calls, 0)), devices.map(() => 1), `seed ${seed}: one check per idle device`);
 }
 
-test('the engine, simulated: random steps with faults keep the status true and converge', async () => {
-  const seeds = Number(process.env.SIM_SEEDS ?? 4);
-  const first = Number(process.env.SIM_FIRST ?? 1);
-  const failures: string[] = [];
-  for (let seed = first; seed < first + seeds; seed++) {
-    try {
-      await simulate(seed, Number(process.env.SIM_STEPS ?? 80));
-    } catch (e) {
-      if (!process.env.SIM_REPORT) throw e;
-      failures.push((e as Error).message.split('\n').slice(0, 8).join(' ').replace(/\s+/g, ' ').slice(0, 300));
+for (const slow of [false, true]) {
+  const name = slow ? 'with slow storage' : 'random steps with faults keep the status true and converge';
+  test(`the engine, simulated: ${name}`, async () => {
+    // SIM_SLOW=1 runs only the slow variant, SIM_SLOW=0 only the other.
+    if (process.env.SIM_SLOW !== undefined && process.env.SIM_SLOW !== (slow ? '1' : '0')) return;
+    const seeds = Number(process.env.SIM_SEEDS ?? (slow ? 2 : 4));
+    const first = Number(process.env.SIM_FIRST ?? 1);
+    const failures: string[] = [];
+    for (let seed = first; seed < first + seeds; seed++) {
+      try {
+        await simulate(seed, Number(process.env.SIM_STEPS ?? 80), slow);
+      } catch (e) {
+        if (!process.env.SIM_REPORT) throw e;
+        failures.push((e as Error).message.split('\n').slice(0, 8).join(' ').replace(/\s+/g, ' ').slice(0, 300));
+      }
     }
-  }
-  if (failures.length) console.log(failures.join('\n'));
-  assert.deepEqual(failures, []);
-});
+    if (failures.length) console.log(failures.join('\n'));
+    assert.deepEqual(failures, []);
+  });
+}
