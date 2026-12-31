@@ -36,8 +36,18 @@ function Application() {
       (store) => {
         if (store.storageState() === 'ready') openNoteLink(store);
         setBoot({ status: 'ready', store });
-        // Only once the notebook is open: sync never delays it.
-        startSync(backend);
+        // Only once the notebook is open and storage read: sync never delays it, nor exchanges what the
+        // error screen promises to leave as it is.
+        let begun = false;
+        const begin = () => {
+          if (begun || store.storageState() === 'unavailable') return;
+          begun = true;
+          unsubscribe?.();
+          startSync(backend);
+        };
+        let unsubscribe: (() => void) | undefined;
+        unsubscribe = store.subscribe(begin);
+        begin();
       },
       (error) => setBoot({ status: 'failed', error }),
     );

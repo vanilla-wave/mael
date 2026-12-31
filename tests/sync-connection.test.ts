@@ -532,6 +532,7 @@ for (const [name, make] of platforms) {
     assert.equal(state(a), 'signin');
     platform.answer(bob);
     await assert.rejects(a.sync.signIn(), WrongAccount);
+    assert.equal(await platform.signIn.account(), null, 'the refused account goes, also when it was signed in before');
     assert.equal(exchanges(bob), 0);
     assert.equal(a.sync.view().account?.email, ALICE.emailAddress);
     platform.answer(alice);
@@ -569,8 +570,9 @@ const boundTo = async (tab: Tab) => {
   return raw ? (JSON.parse(raw) as { account: string }).account : null;
 };
 
-test('disconnect and cancel stop a connection that is being made at once, and leave nothing', async () => {
-  // The first upload never answers: the notebook is bound, the first exchange hangs.
+test('disconnect and cancel stop a connection that is being made at once; cancel never removes a binding', async () => {
+  // The first upload never answers: the notebook is bound, the first exchange hangs. Disconnect
+  // waits for nothing, and removes the binding.
   accounts();
   let tab = await profile().tab();
   tab.answer(alice);
@@ -581,13 +583,32 @@ test('disconnect and cancel stop a connection that is being made at once, and le
   await until('bound', () => bound(tab));
   assert.equal(await outcome(tab.sync.disconnect()), 'resolved');
   assert.equal(await bound(tab), false);
-  assert.equal(await outcome(connecting), 'AbortError');
+  await outcome(connecting);
   assert.equal(state(tab), 'off');
   assert.equal(await tab.sync.preview().catch((e: Error) => e.name), 'AbortError', 'a new preview can start');
 
-  // The listing of the join never answers: cancel ends it, and sync() and disconnect() wait for nothing.
+  // The same, with a cancel: the binding is written, so the notebook stays connected and syncs.
   accounts();
-  tab = await profile().tab();
+  let p = profile();
+  tab = await p.tab();
+  tab.answer(alice);
+  offer = await tab.sync.preview();
+  alice.stall(upload);
+  connecting = offer.connect();
+  connecting.catch(() => {});
+  await until('bound', () => bound(tab));
+  assert.equal(await outcome(offer.cancel()), 'resolved');
+  assert.equal(await outcome(connecting), 'resolved');
+  assert.equal(await boundTo(tab), ALICE.permissionId);
+  await until('synced', () => state(tab) === 'synced' && tab.sync.view().status.unsent === 0);
+  assert.equal(tab.sync.view().account?.email, ALICE.emailAddress);
+  assert.ok(packets(alice) > 0);
+
+  // The listing of the join never answers: cancel ends the attempt before anything is written; sync()
+  // and disconnect() wait for nothing.
+  accounts();
+  p = profile();
+  tab = await p.tab();
   tab.answer(alice);
   offer = await tab.sync.preview();
   alice.stall((r) => r.path === '/drive/v3/files');
@@ -599,23 +620,52 @@ test('disconnect and cancel stop a connection that is being made at once, and le
   assert.equal(await outcome(tab.sync.sync()), 'resolved');
   assert.equal(await outcome(tab.sync.disconnect()), 'resolved');
   assert.equal(await bound(tab), false);
-  assert.equal(await tab.sync.preview().catch((e: Error) => e.name), 'AbortError');
+  assert.equal(p.storage.getItem('mael:google-account'), null);
 
-  // Cancel right after the confirmation, before the join wrote anything: nothing is connected, nothing sent.
+  // The signal aborts right after the confirmation, before the join wrote anything: nothing stays.
   accounts();
-  const p = profile();
+  p = profile();
   tab = await p.tab();
   tab.answer(alice);
-  offer = await tab.sync.preview();
+  const controller = new AbortController();
+  offer = await tab.sync.preview(controller.signal);
   connecting = offer.connect();
   connecting.catch(() => {});
-  await offer.cancel();
-  await outcome(connecting);
+  controller.abort();
+  assert.equal(await outcome(connecting), 'AbortError');
   await pause(200);
   assert.equal(await bound(tab), false);
   assert.equal(packets(alice), 0);
   assert.equal(p.storage.getItem('mael:google-account'), null);
   assert.equal(p.storage.getItem('mael:sync-account'), null);
+});
+
+test('a request that never answers ends, and sync, signing in again and another tab\'s disconnect come through', async () => {
+  accounts();
+  const p = profile();
+  const limits = { request: 300, read: 300 };
+  const platform = p.web();
+  const a = await p.tab(platform, { limits });
+  const b = await p.tab();
+  await connect(a, alice);
+  // An upload that never answers holds a's exchange until its limit.
+  alice.stall(upload);
+  await edit(a, 'weekly', 'Зависло');
+  await until('uploading', () => alice.requests.some(upload));
+  assert.equal(await outcome(a.sync.sync(), 3000), 'resolved');
+  await until('sent after all', () => state(a) === 'synced' && a.sync.view().status.unsent === 0);
+  // Signing in again while an upload hangs.
+  alice.stall(upload);
+  await edit(a, 'weekly', 'Снова зависло');
+  await until('uploading again', () => alice.requests.filter(upload).length >= 3);
+  platform.answer(alice);
+  assert.equal(await outcome(a.sync.signIn(), 3000), 'resolved');
+  // Another tab disconnects while a's upload hangs: a follows.
+  alice.stall(upload);
+  await edit(a, 'weekly', 'И ещё');
+  await until('uploading once more', () => alice.requests.filter(upload).length >= 5);
+  await b.sync.disconnect();
+  await until('a follows', () => state(a) === 'off' && a.sync.view().account === null);
 });
 
 test('a launch whose first read of the connection fails still syncs once storage answers', async () => {
@@ -806,4 +856,34 @@ test('typing in another tab never waits longer than a settle when the clock goes
   skew = -3600_000;
   await edit(b, 'weekly', '2');
   await until('uploaded', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('"title":"2"')));
+});
+
+test('a disconnect whose read of the connection fails leaves sync stopped', async () => {
+  accounts();
+  const p = profile();
+  const tab = await p.tab();
+  await connect(tab, alice);
+  const before = packets(alice);
+  const readSync = tab.backend.readSync;
+  tab.backend.readSync = () => Promise.reject(new Error('busy'));
+  await assert.rejects(tab.sync.disconnect());
+  tab.backend.readSync = readSync;
+  await edit(tab, 'weekly', 'После неудачного отключения');
+  await pause(500);
+  assert.equal(packets(alice), before);
+  assert.equal(await boundTo(tab), ALICE.permissionId);
+  await tab.sync.sync();
+  await until('sent once asked', () => packets(alice) > before);
+});
+
+test('a preview replaced while its count hangs ends', async () => {
+  accounts();
+  const tab = await profile().tab();
+  tab.answer(alice, 'close');
+  alice.stall((r) => r.path === '/drive/v3/files');
+  const first = tab.sync.preview();
+  first.catch(() => {});
+  await until('counting', () => alice.requests.some((r) => r.path === '/drive/v3/files'));
+  await assert.rejects(tab.sync.preview(), { name: 'AbortError' });
+  assert.equal(await outcome(first), 'AbortError');
 });
