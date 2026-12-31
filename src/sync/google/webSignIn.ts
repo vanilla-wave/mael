@@ -2,8 +2,9 @@
 // https://developers.google.com/identity/oauth2/web/guides/use-token-model
 // https://developers.google.com/identity/oauth2/web/reference/js-reference
 //
-// Google's script is added to the page on the first signIn, never before, so an unconnected
-// mael makes no request to Google. The service worker leaves other origins to the network.
+// Google's script is added to the page on the first signIn or preloadGoogleSignIn, never before,
+// so an unconnected mael makes no request to Google. The service worker leaves other origins to
+// the network.
 // The access token lives in this closure only. It is lost on reload and when it expires;
 // fetch then rejects with 'auth' until the user signs in again. Only the account, its Drive
 // permission id and address, is kept in localStorage so account() needs no network.
@@ -21,7 +22,6 @@ export type GoogleOAuth2 = {
     error_callback?: (error: { type: string }) => void;
   }): { requestAccessToken(override?: { prompt?: string; login_hint?: string }): void };
   hasGrantedAllScopes(response: TokenResponse, scope: string, ...rest: string[]): boolean;
-  revoke(accessToken: string, done?: () => void): void;
 };
 export type TokenResponse = { access_token?: string; expires_in?: number | string; scope?: string; error?: string };
 
@@ -33,8 +33,8 @@ export type WebGoogleSignInOptions = {
    * inlines it at build time. Empty or missing: `available` is false.
    */
   clientId: string | undefined;
-  /** Loads Google Identity Services. Defaults to adding Google's script to the page. */
-  load?: () => Promise<GoogleOAuth2>;
+  /** Google Identity Services, at once when already loaded. Defaults to adding Google's script to the page. */
+  load?: () => GoogleOAuth2 | Promise<GoogleOAuth2>;
   /** Where the account is remembered. Defaults to localStorage. */
   storage?: KeyValueStore | null;
   fetch?: typeof fetch;
@@ -58,10 +58,14 @@ type Token = { value: string; account: string; expires: number };
 
 let loading: Promise<GoogleOAuth2> | null = null;
 
-/** Adds Google's script once per page. A failed load is forgotten so the next signIn tries again. */
-function loadGoogleScript(): Promise<GoogleOAuth2> {
+/**
+ * Adds Google's script once per page and returns the API at once when it is already there.
+ * A failed load is forgotten so the next call tries again.
+ */
+function loadGoogleScript(): GoogleOAuth2 | Promise<GoogleOAuth2> {
   const loaded = () => (globalThis as { google?: { accounts?: { oauth2?: GoogleOAuth2 } } }).google?.accounts?.oauth2;
-  if (loaded()) return Promise.resolve(loaded()!);
+  const api = loaded();
+  if (api) return api;
   loading ??= new Promise<GoogleOAuth2>((resolve, reject) => {
     const script = document.createElement('script');
     script.src = SCRIPT;
@@ -83,6 +87,16 @@ function loadGoogleScript(): Promise<GoogleOAuth2> {
     document.head.appendChild(script);
   });
   return loading;
+}
+
+/**
+ * Loads Google's sign-in script ahead of the click, for example when the user opens sync settings,
+ * so signIn opens Google's window within the click itself: a browser may block a window opened after
+ * the script arrives. This is a request to Google; call it only when `available` is true and the user
+ * is on the way to connecting. Rejects with CloudError 'offline' when the script cannot be loaded.
+ */
+export async function preloadGoogleSignIn(): Promise<void> {
+  await loadGoogleScript();
 }
 
 function isAccount(value: unknown): value is GoogleAccount {
@@ -146,16 +160,10 @@ export function webGoogleSignIn(options: WebGoogleSignInOptions): GoogleSignIn {
     }
   }
 
-  /** The token while Google still accepts it and it belongs to the account connected now, also in other tabs. */
-  function live(): Token | null {
-    if (token && (token.expires <= now() || stored()?.id !== token.account)) token = null;
-    return token;
-  }
-
-  /** The live token with enough time left that a request does not die halfway. */
+  /** The token, when it is still valid and belongs to the account connected now, also in other tabs. */
   function current(): Token | null {
-    const value = live();
-    return value && value.expires - EXPIRY_MARGIN > now() ? value : null;
+    if (token && (token.expires - EXPIRY_MARGIN <= now() || stored()?.id !== token.account)) token = null;
+    return token;
   }
 
   function settle(): typeof pending {
@@ -165,7 +173,6 @@ export function webGoogleSignIn(options: WebGoogleSignInOptions): GoogleSignIn {
   }
 
   function ensureClient(api: GoogleOAuth2) {
-    oauth2 = api;
     client ??= api.initTokenClient({
       client_id: clientId,
       scope: DRIVE_SCOPE,
@@ -184,16 +191,23 @@ export function webGoogleSignIn(options: WebGoogleSignInOptions): GoogleSignIn {
       const mine = { resolve, reject };
       pending = mine;
       const ask = (api: GoogleOAuth2) => {
+        // Kept even when this call has ended, so the next click asks within its gesture.
+        oauth2 = api;
         if (pending !== mine) return;
-        // With a hint Google skips the account chooser and asks for consent only when needed.
-        ensureClient(api).requestAccessToken(hint ? { prompt: '', login_hint: hint } : { prompt: 'select_account' });
+        try {
+          // With a hint Google skips the account chooser and asks for consent only when needed.
+          ensureClient(api).requestAccessToken(hint ? { prompt: '', login_hint: hint } : { prompt: 'select_account' });
+        } catch {
+          fail(new CloudError('other', 'Google sign-in could not start'));
+        }
       };
       const fail = (error: unknown) => {
         if (pending === mine) settle()?.reject(error);
       };
       try {
-        if (oauth2) ask(oauth2);
-        else load().then(ask, fail);
+        const ready = oauth2 ?? load();
+        if (ready instanceof Promise) ready.then(ask, fail);
+        else ask(ready);
       } catch (error) {
         fail(error);
       }
@@ -237,6 +251,11 @@ export function webGoogleSignIn(options: WebGoogleSignInOptions): GoogleSignIn {
         timer = setTimeout(() => reject(abortError()), timeout);
       });
       const stale = () => mine !== generation;
+      // The moment this call ends, by abort, timeout or answer, its request may no longer open a window.
+      const release = () => {
+        if (!stale()) settle();
+      };
+      signal?.addEventListener('abort', release);
       try {
         const requested = requestToken(stored()?.email || undefined);
         const response = await untilAborted(Promise.race([requested, expired]), signal);
@@ -256,25 +275,18 @@ export function webGoogleSignIn(options: WebGoogleSignInOptions): GoogleSignIn {
         token = { value, account: account.id, expires: issued + (Number.isFinite(lifetime) ? lifetime * 1000 : 0) };
         return account;
       } finally {
+        signal?.removeEventListener('abort', release);
         clearTimeout(timer);
-        // Aborted or timed out while Google's script loads: the window must not open afterwards.
-        if (!stale()) settle();
+        release();
       }
     },
 
     async signOut() {
       generation++;
       settle()?.reject(abortError());
-      // Only a token of the account connected now; another tab may have switched accounts.
-      const last = live();
+      // This device only: revoking would cut off the user's other devices of the same project.
       token = null;
       remember(null);
-      // Revoking needs a live token; after a reload there is none and access stays granted.
-      if (last && oauth2) {
-        try {
-          oauth2.revoke(last.value, () => {});
-        } catch {}
-      }
     },
 
     async fetch(url, init) {

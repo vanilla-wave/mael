@@ -40,9 +40,7 @@ const FAKE_GIS = `window.google = { accounts: { oauth2: {
     } };
   },
   hasGrantedAllScopes(response, ...scopes) { return scopes.every((s) => (response.scope || '').split(' ').includes(s)); },
-  revoke(token, done) {
-    fetch('https://oauth2.googleapis.com/revoke', { method: 'POST', body: new URLSearchParams({ token }) }).finally(() => done && done({ successful: true }));
-  },
+  revoke() { window.google_test.revoked = true; },
 } } };`;
 
 const CONSENT = `<!doctype html><title>Google</title><button id="allow">Allow</button><script>
@@ -106,11 +104,13 @@ async function fakeGoogle(context) {
 /** Loads the module into the page and adds a button that signs in, as a user gesture would. */
 async function mount(page) {
   await page.evaluate(async () => {
-    const { webGoogleSignIn } = await import('/__test/src/sync/google/webSignIn');
+    const { webGoogleSignIn, preloadGoogleSignIn } = await import('/__test/src/sync/google/webSignIn');
     const signIn = webGoogleSignIn({ clientId: 'test.apps.googleusercontent.com' });
     const settle = (promise) => promise.then((value) => ({ value }), (e) => ({ error: e.name, kind: e.kind, message: e.message }));
     window.google_test = {
       signIn,
+      settle,
+      preload: () => preloadGoogleSignIn(),
       account: () => signIn.account(),
       fetch: (url) => settle(signIn.fetch(url).then((r) => r.status)),
     };
@@ -187,5 +187,30 @@ test('sign in through a real popup, use the token on googleapis only, then reloa
   assert.doesNotMatch(expired.message, /ya29/);
   assert.deepEqual(google.requests.slice(before), [], 'no request to Google after reload until the user acts');
   assert.equal(context.pages().length, 1, 'no window opened by itself');
+
+  // Preloaded when the user heads for sync settings, the script lets the click ask within its gesture.
+  await page.evaluate(() => google_test.preload());
+  assert.ok(google.requests.slice(before).includes('https://accounts.google.com/gsi/client'));
+  popup = page.waitForEvent('popup');
+  const openedAtOnce = await page.evaluate(() => {
+    let opened = 0;
+    const open = window.open;
+    window.open = (...args) => (opened++, open.apply(window, args));
+    google_test.result = google_test.settle(google_test.signIn.signIn());
+    return opened;
+  });
+  assert.equal(openedAtOnce, 1);
+  const again = await popup;
+  const closedAgain = again.waitForEvent('close');
+  await again.getByRole('button', { name: 'Allow' }).click();
+  await closedAgain;
+  assert.deepEqual((await page.evaluate(() => google_test.result)).value, ACCOUNT);
+
+  // Sign-out forgets the account on this device only: no revoke, no request to Google.
+  const beforeOut = google.requests.length;
+  await page.evaluate(() => google_test.signIn.signOut());
+  assert.equal(await page.evaluate(() => google_test.revoked), undefined);
+  assert.deepEqual(google.requests.slice(beforeOut), []);
+  assert.equal(await page.evaluate(() => google_test.account()), null);
   assert.deepEqual(errors, []);
 });

@@ -29,6 +29,7 @@ class FakeGoogle implements GoogleOAuth2 {
     const granted = (response.scope ?? '').split(' ');
     return scopes.every((s) => granted.includes(s));
   }
+  /** Not used by the implementation: sign-out never revokes. Kept to prove it. */
   revoke(token: string) {
     this.revoked.push(token);
   }
@@ -321,6 +322,58 @@ test('a sign-in aborted or timed out while Google\u2019s script loads opens no w
   }
 });
 
+test('an abort right after the click opens no window, even when Google\u2019s script answers at once', async () => {
+  const env = setup();
+  const controller = new AbortController();
+  const waiting = env.signIn.signIn(controller.signal);
+  controller.abort();
+  await assert.rejects(waiting, isAbort);
+  await tick();
+  assert.equal(env.google.requests.length, 0);
+});
+
+test('after a sign-in cancelled during the script load, the next click asks within its gesture', async () => {
+  let release!: () => void;
+  const google = new FakeGoogle();
+  let loads = 0;
+  const env = setup({
+    timeout: 500,
+    load: () => {
+      loads++;
+      return new Promise<GoogleOAuth2>((resolve) => (release = () => resolve(google)));
+    },
+  });
+  const controller = new AbortController();
+  const first = env.signIn.signIn(controller.signal);
+  controller.abort();
+  await assert.rejects(first, isAbort);
+  release();
+  await tick();
+  const second = env.signIn.signIn();
+  assert.equal(google.requests.length, 1, 'asked synchronously');
+  assert.equal(loads, 1);
+  google.grant('tok-alice');
+  assert.deepEqual(await second, ALICE);
+});
+
+test('Google\u2019s script throwing while it opens the window settles the call at once', async () => {
+  const google = new FakeGoogle();
+  google.initTokenClient = () => {
+    throw new Error('bad config');
+  };
+  const env = setup({ timeout: 2000, load: async () => google });
+  await assert.rejects(env.signIn.signIn(), isKind('other'));
+});
+
+test('once Google\u2019s script is preloaded, the first click asks within its gesture', async () => {
+  const google = new FakeGoogle();
+  const env = setup({ timeout: 500, load: () => google });
+  const signing = env.signIn.signIn();
+  assert.equal(google.requests.length, 1, 'asked synchronously');
+  google.grant('tok-alice');
+  assert.deepEqual(await signing, ALICE);
+});
+
 test('two sign-ins at once: the newer one wins, the older one aborts', async () => {
   const env = setup({ timeout: 1000 });
   const first = env.signIn.signIn();
@@ -371,11 +424,13 @@ test('signing out while a sign-in waits on Drive leaves nothing connected', asyn
   await assert.rejects(env.signIn.fetch('https://www.googleapis.com/drive/v3/files'), isKind('auth'));
 });
 
-test('signing out forgets the account, revokes the live token and cancels a pending sign-in', async () => {
+test('signing out forgets the account on this device only, never revokes, and cancels a pending sign-in', async () => {
   const env = setup();
   await connect(env);
+  const sent = env.sent.length;
   await env.signIn.signOut();
-  assert.deepEqual(env.google.revoked, ['tok-alice']);
+  assert.deepEqual(env.google.revoked, [], 'revoking would cut off the user\u2019s other devices');
+  assert.equal(env.sent.length, sent);
   assert.equal(await env.signIn.account(), null);
   assert.equal(env.storage.map.size, 0);
   await assert.rejects(env.signIn.fetch('https://www.googleapis.com/drive/v3/files'), isKind('auth'));
@@ -387,21 +442,6 @@ test('signing out forgets the account, revokes the live token and cancels a pend
   env.google.grant('tok-alice');
   await tick();
   assert.equal(await env.signIn.account(), null);
-});
-
-test('signing out revokes a token too close to expiry for requests, but never another tab\u2019s old account', async () => {
-  const env = setup();
-  await connect(env);
-  env.advance(3599_000 - 30_000);
-  await assert.rejects(env.signIn.fetch('https://www.googleapis.com/drive/v3/files'), isKind('auth'));
-  await env.signIn.signOut();
-  assert.deepEqual(env.google.revoked, ['tok-alice']);
-
-  const other = setup();
-  await connect(other);
-  other.storage.setItem('mael:google-account', JSON.stringify(BOB));
-  await other.signIn.signOut();
-  assert.deepEqual(other.google.revoked, []);
 });
 
 test('a failed script load is reported as offline and retried on the next sign-in', async () => {

@@ -14,7 +14,10 @@ export type GoogleSignIn = {
   account(): Promise<GoogleAccount | null>;
   /** Call from a user gesture. Rejects with an AbortError when the user closes the window. */
   signIn(signal?: AbortSignal): Promise<GoogleAccount>;
-  /** Forgets the account on this device and revokes access when online. Notes and cloud files stay. */
+  /**
+   * Forgets the account and its tokens on this device only. Never revokes: Google revokes for the whole
+   * project, which would cut off the user's other devices. Notes and cloud files stay.
+   */
   signOut(): Promise<void>;
   /** Rejects with CloudError 'auth' when only the user can renew access. Never opens a window. */
   fetch: AuthorizedFetch;
