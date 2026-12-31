@@ -59,8 +59,9 @@ class FakeDrive {
 }
 
 /**
- * Play services as the local module exposes them. `choose` plays the user at the consent window;
- * a silent `token` never opens one: it answers for the named account or rejects with 'consent'.
+ * Play services as the local module exposes them: `authorize` and `token` both resolve the grant
+ * map MaelGoogleAuthModule.grant builds. `choose` plays the user at the consent window; a silent
+ * `token` never opens one: it answers for the named account or rejects with 'consent'.
  */
 class FakePlayServices implements GoogleAuthModule {
   windows = 0;
@@ -84,16 +85,21 @@ class FakePlayServices implements GoogleAuthModule {
     return token;
   }
 
+  /** What Kotlin's grant() resolves, for authorize and token alike. */
+  private grant(token: string, account: string, scopes = [DRIVE_SCOPE]) {
+    return { token, scopes, account };
+  }
+
   authorize(scope: string) {
     assert.equal(scope, DRIVE_SCOPE);
     if (this.missing) return Promise.reject(coded('unavailable'));
     this.windows++;
-    return new Promise<{ token: string; scopes: string[]; account: string | null }>((resolve, reject) => {
+    return new Promise<unknown>((resolve, reject) => {
       this.answer = (choice) => {
         if (choice === 'cancel') return reject(coded('cancelled'));
         const scopes = choice.scopes ?? [DRIVE_SCOPE];
         if (scopes.includes(DRIVE_SCOPE)) this.granted.add(choice.account.email);
-        resolve({ token: this.issue(choice.account), scopes, account: choice.account.email });
+        resolve(this.grant(this.issue(choice.account), choice.account.email, scopes));
       };
     });
   }
@@ -106,11 +112,11 @@ class FakePlayServices implements GoogleAuthModule {
     assert.equal(scope, DRIVE_SCOPE);
     if (this.missing) throw coded('unavailable');
     if (this.offline) throw coded('offline');
-    if (this.impostor) return this.issue(this.impostor);
+    if (this.impostor) return this.grant(this.issue(this.impostor), this.impostor.email);
     if (!this.granted.has(account)) throw coded('consent');
     const cached = this.cached.get(account);
-    if (cached && !this.cleared.includes(cached)) return cached;
-    return this.issue([ALICE, BOB].find((a) => a.email === account)!);
+    if (cached && !this.cleared.includes(cached)) return this.grant(cached, account);
+    return this.grant(this.issue([ALICE, BOB].find((a) => a.email === account)!), account);
   }
 
   async clearToken(token: string) {
@@ -271,6 +277,47 @@ test('a refused token is dropped and renewed once', async () => {
   assert.equal(env.drive.sent.length - before, 2);
 });
 
+test('after a restart, a cached token Drive refuses at about.get is dropped and renewed once', async () => {
+  const env = android();
+  await connect(env, ALICE);
+  const first = env.drive.tokens()[0];
+  env.drive.revoked.add(first);
+  const restarted = nativeGoogleSignIn({ native: androidGoogle(env.play), storage: env.storage, fetch: env.drive.fetch });
+  assert.equal((await restarted.fetch(FILES)).status, 200);
+  assert.deepEqual(env.play.cleared, [first]);
+  assert.notEqual(env.drive.sent.at(-1)!.authorization, 'Bearer ' + first);
+  // Every token refused: one renewal, then 'auth', and the request itself never leaves.
+  env.drive.refuseAll = true;
+  const again = nativeGoogleSignIn({ native: androidGoogle(env.play), storage: env.storage, fetch: env.drive.fetch });
+  const before = env.drive.sent.length;
+  await assert.rejects(again.fetch(FILES), isKind('auth'));
+  assert.deepEqual(env.drive.sent.slice(before).map((s) => s.url.split('?')[0]), [
+    'https://www.googleapis.com/drive/v3/about',
+    'https://www.googleapis.com/drive/v3/about',
+  ]);
+});
+
+test('a value from the Android module that is not a grant is a failure and is never sent', async () => {
+  const drive = new FakeDrive();
+  const storage = new MemoryStorage();
+  storage.setItem('mael:google-account', JSON.stringify({ ...ALICE, login: ALICE.email }));
+  const values: unknown[] = [
+    'ya29.bare-string',
+    null,
+    {},
+    { token: '', scopes: [DRIVE_SCOPE], account: null },
+    { token: 'ya29.x', scopes: DRIVE_SCOPE, account: null },
+    { token: 'ya29.x', scopes: [DRIVE_SCOPE], account: 7 },
+  ];
+  for (const value of values) {
+    const module: GoogleAuthModule = { authorize: async () => value, token: async () => value, clearToken: async () => {} };
+    const signIn = nativeGoogleSignIn({ native: androidGoogle(module), storage, fetch: drive.fetch });
+    await assert.rejects(signIn.signIn(), isKind('other'), JSON.stringify(value));
+    await assert.rejects(signIn.fetch(FILES), isKind('other'), JSON.stringify(value));
+  }
+  assert.deepEqual(drive.sent, []);
+});
+
 test('no network is offline, no Play services is a clear other', async () => {
   const env = android();
   await connect(env, ALICE);
@@ -390,11 +437,27 @@ class FakeNitro implements NitroSignIn {
   choose(choice: { account: typeof ALICE; scopes?: string[] } | 'cancel') {
     this.answer!(choice);
   }
+  restores = 0;
+  /** GIDSignIn's `_currentOptions`: a second operation replaces the first one's completion. */
+  private pending: ((value: any) => void) | null = null;
+  private occupy<T>(settle: (resolve: (value: T) => void) => void): Promise<T> {
+    return new Promise<T>((resolve) => {
+      this.pending = resolve;
+      setTimeout(() => settle((value) => {
+        const completion = this.pending;
+        this.pending = null;
+        completion?.(value);
+      }), 1);
+    });
+  }
   /** On iOS only a restore from the Keychain. */
-  signIn = async (): Promise<any> => {
-    if (!this.keychain) return { type: 'noSavedCredentialFound', data: null };
-    this.current = { email: this.keychain.account.email };
-    return this.success(this.keychain.account, this.keychain.scopes);
+  signIn = (): Promise<any> => {
+    this.restores++;
+    return this.occupy((resolve) => {
+      if (!this.keychain) return resolve({ type: 'noSavedCredentialFound', data: null });
+      this.current = { email: this.keychain.account.email };
+      resolve(this.success(this.keychain.account, this.keychain.scopes));
+    });
   };
   getCurrentUser = (): any => (this.current && this.keychain ? this.success(this.keychain.account, this.keychain.scopes).data : null);
   getTokens = async () => {
@@ -445,6 +508,20 @@ test('iOS signs in with Drive, restores the session silently after a restart and
   assert.ok(isKind('auth')(revoked));
   assert.equal(env.nitro.windows, 1);
   assert.deepEqual(leaks(env, [offline, revoked]), []);
+});
+
+// Without one queue into GoogleSignIn a lost completion never settles: the timeout turns that into a failure.
+test('iOS: requests at once after a restart restore the session once and all settle', { timeout: 2000 }, async () => {
+  const env = ios();
+  const signing = env.signIn.signIn();
+  await tick();
+  env.nitro.choose({ account: ALICE });
+  await signing;
+  env.nitro.current = null;
+  const restarted = env.make();
+  const responses = await Promise.all([restarted.fetch(FILES), restarted.fetch(FILES), restarted.fetch(FILES)]);
+  assert.deepEqual(responses.map((r) => r.status), [200, 200, 200]);
+  assert.equal(env.nitro.restores, 1);
 });
 
 test('iOS: cancel is AbortError, partial consent is auth, sign-out never revokes', async () => {

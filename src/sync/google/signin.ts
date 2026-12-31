@@ -4,7 +4,8 @@ import type { AuthorizedFetch } from '../provider';
 export type GoogleAccount = { id: string; email: string };
 
 /**
- * Access to the user's Google Drive on one platform, with the drive.file scope only.
+ * Access to the user's Google Drive on one platform. drive.file is the only Drive scope everywhere.
+ * Our code asks for no other scope; on iOS Google's library always adds the basic email and profile scopes.
  * Tokens never leave the implementation: not to callers, logs or errors.
  */
 export type GoogleSignIn = {

@@ -8,6 +8,7 @@
 // need becomes the 'consent' error instead.
 //
 // Play services keep the grant and cache the access token; this module stores nothing.
+// `authorize` and `token` both resolve the map `grant` builds; nativeSignIn.ts reads it in one place.
 // Errors carry a fixed code and message, never Google's text.
 package expo.modules.maelgoogleauth
 
@@ -21,18 +22,20 @@ import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import expo.modules.kotlin.Promise
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 private const val REQUEST_CODE = 41_871
 
 class MaelGoogleAuthModule : Module() {
-  /** The sign-in waiting for the consent window. */
+  /** The sign-in waiting for the consent window. Read and written on the main thread only. */
   private var pending: Promise? = null
 
   override fun definition() = ModuleDefinition {
     Name("MaelGoogleAuth")
 
+    // On the main thread, like Play services' listeners and OnActivityResult, so `pending` has one owner.
     AsyncFunction("authorize") { scope: String, promise: Promise ->
       val activity = appContext.currentActivity ?: return@AsyncFunction fail(promise, "failed")
       // A window that never answered, for example after its activity was destroyed, must not block a new tap.
@@ -59,7 +62,7 @@ class MaelGoogleAuthModule : Module() {
           }
           .addOnFailureListener { if (pending === promise) fail(promise, codeOf(it)) }
       }
-    }
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("token") { scope: String, account: String, promise: Promise ->
       val context = appContext.reactContext?.applicationContext ?: return@AsyncFunction fail(promise, "failed")
