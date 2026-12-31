@@ -16,7 +16,6 @@ const http = require('node:http');
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const REVOKE_URL = 'https://oauth2.googleapis.com/revoke';
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const ABOUT_URL = 'https://www.googleapis.com/drive/v3/about?fields=user(permissionId%2CemailAddress)';
 
@@ -356,12 +355,16 @@ function googleAuth(options) {
     return loaded;
   }
 
-  /** Writes go one after another, so the last state wins on disk. */
+  /**
+   * Writes go one after another, so the last state wins on disk. Rejects when the disk does;
+   * a failed save only means the account lasts for this session, so most callers ignore it.
+   */
   function persist(value) {
     const text = value && JSON.stringify({ version: 1, account: value.account, refreshToken: value.refreshToken });
     saving = saving.catch(() => {}).then(() => (text ? store.write(text) : store.remove()));
-    return saving.catch(() => {});
+    return saving;
   }
+  const ignore = () => {};
 
   /** POSTs a form to Google's OAuth endpoints. Network trouble is 'offline'. */
   async function post(url, fields, signal) {
@@ -392,14 +395,6 @@ function googleAuth(options) {
     return new Failure('other', `Google sign-in answered ${response.status} (${errorCode(body.error)})`);
   }
 
-  function revoke(token) {
-    if (!token) return Promise.resolve();
-    return post(REVOKE_URL, { token }).then(
-      () => {},
-      () => {},
-    );
-  }
-
   async function refresh(current) {
     const { response, body } = await post(TOKEN_URL, {
       client_id: client.clientId,
@@ -413,7 +408,7 @@ function googleAuth(options) {
         if (session === current) {
           current.refreshToken = null;
           current.access = null;
-          await persist(current);
+          await persist(current).catch(ignore);
         }
         throw new Failure('auth', 'Google access expired or was revoked');
       }
@@ -425,7 +420,7 @@ function googleAuth(options) {
       current.access = access;
       if (typeof body.refresh_token === 'string' && body.refresh_token && body.refresh_token !== current.refreshToken) {
         current.refreshToken = body.refresh_token;
-        await persist(current);
+        await persist(current).catch(ignore);
       }
     }
     return access.token;
@@ -524,12 +519,10 @@ function googleAuth(options) {
         access: { token: body.access_token, expires: now() + Math.max(0, Number(body.expires_in) || 0) * 1000 },
         refreshing: null,
       };
-      await persist(session);
+      await persist(session).catch(ignore);
       return account;
     } catch (error) {
-      // Tokens of an attempt that did not finish are only dropped. Revoking them would end
-      // the grant for the whole project, so every other device of this account too:
-      // https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke
+      // Tokens of an attempt that did not finish are only dropped, never revoked: see signOut.
       if (error instanceof Failure && error.kind !== 'abort') throw error;
       throwIfAborted(stop);
       throw error instanceof Failure ? error : new Failure('other', 'Google sign-in failed');
@@ -539,14 +532,19 @@ function googleAuth(options) {
     }
   }
 
+  /**
+   * Forgets the account here, never revoking: Google revokes for the whole project, which
+   * would cut off the user's other devices too.
+   * https://developers.google.com/identity/protocols/oauth2/native-app#tokenrevoke
+   * If the saved account cannot be deleted its refresh token is still on disk, so this rejects.
+   */
   async function signOut() {
     await load();
     pending?.abort();
-    const old = session;
     session = null;
-    await persist(null);
-    // Revoking the refresh token also ends its access tokens. Offline it simply fails.
-    if (old && client) await revoke(old.refreshToken || old.access?.token);
+    await persist(null).catch(() => {
+      throw new Failure('other', 'Could not forget the Google account on this device');
+    });
   }
 
   /** Sends one checked request to Drive with the user's token, without following redirects. */

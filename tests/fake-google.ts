@@ -21,7 +21,6 @@ export class FakeGoogle {
   refreshTokens = new Set<string>();
   /** Every access and refresh token ever issued. */
   issued: string[] = [];
-  revoked: string[] = [];
   /** Lifetime of new access tokens, in seconds. */
   expiresIn = 3599;
   /** Holds refresh answers until it resolves. */
@@ -87,14 +86,6 @@ export class FakeGoogle {
 
   private async route(path: string, form: URLSearchParams): Promise<Reply> {
     const invalid = (error: string, status = 400): Reply => ({ status, body: { error, error_description: 'Bad Request' } });
-    if (path === '/revoke') {
-      // Revocation ends the grant for the whole project: every client, every device.
-      const token = form.get('token') ?? '';
-      if (!this.refreshTokens.has(token)) return invalid('invalid_token');
-      this.refreshTokens.clear();
-      this.revoked.push(token);
-      return { status: 200, body: {} };
-    }
     if (path !== '/token') return { status: 404, body: {} };
     if (form.get('client_id') !== CLIENT.clientId || form.get('client_secret') !== CLIENT.clientSecret) {
       return invalid('invalid_client', 401);

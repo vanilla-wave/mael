@@ -2,7 +2,7 @@
 // through the renderer adapter over a stand-in for IPC that clones every message, against
 // fake Google OAuth and Drive servers.
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
@@ -433,15 +433,12 @@ test('a Drive scope left unticked is not a connection', () =>
     assert.ok(!existsSync(app.file));
   }));
 
-test('a sign-in that fails after consent revokes nothing, so other devices stay connected', () =>
+test('a sign-in that fails after consent keeps the earlier connection', () =>
   withApp(async (app) => {
     const account = await app.signIn.signIn();
     app.drive.fail((r) => r.path === '/drive/v3/about', { status: 503, body: {} });
     await assert.rejects(app.signIn.signIn(), isKind('rate'));
-    await tick(50);
-    assert.deepEqual(app.oauth.revoked, [], 'revoking would end the grant on every device');
-    assert.equal(app.oauth.refreshTokens.size, 2);
-    assert.deepEqual(await app.signIn.account(), account, 'the earlier connection here stays too');
+    assert.deepEqual(await app.signIn.account(), account);
     assert.equal((await app.signIn.fetch(`${DRIVE}/about?fields=user`)).status, 200);
   }));
 
@@ -553,10 +550,7 @@ test('a request waiting on a refresh does not go out after sign-out', () =>
     app.oauth.hold = new Promise((resolve) => (release = resolve));
     const waiting = app.signIn.fetch(`${DRIVE}/about?fields=user`);
     await tick(50);
-    // Offline, so the revoke cannot reach Google while the refresh is already there.
-    app.offline = true;
     await app.signIn.signOut();
-    app.offline = false;
     release();
     await assert.rejects(waiting, isKind('auth'));
     assert.equal(app.drive.requests.filter((r) => r.path === '/drive/v3/about').length, 1, 'only the sign-in asked Drive');
@@ -606,24 +600,33 @@ test('a revoked refresh token gives auth and keeps the account; trouble at Googl
     await assert.rejects(app.signIn.fetch(`${DRIVE}/files`), isKind('auth'));
   }));
 
-test('sign-out forgets the account here and revokes access; offline it still forgets', async () => {
-  await withApp(async (app) => {
+test('sign-out forgets the account on this device only, without asking Google', () =>
+  withApp(async (app) => {
     await app.signIn.signIn();
-    const [refresh] = app.oauth.refreshTokens;
+    const provider = googleDriveProvider({ fetch: app.signIn.fetch });
+    await provider.create('a', bytes('1'));
+    const calls = app.calls.length;
+    const files = app.drive.files.size;
     await app.signIn.signOut();
     assert.equal(await app.signIn.account(), null);
     assert.ok(!existsSync(app.file));
-    assert.deepEqual(app.oauth.revoked, [refresh]);
-    assert.equal(app.drive.files.size, 0, 'cloud files stay as they were');
-  });
-  await withApp(async (app) => {
-    await app.signIn.signIn();
-    app.offline = true;
-    await app.signIn.signOut();
+    assert.equal(app.calls.length, calls, 'nothing revoked: that would cut off every other device');
+    assert.equal(app.drive.files.size, files, 'cloud files stay');
+    app.launch();
     assert.equal(await app.signIn.account(), null);
-    assert.ok(!existsSync(app.file));
-  });
-});
+  }));
+
+test('sign-out rejects when the saved account cannot be deleted', () =>
+  withApp(async (app) => {
+    await app.signIn.signIn();
+    // Something in the way that rm without recursion cannot remove, even as root.
+    rmSync(app.file);
+    mkdirSync(app.file);
+    writeFileSync(join(app.file, 'x'), '');
+    await assert.rejects(app.signIn.signOut(), isKind('other'));
+    assert.equal(await app.signIn.account(), null, 'not used for the rest of the session either');
+    rmSync(app.file, { recursive: true });
+  }));
 
 test('a build without a client id is unavailable and changes nothing', () =>
   withApp(async (app) => {
