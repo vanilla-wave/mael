@@ -3798,3 +3798,75 @@ test('a full listing that is due reads the feed first: a removal reported there 
   await hours(d);
   assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2']);
 });
+
+test('a device that joins and owes reads the newest snapshot of every maker before it pays, as a device here would', async () => {
+  const c = cloud();
+  const [x, y] = [Replica.create('X'), Replica.create('Y')];
+  for (const n of ['x1', 'x2', 'x3']) made(x, n);
+  for (const n of ['y1', 'y2', 'y3', 'y4']) made(y, n);
+  // Both makers are gone, their packets too: the newest snapshot is Y's.
+  await putSnapshot(c, x, 's');
+  await putSnapshot(c, y, 's');
+  const n = await newcomer(c);
+  await hours(n);
+  assert.deepEqual(namesOf(n), ['x1', 'x2', 'x3', 'y1', 'y2', 'y3', 'y4']);
+  const m = await newcomer(c);
+  assert.deepEqual(namesOf(m), namesOf(n));
+});
+
+test('a clean full listing reads the newest snapshot once when it holds more than this device has applied', async () => {
+  const c = cloud();
+  const k = Replica.create('K');
+  await putPacket(c, made(k, 'k1'));
+  const a = await newcomer(c);
+  // The listing it joined from is checked an hour later; the snapshot comes after that.
+  await hours(a, 2);
+  const x = Replica.create('X');
+  for (const n of ['x1', 'x2', 'x3']) made(x, n);
+  await putSnapshot(c, x, 's');
+  await hours(a, 2);
+  assert.deepEqual(namesOf(a), ['k1'], 'no full listing since: the known limit');
+  // Something else is deleted: the full listing that brings shows a snapshot larger than this device.
+  const other = await c.inner.create('unrelated.json', bytes('{}'));
+  await a.engine.sync();
+  await c.inner.remove(other.id);
+  await hours(a, 2);
+  assert.deepEqual(namesOf(a), ['k1', 'x1', 'x2', 'x3']);
+  const reads = c.calls.filter((q) => q.op === 'read').length;
+  await hours(a, 6);
+  assert.equal(c.calls.filter((q) => q.op === 'read').length, reads, 'read once');
+});
+
+test('a device that joined checks its listing once more an hour later: a file search still listed then counts as gone', async () => {
+  const inner = memoryProvider({ pageSize: 50 });
+  let ghosts: CloudFile[] = [];
+  const c = cloud({ ...inner, changes: async (cursor, signal) => {
+    const page = await inner.changes(cursor, signal);
+    return cursor === null ? { ...page, files: [...page.files, ...ghosts] } : page;
+  } });
+  const x = Replica.create('X');
+  const x1 = made(x, 'x1');
+  const file = await putPacket(c, x1);
+  await putSnapshot(c, x, 's');
+  // The packet is deleted just before a device joins, and search still lists it.
+  ghosts = [{ id: file.id, name: `p.X.1.json`, size: 1 }];
+  await inner.remove(file.id);
+  const a = await newcomer(c);
+  ghosts = [];
+  await hours(a, 2);
+  assert.equal(await snapshotsIn(c), 1, 'it holds x1, which only an ordinary snapshot of a gone device has: it pays');
+  await c.inner.remove((await c.files()).find((f) => f.name.startsWith('s.'))!.id);
+  assert.deepEqual(namesOf(await newcomer(c)), ['x1']);
+});
+
+test('the newest snapshot, read because it holds more than this device, is read again when the read fails once', async () => {
+  const c = cloud();
+  const d = await newcomer(c);
+  const x = Replica.create('X');
+  made(x, 'one');
+  await putSnapshot(c, x, 's');
+  c.fault((call) => (call.op === 'read' ? new CloudError('other', 'Refused once') : undefined));
+  await hours(d);
+  assert.deepEqual(namesOf(d), ['one']);
+  assert.equal(d.engine.status().state, 'synced');
+});
