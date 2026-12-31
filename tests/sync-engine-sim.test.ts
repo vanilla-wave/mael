@@ -60,10 +60,26 @@ function webLocks() {
 type Tab = { engine: SyncEngine; notBefore: number; killAt: number; dead: boolean; calls: number };
 type Device = {
   backend: ReturnType<typeof memoryBackend>; store: Store; tabs: Tab[]; locks: LockManager | null; clock: Record<string, number>; id: string;
+  /** Its cloud never takes a snapshot. */
+  refusesSnapshots: boolean;
 };
 
 async function simulate(seed: number, steps: number) {
   const rnd = random(seed);
+  // Device ids and note ids from the seed too, so a seed replays the same run.
+  const ids = random(seed ^ 0x5bd1e995);
+  const hex = () => Math.floor(ids() * 2 ** 32).toString(16).padStart(8, '0');
+  const uuid = () => `${hex()}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex()}${hex().slice(0, 4)}`;
+  const original = globalThis.crypto.randomUUID;
+  Object.defineProperty(globalThis.crypto, 'randomUUID', { value: uuid, configurable: true, writable: true });
+  try {
+    await run(seed, steps, rnd);
+  } finally {
+    Object.defineProperty(globalThis.crypto, 'randomUUID', { value: original, configurable: true, writable: true });
+  }
+}
+
+async function run(seed: number, steps: number, rnd: () => number) {
   const pick = <T>(list: T[]) => list[Math.floor(rnd() * list.length)];
   const clock = { now: 1e12 };
   const timers = new Map<object, { run: () => void; at: number }>();
@@ -85,8 +101,12 @@ async function simulate(seed: number, steps: number) {
   let label = 'connect';
   let flaky = 0;
   let reads = 0;
+  /** Files whose reads fail with an error about that file only, until the end. */
+  const unreadable = new Set<string>();
+  /** The next full listing misses a file while another is deleted. */
+  let racy = false;
 
-  function providerFor(tab: Tab): CloudProvider {
+  function providerFor(tab: Tab, refusesSnapshots: boolean): CloudProvider {
     async function call<T>(op: string, run: () => Promise<T>): Promise<T> {
       if (tab.dead) return new Promise<T>(() => {});
       tab.calls++;
@@ -109,7 +129,9 @@ async function simulate(seed: number, steps: number) {
           if (after) tab.notBefore = Math.max(tab.notBefore, clock.now + after * 1000);
           throw new CloudError('rate', 'Slow down', after || undefined);
         }
-        if (r < 0.13) await new Promise<void>((resolve) => late.push(resolve));
+        if (r < 0.095) throw new CloudError('auth', 'Expired');
+        if (r < 0.1) throw new CloudError('full', 'Full');
+        if (r < 0.14) await new Promise<void>((resolve) => late.push(resolve));
         if (tab.dead) return new Promise<T>(() => {});
       }
       return run();
@@ -120,13 +142,21 @@ async function simulate(seed: number, steps: number) {
         const page = await inner.changes(cursor, signal);
         // A new listing hands out cursors that work, even one that looks like an expired one.
         if (cursor === null || cursor.startsWith('["list"')) expired.delete(page.cursor);
+        const packets = page.files.filter((f) => f.name.startsWith('p.'));
+        if (racy && cursor === null && packets.length) {
+          racy = false;
+          const missed = pick(packets).id;
+          return { ...page, files: page.files.filter((f) => f.id !== missed), removed: ['ghost'] };
+        }
         return page;
       }),
       read: (id, signal) => call('read', async () => {
         if (missingOnce.delete(id)) throw new CloudError('missing', 'Not found');
+        if (faults && unreadable.has(id)) throw new CloudError('other', 'Forbidden for this file');
         return inner.read(id, signal);
       }),
       create: (name, data, signal) => call('create', async () => {
+        if (refusesSnapshots && name.startsWith('s.')) throw new CloudError('other', 'Too large');
         const file = await inner.create(name, data, signal);
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
         return file;
@@ -135,7 +165,8 @@ async function simulate(seed: number, steps: number) {
     };
   }
 
-  function backendFor(tab: Tab, backend: SyncBackend): SyncBackend {
+  function backendFor(tab: Tab, d: Device): SyncBackend {
+    const backend = d.backend;
     const wrap = <A extends unknown[], R>(fn: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
       if (tab.dead) return new Promise<R>(() => {});
       if (tab.killAt > 0 && --tab.killAt === 0) {
@@ -145,13 +176,25 @@ async function simulate(seed: number, steps: number) {
       }
       return fn(...args);
     };
-    return { ...backend, readSync: wrap(backend.readSync), commitSync: wrap(backend.commitSync) };
+    // Typing lands between a read and its commit.
+    const commitSync: SyncBackend['commitSync'] = async (commit) => {
+      if (faults && rnd() < 0.08) {
+        const ids = Object.keys(d.store.getSnapshot().notes);
+        d.store.update(pick(ids), { title: 'набрано ' + Math.floor(rnd() * 100) });
+        await d.store.flush();
+        for (const t of d.tabs) if (!t.dead) t.engine.edited();
+      }
+      await backend.commitSync(commit);
+      // Storage tells the device's other tabs of a write: the wiring PR does that for the app.
+      for (const t of d.tabs) if (t !== tab && !t.dead) t.engine.edited();
+    };
+    return { ...backend, readSync: wrap(backend.readSync), commitSync: wrap(commitSync) };
   }
 
   function tabFor(d: Device): Tab {
     const tab: Tab = { engine: null as never, notBefore: 0, killAt: 0, dead: false, calls: 0 };
     tab.engine = new SyncEngine({
-      backend: backendFor(tab, d.backend), provider: providerFor(tab), account: 'google:1', locks: d.locks,
+      backend: backendFor(tab, d), provider: providerFor(tab, d.refusesSnapshots), account: 'google:1', locks: d.locks,
       random: rnd, editDelay: EDIT, interval: INTERVAL, snapshotEvery: 5, now: () => clock.now,
       setTimer: (run, ms) => {
         const t = {};
@@ -163,16 +206,16 @@ async function simulate(seed: number, steps: number) {
     return tab;
   }
 
-  async function makeDevice(tabs: number): Promise<Device> {
+  async function makeDevice(tabs: number, refusesSnapshots = false): Promise<Device> {
     const backend = memoryBackend();
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
-    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks() : null, clock: {}, id: '' };
+    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks() : null, clock: {}, id: '', refusesSnapshots };
     for (let i = 0; i < tabs; i++) d.tabs.push(tabFor(d));
     return d;
   }
 
-  const devices = [await makeDevice(1), await makeDevice(2), await makeDevice(1)];
+  const devices = [await makeDevice(1), await makeDevice(2), await makeDevice(1, true)];
   const stateOf = (d: Device) => {
     const raw = d.backend.data.records.get('state');
     return raw ? (JSON.parse(raw) as { device: string; clock: Record<string, number>; waiting: unknown[]; files: object }) : null;
@@ -197,6 +240,17 @@ async function simulate(seed: number, steps: number) {
         d.clock = { ...state.clock };
       } else d.clock = {};
       const tab = holder(d);
+      // The count matches storage whenever no exchange runs, also right after an error or a stop:
+      // pending pages plus packets whose upload this engine has not seen confirmed. Edits since the
+      // last read count as one: never zero, never more than storage holds.
+      const only = d.tabs.length === 1 ? d.tabs[0] : null;
+      if (only && !only.dead && !only.engine['running'] && only.engine['facts']?.bound === 'this') {
+        const sent = only.engine['sent'] as Set<string>;
+        const expected = d.backend.data.pending.size + [...d.backend.data.records.keys()].filter((k) => k.startsWith('out:') && !sent.has(k)).length;
+        const shown = only.engine.status().unsent;
+        const ok = only.engine['dirty'] ? shown > 0 && shown <= expected + 1 : shown === expected;
+        if (!ok) problems.push(`${when}: unsent ${shown}, storage ${expected}`);
+      }
       if (!tab || tab.engine.status().state !== 'synced') continue;
       const names = new Map([...cloud.values()].map((f) => [f.name + '\n' + f.text, true]));
       const out = [...d.backend.data.records].filter(([key]) => key.startsWith('out:'));
@@ -205,7 +259,7 @@ async function simulate(seed: number, steps: number) {
         return !names.has(`p.${dev}.${seq}.json\n${text}`);
       });
       if (d.backend.data.pending.size) problems.push(`${when}: synced with ${d.backend.data.pending.size} pending`);
-      if (unsent.length) problems.push(`${when}: synced with ${unsent.length} packets not in the cloud`);
+      if (unsent.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unsent.length} packets not in the cloud`);
       if (state && (state.waiting.length || Object.keys(state.files).length)) {
         problems.push(`${when}: synced with packets missing or unread`);
       }
@@ -242,8 +296,9 @@ async function simulate(seed: number, steps: number) {
       bg(tab.engine.sync());
       if (rnd() < 0.3) bg(tab.engine.sync());
     } else if (roll < 0.58) {
-      what = 'wake';
-      tab.engine.wake();
+      what = rnd() < 0.7 ? 'wake' : 'preview';
+      if (what === 'wake') tab.engine.wake();
+      else bg(tab.engine.preview());
     } else if (roll < 0.63) {
       what = 'release';
       late.splice(0).forEach((release) => release());
@@ -294,9 +349,16 @@ async function simulate(seed: number, steps: number) {
         const file = await inner.create(f.name, f.data);
         cloud.set(file.id, { name: f.name, text: new TextDecoder().decode(f.data) });
       }
-    } else {
+    } else if (roll < 0.96) {
       what = 'flaky reads';
       flaky = flaky ? 0 : 7;
+    } else if (roll < 0.98) {
+      what = 'unreadable file';
+      const ids = [...cloud.keys()].filter((id) => cloud.get(id)!.name.startsWith('p.'));
+      if (ids.length) unreadable.add(pick(ids));
+    } else {
+      what = 'racy listing';
+      racy = true;
     }
     // A killed tab is gone, its lock too: the app starts again on the same storage.
     for (const dev of devices) {
@@ -314,6 +376,7 @@ async function simulate(seed: number, steps: number) {
 
   // The end: faults off, files back, a flaky read left on; everyone catches up.
   faults = false;
+  racy = false;
   flaky = 13;
   for (const [, f] of gone) {
     const file = await inner.create(f.name, f.data);
@@ -347,6 +410,8 @@ async function simulate(seed: number, steps: number) {
     fire();
     await ticks();
     for (const d of devices) {
+      // Signed in again: a halted tab asks for the lock again.
+      for (const t of live(d)) if (t.engine.status().state === 'signin') await Promise.race([t.engine.sync(), ticks(400)]);
       const tab = holder(d);
       if (tab) await Promise.race([tab.engine.sync(), ticks(400)]);
     }
@@ -368,10 +433,22 @@ async function simulate(seed: number, steps: number) {
     assert.equal(notes(d), notes(devices[0]), `seed ${seed}: devices hold the same notes`);
     assert.equal(d.backend.data.pending.size, 0, `seed ${seed}: nothing pending`);
     assert.ok(![...d.backend.data.records.keys()].some((k) => k.startsWith('out:')), `seed ${seed}: everything uploaded`);
-    for (const [dev, seq] of Object.entries(top)) assert.ok((stateOf(d)!.clock[dev] ?? 0) >= seq, `seed ${seed}: ${dev}.${seq} applied everywhere`);
+    for (const [dev, seq] of Object.entries(top)) {
+      assert.ok((stateOf(d)!.clock[dev] ?? 0) >= seq, `seed ${seed}: ${dev}.${seq} applied everywhere`);
+    }
   }
-  // Idle: nothing before the interval, then one change check per device.
+  // Idle: nothing before the interval, then one change check per device. First an hour goes by, so
+  // a snapshot held back after a failure (housekeeping, at most once an hour) is written.
   flaky = 0;
+  clock.now += 3600_000;
+  for (let i = 0; i < 2; i++) {
+    fire();
+    await ticks();
+    for (const d of devices) {
+      const tab = holder(d);
+      if (tab) await Promise.race([tab.engine.sync(), ticks(400)]);
+    }
+  }
   for (const d of devices) for (const t of d.tabs) t.calls = 0;
   clock.now += INTERVAL / 2;
   fire();

@@ -600,10 +600,14 @@ test('a lost packet file is a sync problem: listings start over at growing inter
     else assert.deepEqual(c.calls.map((x) => x.op), ['changes']);
   }
   assert.deepEqual(starts, [0, 2, 6], 'after 5, 10, 20 seconds');
-  // The same packet comes back (a device still has it): the hole heals.
+  // The same packet comes back (a device still has it): the hole heals, and the next full listing
+  // that finds nothing missing ends the suspicion.
   await c.inner.create(lost.name, bytes(lost.text));
   await b.engine.sync();
   assert.equal(noteOf(b, 'weekly')?.title, 'три');
+  assert.equal(b.engine.status().state, 'working');
+  clock.now += 40_000;
+  await b.engine.sync();
   assert.equal(b.engine.status().state, 'synced');
 });
 
@@ -800,6 +804,8 @@ test('the fake Drive: duplicates after lost uploads, 429 with Retry-After, expir
     });
     await b.engine.sync();
     assert.ok(b.timers.at(-1)! >= 30_000);
+    // The wait is the cloud's: every engine on this provider keeps it.
+    clock.now += 31_000;
     drive.fail((r) => r.path === '/drive/v3/changes', {
       status: 401, body: { error: { errors: [{ reason: 'authError' }], code: 401, message: 'Invalid Credentials' } },
     });
@@ -1009,6 +1015,9 @@ test('damage is what storage lists: a broken file the person deletes is no longe
   assert.deepEqual([b.engine.status().state, b.engine.status().file], ['damaged', 'p.Stranger.1.json']);
   await c.inner.remove(broken.id);
   await b.engine.sync();
+  assert.equal(b.engine.status().state, 'working', 'gone from the listing; a full listing still owed');
+  clock.now += 5000;
+  await b.engine.sync();
   assert.equal(b.engine.status().state, 'synced');
 });
 
@@ -1153,6 +1162,372 @@ function random(seed: number) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+test("the cloud's wait holds for every request: connect, preview, and after an error nobody handled", async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  // A read refused while joining: connect() goes on with what it got, and asks nothing before the wait ends.
+  await edit(a, (s) => s.update('weekly', { title: 'Подождёт' }));
+  await a.engine.sync();
+  const b = await device(c);
+  b.engine = engineFor(b.backend, { ...c.provider, read: () => Promise.reject(new CloudError('rate', 'Slow down', 120)) }, {}, b.timers);
+  await b.engine.connect();
+  const seen = c.calls.length;
+  clock.now += 3000;
+  fire();
+  await tick();
+  await b.engine.sync();
+  assert.equal(c.calls.length, seen, 'nothing before retryAfter');
+  // preview() and connect() keep it too.
+  const d = await device(c);
+  c.fault((x) => (x.op === 'changes' ? new CloudError('rate', 'Slow down', 60) : undefined));
+  await assert.rejects(d.engine.preview());
+  c.calls.length = 0;
+  await assert.rejects(d.engine.connect());
+  await assert.rejects(d.engine.preview());
+  assert.deepEqual(c.calls, []);
+  clock.now += 61_000;
+  await d.engine.connect();
+  assert.ok(d.backend.data.records.has('state'));
+});
+
+test('an exchange that fails after storing shows what storage holds', async () => {
+  const c = cloud();
+  const [a, b, x] = [await device(c), await device(c), await device(c)];
+  for (const d of [a, b, x]) await d.engine.connect();
+  await settle(c, [a, b, x]);
+  await edit(a, (s) => s.update('weekly', { title: 'Первый' }));
+  await edit(b, (s) => s.update('weekly', { title: 'Второй' }));
+  // Both list before either uploads: neither sees the other's yet.
+  await Promise.all([a.engine.sync(), b.engine.sync()]);
+  // x makes a conflict copy on arrival and cannot upload it.
+  c.fault((call) => (call.op === 'create' ? new CloudError('auth', 'Expired') : undefined));
+  await x.engine.sync();
+  const out = [...x.backend.data.records.keys()].filter((k) => k.startsWith('out:')).length;
+  assert.ok(out > 0);
+  assert.deepEqual([x.engine.status().state, x.engine.status().unsent], ['signin', out]);
+  // Stopped during the upload: the same.
+  await x.engine.sync();
+  let release = () => {};
+  await edit(x, (s) => s.update('travel', { title: 'Остановлено' }));
+  c.fault((call) => (call.op === 'create' ? new Promise<void>((r) => (release = r)) : undefined));
+  const syncing = x.engine.sync();
+  for (let i = 0; i < 6; i++) await tick();
+  x.engine.stop();
+  release();
+  await syncing;
+  assert.ok(x.engine.status().unsent > 0);
+  assert.notEqual(x.engine.status().state, 'synced');
+});
+
+test('a full listing that may have missed a file is owed until one finds nothing missing', async () => {
+  const c = cloud();
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await settle(c, [a, b]);
+  await edit(a, (s) => s.update('weekly', { title: 'Пропущенное' }));
+  await a.engine.sync();
+  const hidden = (await c.files()).find((f) => f.text.includes('Пропущенное'))!.id;
+  // b's cursor expires; its listing misses that file while another is deleted.
+  let once = true;
+  b.engine = engineFor(b.backend, {
+    ...c.provider,
+    changes: async (cursor, signal) => {
+      if (cursor !== null && once) {
+        once = false;
+        throw new CloudError('cursor', 'Expired');
+      }
+      const page = await c.provider.changes(cursor, signal);
+      return cursor === null ? { ...page, files: page.files.filter((f) => f.id !== hidden), removed: ['gone'] } : page;
+    },
+  }, {}, b.timers);
+  b.engine.start();
+  await b.engine.sync();
+  clock.now += 3000;
+  await b.engine.sync();
+  assert.notEqual(b.engine.status().state, 'synced', 'an incremental pass does not end it');
+  clock.now += 3000;
+  b.engine.stop();
+  b.engine = engineFor(b.backend, c.provider, {}, b.timers);
+  b.engine.start();
+  await b.engine.sync();
+  assert.equal(noteOf(b, 'weekly')?.title, 'Пропущенное');
+  assert.equal(b.engine.status().state, 'synced');
+});
+
+test('catching up reads in order of number, whatever order the cloud lists in', async () => {
+  const c = cloud(memoryProvider({ pageSize: 500 }));
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await settle(c, [a, b]);
+  for (let i = 0; i < 120; i++) {
+    await edit(a, (s) => s.update('weekly', { title: 'Правка ' + i }));
+    await a.engine.sync();
+  }
+  b.engine = engineFor(b.backend, {
+    ...c.provider,
+    changes: async (cursor, signal) => {
+      const page = await c.provider.changes(cursor, signal);
+      return { ...page, files: [...page.files].reverse() };
+    },
+  }, {}, b.timers);
+  b.engine.start();
+  await b.engine.sync();
+  const state = JSON.parse(b.backend.data.records.get('state')!) as { waiting: unknown[] };
+  assert.equal(state.waiting.length, 0, 'each batch applies at once');
+  assert.equal(noteOf(b, 'weekly')?.title, 'Правка 49');
+});
+
+test('one file that cannot be read stops nothing else', async () => {
+  const c = cloud();
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await settle(c, [a, b]);
+  await edit(a, (s) => s.update('weekly', { title: 'Не прочесть' }));
+  await a.engine.sync();
+  await edit(a, (s) => s.update('travel', { title: 'Прочесть' }));
+  await a.engine.sync();
+  const bad = (await c.files()).find((f) => f.text.includes('Не прочесть'))!;
+  b.engine = engineFor(b.backend, { ...c.provider, read: (id, signal) => (id === bad.id ? Promise.reject(new CloudError('other', '403 for this file')) : c.provider.read(id, signal)) }, {}, b.timers);
+  b.engine.start();
+  await edit(b, (s) => s.update('japan', { title: 'Своё' }));
+  b.timers.length = 0;
+  await b.engine.sync();
+  assert.deepEqual([b.engine.status().state, b.engine.status().file], ['damaged', bad.name]);
+  assert.ok((await c.files()).some((f) => f.text.includes('Своё')), 'its own edits go out');
+  assert.ok(!b.timers.some((ms) => ms < EDIT && ms > 0), 'no backoff');
+});
+
+test('a snapshot that cannot be written is housekeeping: no backoff, tried again an hour later', async () => {
+  const c = cloud();
+  let tries = 0;
+  const refusing: CloudProvider = { ...c.provider, create: (name, data, signal) => (name.startsWith('s.') ? (tries++, Promise.reject(new CloudError('other', 'Too large'))) : c.provider.create(name, data, signal)) };
+  const a = await device(c, { snapshotEvery: 2 });
+  a.engine = engineFor(a.backend, refusing, { snapshotEvery: 2 }, a.timers);
+  await a.engine.connect();
+  for (let i = 0; i < 4; i++) {
+    await edit(a, (s) => s.update('weekly', { title: 'Правка ' + i }));
+    await a.engine.sync();
+    assert.equal(a.engine.status().state, 'synced');
+    assert.equal(a.timers.at(-1), INTERVAL, 'the next exchange at the usual time');
+  }
+  assert.equal(tries, 1);
+  clock.now += 3600_000;
+  await edit(a, (s) => s.update('weekly', { title: 'Через час' }));
+  await a.engine.sync();
+  assert.equal(tries, 2);
+});
+
+test('joining from a listing that may have missed a file lists again', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  await edit(a, (s) => s.update('weekly', { title: 'Пропущенное при входе' }));
+  await a.engine.sync();
+  const hidden = (await c.files()).find((f) => f.text.includes('Пропущенное при входе'))!.id;
+  let racy = true;
+  const b = await device(c);
+  b.engine = engineFor(b.backend, {
+    ...c.provider,
+    changes: async (cursor, signal) => {
+      const page = await c.provider.changes(cursor, signal);
+      return racy && cursor === null ? { ...page, files: page.files.filter((f) => f.id !== hidden), removed: ['gone'] } : page;
+    },
+  }, {}, b.timers);
+  await b.engine.connect();
+  racy = false;
+  assert.notEqual(b.engine.status().state, 'synced');
+  clock.now += 5000;
+  await b.engine.sync();
+  assert.equal(noteOf(b, 'weekly')?.title, 'Пропущенное при входе');
+});
+
+test('a new copy of a name that gave no packet is read at once', async () => {
+  const c = cloud();
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await settle(c, [a, b]);
+  await edit(a, (s) => s.update('weekly', { title: 'Вторая копия' }));
+  await a.engine.sync();
+  const file = (await c.files()).find((f) => f.text.includes('Вторая копия'))!;
+  c.fault((x) => (x.op === 'read' && x.name === file.name ? new CloudError('missing', 'Gone') : undefined));
+  await b.engine.sync();
+  assert.notEqual(noteOf(b, 'weekly')?.title, 'Вторая копия');
+  // a repeated its upload after a lost answer: a second file of that name.
+  await c.inner.create(file.name, bytes(file.text));
+  await b.engine.sync();
+  assert.equal(noteOf(b, 'weekly')?.title, 'Вторая копия', 'before the next full listing');
+});
+
+test('connect() removes what an interrupted disconnect left', async () => {
+  const c = cloud();
+  const a = await device(c);
+  const read = await a.backend.readSync();
+  await a.backend.commitSync({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: 'left', putRecords: [['page:old', '[]'], ['out:Old.1', '{}']] });
+  await a.engine.connect();
+  assert.ok(!a.backend.data.records.has('page:old') && !a.backend.data.records.has('out:Old.1'));
+});
+
+test('disconnect() waits for a commit of connect() or of an exchange, and connect() for a disconnect', async () => {
+  for (const during of ['connect', 'exchange'] as const) {
+    const c = cloud();
+    const a = await device(c);
+    if (during === 'exchange') {
+      await a.engine.connect();
+      await edit(a, (s) => s.update('weekly', { title: 'Во время отключения' }));
+    }
+    let release = () => {};
+    const commit = a.backend.commitSync;
+    a.backend.commitSync = async (x) => {
+      await new Promise<void>((r) => (release = r));
+      return commit(x);
+    };
+    const running = during === 'connect' ? a.engine.connect() : a.engine.sync();
+    for (let i = 0; i < 6; i++) await tick();
+    const leaving = a.engine.disconnect();
+    a.backend.commitSync = commit;
+    release();
+    await Promise.all([running, leaving]);
+    assert.equal(a.backend.data.records.size, 0, `${during}: nothing stays`);
+  }
+  // connect() right after disconnect() starts once the records are gone.
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  const first = (JSON.parse(a.backend.data.records.get('state')!) as { device: string }).device;
+  const leaving = a.engine.disconnect();
+  await a.engine.connect();
+  await leaving;
+  const state = a.backend.data.records.get('state');
+  assert.ok(state && (JSON.parse(state) as { device: string }).device !== first, 'connected again as a new device');
+});
+
+test('an engine whose storage another engine moved rebuilds before it commits', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  const id = () => (JSON.parse(a.backend.data.records.get('state')!) as { device: string }).device;
+  const own = id();
+  const twin = engineFor(a.backend, c.provider);
+  twin.start();
+  // The twin packages an edit under the shared device id; a must not take it for a restored backup.
+  await edit(a, (s) => s.update('lisbon', { title: 'Из близнеца' }));
+  await twin.sync();
+  await edit(a, (s) => s.update('places', { title: 'Сразу после' }));
+  await a.engine.sync();
+  assert.equal(id(), own, 'the same device after the other engine committed');
+  await edit(x, (s) => s.update('travel', { title: 'Издалека' }));
+  await x.engine.sync();
+  // The twin applies it; a's merge state in memory is now behind storage.
+  await twin.sync();
+  assert.equal(noteOf(a, 'travel')?.title, 'Издалека');
+  await edit(a, (s) => s.update('weekly', { title: 'Отсюда' }));
+  await a.engine.sync();
+  // The same while a's own exchange runs: the twin commits between a's pull and a's store.
+  await edit(x, (s) => s.update('japan', { title: 'Ещё издалека' }));
+  await x.engine.sync();
+  let release = () => {};
+  c.fault((call) => (call.op === 'changes' ? new Promise<void>((r) => (release = r)) : undefined));
+  await edit(a, (s) => s.update('packing', { title: 'Тоже отсюда' }));
+  const syncing = a.engine.sync();
+  await tick();
+  await twin.sync();
+  release();
+  await syncing;
+  assert.equal(id(), own, 'the same device after the other engine committed during the pull');
+  twin.stop();
+  await settle(c, [a, x]);
+  assert.equal(noteOf(x, 'weekly')?.title, 'Отсюда');
+  assert.equal(noteOf(x, 'packing')?.title, 'Тоже отсюда');
+  assert.equal(noteOf(a, 'japan')?.title, 'Ещё издалека');
+});
+
+test('after another tab connected again, a pull starts from what storage holds, not from the old state', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  // a's cursor will expire once: its next pull is then a full listing.
+  let expire = false;
+  a.engine = engineFor(a.backend, {
+    ...c.provider,
+    changes: (cursor, signal) => {
+      if (cursor === null || !expire) return c.provider.changes(cursor, signal);
+      expire = false;
+      return Promise.reject(new CloudError('cursor', 'Expired'));
+    },
+  }, {}, a.timers);
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  await edit(x, (s) => s.update('weekly', { title: 'Первая' }));
+  await x.engine.sync();
+  await edit(x, (s) => s.update('weekly', { title: 'Вторая' }));
+  await x.engine.sync();
+  await a.engine.sync();
+  assert.equal(noteOf(a, 'weekly')?.title, 'Вторая');
+  // Another tab disconnects and connects again; its join cannot read the last packet yet.
+  const last = (await c.files()).find((f) => f.text.includes('Вторая'))!;
+  const tab = engineFor(a.backend, { ...c.provider, read: (id, signal) => (id === last.id ? Promise.reject(new CloudError('offline', 'Dropped')) : c.provider.read(id, signal)) });
+  await tab.disconnect();
+  await tab.connect();
+  tab.stop();
+  expire = true;
+  await a.engine.sync();
+  const applied = (JSON.parse(a.backend.data.records.get('state')!) as { clock: Record<string, number> }).clock;
+  const [, dev, seq] = last.name.split('.');
+  assert.ok(applied[dev] >= Number(seq), 'the last packet is applied again under the new connection');
+});
+
+test('a pull that began under a connection another tab replaced is dropped', async () => {
+  const c = cloud();
+  const [a, x] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await x.engine.connect();
+  await settle(c, [a, x]);
+  await edit(x, (s) => s.update('weekly', { title: 'Последняя' }));
+  await x.engine.sync();
+  await a.engine.sync();
+  const last = (await c.files()).find((f) => f.text.includes('Последняя'))!;
+  // a's next pull waits; meanwhile another tab disconnects and connects again, and its join cannot
+  // read that packet yet.
+  let release = () => {};
+  c.fault((call) => (call.op === 'changes' ? new Promise<void>((r) => (release = r)) : undefined));
+  const syncing = a.engine.sync();
+  await tick();
+  const tab = engineFor(a.backend, { ...c.provider, read: (id, signal) => (id === last.id ? Promise.reject(new CloudError('offline', 'Dropped')) : c.provider.read(id, signal)) });
+  await tab.disconnect();
+  await tab.connect();
+  tab.stop();
+  release();
+  await syncing;
+  await a.engine.sync();
+  const applied = (JSON.parse(a.backend.data.records.get('state')!) as { clock: Record<string, number> }).clock;
+  const [, dev, seq] = last.name.split('.');
+  assert.ok(applied[dev] >= Number(seq), 'the new connection still reads it');
+});
+
+test('a listing due further away than the longest delay comes from a wrong clock and runs now', async () => {
+  const c = cloud();
+  const [a, b] = [await device(c), await device(c)];
+  await a.engine.connect();
+  await b.engine.connect();
+  await settle(c, [a, b]);
+  const broken = await c.inner.create('p.Stranger.1.json', bytes('{"format":1,"kind":"packet"'));
+  clock.now += 30 * 86_400_000;
+  await b.engine.sync();
+  clock.now -= 30 * 86_400_000;
+  await c.inner.remove(broken.id);
+  c.calls.length = 0;
+  await b.engine.sync();
+  assert.ok(c.calls.some((x) => x.name === 'start'), 'a full listing');
+  assert.equal(b.engine.status().state, 'synced');
+});
 
 test('random runs with faults and restarts converge', async () => {
   const runs = Number(process.env.ENGINE_RUNS ?? 12);
