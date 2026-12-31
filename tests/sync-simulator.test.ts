@@ -102,6 +102,7 @@ class Device {
       for (const g of TEXT) if (original && same(original[g], shown![g])) safe.add(`${id}:${g}`);
     }
     const known = this.replica.applied();
+    const local_ = local;
     const { packet, delta } = this.replica.commit(changes, seed);
     // Its own change never alters what the device shows, apart from the edit time, a page that stood
     // at the root to break a loop of parents returning once the loop is gone, or the parent of a page
@@ -109,7 +110,17 @@ class Device {
     for (const id of Object.keys(changes)) {
       const shown = this.replica.note(id);
       const local = changes[id];
-      const free = !!local && (local.parentId === null || !!this.replica.note(local.parentId)?.deletedAt);
+      // The store's own data may hold a loop (a move under a trashed page, then a restore): where the
+      // merge cuts it is its own deterministic choice.
+      const looped = (from: string) => {
+        const seen = new Set<string>();
+        for (let cur: string | null = from; cur !== null && local_[cur]; cur = local_[cur].parentId) {
+          if (seen.has(cur)) return true;
+          seen.add(cur);
+        }
+        return false;
+      };
+      const free = !!local && (local.parentId === null || !!this.replica.note(local.parentId)?.deletedAt || looped(id));
       const parentId = free ? local.parentId : shown?.parentId;
       assert.ok(local ? shown && same({ ...shown, parentId, updatedAt: 0 }, { ...local, updatedAt: 0 }) : !shown,
         `${this.name} keeps its own change of ${id}: ${JSON.stringify(local)} became ${JSON.stringify(shown)}`);
@@ -232,7 +243,9 @@ function act(rnd: Random, store: Store, log: (s: string) => void) {
     log(`restore ${t.id}`);
     store.restore(t.id);
   } else if (roll === 12 && trashed.length) {
-    const t = rnd.pick(trashed)!;
+    // Copies in the trash are often emptied, on whichever device made them.
+    const copies = trashed.filter((n) => n.conflictOf);
+    const t = (copies.length && rnd.chance(0.4) ? rnd.pick(copies) : rnd.pick(trashed))!;
     log(`purge ${t.id}`);
     store.purge(t.id);
   } else if (roll === 13) {
@@ -353,43 +366,49 @@ async function run(seed: number) {
       if (!copy.conflictOf || !copy.id.startsWith(copy.conflictOf + '~') || copy.deletedAt !== null) continue;
       const key = copy.id.slice(copy.conflictOf.length + 1).replace(/~title$/, '');
       const origin = cloud.find((s) => `${s.packet.device}.${s.packet.seq}` === key)?.packet.pages.find((c) => c.id === copy.conflictOf);
-      const restored = origin && 'fields' in origin && origin.fields.includes('deletedAt') && origin.note.deletedAt === null;
+      // A restore, or a change to a page in the trash, states the text it shows without typing it.
+      const restored = origin && 'fields' in origin && origin.fields.includes('deletedAt');
       assert.ok(restored || typed.title.has(JSON.stringify(copy.title)) || typed.blocks.has(JSON.stringify(copy.blocks)),
         `${copy.id} holds nobody's text`);
     }
     // Text a user typed stays on a live page, unless someone who had received it later changed that
     // field of the same page, or of one of its copies while the original no longer showed that text,
-    // deleted it permanently, or (then it is in the trash) moved it to the trash.
+    // deleted it permanently, or (then it is in the trash) moved it to the trash. Text is content: the
+    // same text typed in two versions is excused if one of them is.
     const values = Object.values(notes);
     const live = values.filter((n) => n.deletedAt === null);
+    const excused = (sent: Sent, change: Extract<Packet['pages'][number], { fields: string[] }>, g: string, text: unknown) => {
+      // Someone saw the text if it had the packet, or a copy of the page that was made with it.
+      const copyHad = (id: string) => id.startsWith(change.id + '~') && cloud.some((m) => m.packet.pages.some((c) =>
+        c.id === id && 'root' in c && same(c.note[g as 'title'], text)));
+      const later = (test: (c: Packet['pages'][number], by: Sent) => boolean) => cloud.some((by) => by !== sent &&
+        by.packet.pages.some((c) => (c.id === change.id && (by.known[sent.packet.device] ?? 0) >= sent.packet.seq ||
+          copyHad(c.id)) && test(c, by)));
+      // A copy's body changed while the original still showed it discarded nothing; its title did
+      // (accepted limit: a title lost after its copy was retitled or deleted). So did its body when
+      // the original showed it again only because a restore that never saw this edit lost to it,
+      // after a deletion this edit never saw (accepted limit).
+      const unseen = (by: Sent) => (by.known[sent.packet.device] ?? 0) < sent.packet.seq;
+      const restoredAgain = cloud.some((t) => (sent.known[t.packet.device] ?? 0) < t.packet.seq && unseen(t) &&
+        t.packet.pages.some((c) => c.id === change.id && ('purged' in c || ('fields' in c && c.note.deletedAt !== null)))) &&
+        cloud.some((r) => unseen(r) && r.packet.pages.some((c) => c.id === change.id && 'fields' in c &&
+          c.fields.includes('deletedAt') && c.note.deletedAt === null));
+      const kept = (c: Packet['pages'][number], by: Sent) => c.id !== change.id && g === 'blocks' && !restoredAgain &&
+        by.safe.has(`${c.id}:${g}`);
+      if (later((c, by) => !kept(c, by) && ('purged' in c || !!by.typed.get(c.id)?.has(g)))) return true;
+      const trashed = change.note.deletedAt !== null || later((c, by) => !kept(c, by) &&
+        !('purged' in c) && c.note.deletedAt !== null);
+      return trashed && values.some((n) => same(n[g as 'title'], text));
+    };
     for (const sent of cloud) {
       for (const change of sent.packet.pages) {
         if (!('fields' in change)) continue;
         for (const g of sent.typed.get(change.id) ?? []) {
           const text = change.note[g as 'title'];
           if (live.some((n) => same(n[g as 'title'], text))) continue;
-          // Someone saw the text if it had the packet, or the copy made of it.
-          const copyOfSent = (id: string) => id.replace(/~title$/, '') === `${change.id}~${sent.packet.device}.${sent.packet.seq}`;
-          const later = (test: (c: Packet['pages'][number], by: Sent) => boolean) => cloud.some((by) => by !== sent &&
-            by.packet.pages.some((c) => (c.id === change.id || c.id.startsWith(change.id + '~')) &&
-              ((by.known[sent.packet.device] ?? 0) >= sent.packet.seq || copyOfSent(c.id)) && test(c, by)));
-          // A copy changed while the original still showed the same text discarded nothing.
-          // A copy's body changed while the original still showed it discarded nothing; its title did
-          // (accepted limit: a title lost after its copy was retitled or deleted). So did its body when
-          // the original showed it again only because a restore that never saw this edit lost to it,
-          // after a deletion this edit never saw (accepted limit).
-          const unseen = (by: Sent) => (by.known[sent.packet.device] ?? 0) < sent.packet.seq;
-          const restoredAgain = cloud.some((t) => (sent.known[t.packet.device] ?? 0) < t.packet.seq && unseen(t) &&
-            t.packet.pages.some((c) => c.id === change.id && ('purged' in c || ('fields' in c && c.note.deletedAt !== null)))) &&
-            cloud.some((r) => unseen(r) && r.packet.pages.some((c) => c.id === change.id && 'fields' in c &&
-              c.fields.includes('deletedAt') && c.note.deletedAt === null));
-          const kept = (c: Packet['pages'][number], by: Sent) => c.id !== change.id && g === 'blocks' && !restoredAgain &&
-            by.safe.has(`${c.id}:${g}`);
-          if (later((c, by) => !kept(c, by) &&
-            ('purged' in c || !!by.typed.get(c.id)?.has(g)))) continue;
-          const trashed = change.note.deletedAt !== null || later((c, by) => !kept(c, by) &&
-            !('purged' in c) && c.note.deletedAt !== null);
-          assert.ok(trashed && values.some((n) => same(n[g as 'title'], text)),
+          const twins = cloud.flatMap((s) => s.packet.pages.filter((c): c is typeof change => c.id === change.id &&
+            'fields' in c && same(c.note[g as 'title'], text)).map((c) => [s, c] as const));
+          assert.ok(twins.some(([s, c]) => excused(s, c, g, text)),
             `${g} of ${change.id} from ${sent.packet.device}.${sent.packet.seq} was lost`);
         }
       }

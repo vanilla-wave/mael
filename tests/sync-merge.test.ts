@@ -451,6 +451,22 @@ test('a loop through a trashed page is cut where nothing visible changes', () =>
   assert.equal(a.notes.w.parentId, null);
 });
 
+test('a loop cut where a trash moved it is the same in a running replica and in one loaded from its snapshot', () => {
+  const a = Replica.create('a');
+  const start = a.commit({ x: page('x'), y: page('y', { order: 1 }) }).packet!;
+  const [b, c] = ['b', 'c'].map((d) => Replica.create(d));
+  for (const r of [b, c]) r.receive([start]);
+  const pa = a.commit({ x: { ...a.note('x')!, parentId: 'y' } }).packet!;
+  const pb = b.commit({ y: { ...b.note('y')!, parentId: 'x' } }).packet!;
+  // c never saw the loop and moves x to the trash: the cut moves to y, a live page under it.
+  const pc = c.commit({ x: { ...c.note('x')!, deletedAt: 5 } }).packet!;
+  const running = Replica.create('r');
+  for (const p of [start, pa, pb, pc]) running.receive([p]);
+  noCycles(running.materialize());
+  assert.equal(running.note('y')?.parentId, null);
+  assert.deepEqual(Replica.fromSnapshot('s', running.snapshot()).materialize(), running.materialize());
+});
+
 test('restoring a page in a cut loop keeps the tree its device showed', () => {
   const [a, b, c] = devices(['a', 'b', 'c'], page('g'), page('p', { order: 1 }));
   a.edit('p', { parentId: 'g' });
@@ -684,6 +700,7 @@ test('malformed and newer data is reported as such and never read as deleting no
     { ...change, base: { a: 1 } },
     { ...change, fields: ['id'] },
     { ...change, fields: ['toString'] },
+    { id: 'n', root: true, note: change.note, after: { a: 1 } },
     { ...change, fields: ['constructor'] },
   ]) {
     assert.deepEqual(bad(JSON.stringify({ ...raw, pages: [broken] })), { ok: false, error: 'malformed' }, JSON.stringify(broken));
@@ -865,6 +882,32 @@ test('a copy can arrive only after the versions that made it', () => {
   assert.deepEqual(y.notes, x.notes);
 });
 
+test('a change to a copy waits, like the copy, for the versions that made it', () => {
+  const acts: Array<[(d: Device, id: string) => void, boolean]> = [
+    [(d, id) => d.edit(id, { favorite: true }), true],
+    // y saw the loss: deleting the copy is its decision.
+    [(d, id) => d.purge(id), false],
+  ];
+  for (const [act, keeps] of acts) {
+    const [a, z, x, y] = devices(['a', 'z', 'x', 'y'], page('n', { blocks: [text('1', 'было')] }));
+    a.edit('n', { blocks: [text('1', 'ЧЕРНОВИК')] });
+    const pa = a.send();
+    z.edit('n', { blocks: [text('1', 'ПОБЕДА')] });
+    const pz = z.send();
+    x.get(pa, pz);
+    y.get(pa, pz, ...x.made);
+    act(y, y.copies('n')[0].id);
+    const change = y.send();
+    // a has only its own text: y's change to the copy may not show a duplicate a could delete.
+    a.get(change);
+    assert.deepEqual(a.copies('n'), []);
+    a.get(...x.made);
+    assert.deepEqual(a.copies('n'), []);
+    exchange([a, z, x, y], pa, pz, change);
+    assert.equal(Object.values(a.notes).some((n) => n.blocks[0]?.text === 'ЧЕРНОВИК'), keeps);
+  }
+});
+
 test('a version whose body and title lost in separate packets keeps both', () => {
   const [a, b, c, m] = devices(['a', 'b', 'c', 'm'], page('n', { title: 'Тема', blocks: [text('1', 'было')] }));
   a.edit('n', { blocks: [text('1', 'своё')] });
@@ -960,6 +1003,9 @@ test('a page that is not a valid note is left out of the commit and reported, th
   const { packet, delta, rejected } = a.replica.commit(changes);
   assert.deepEqual(rejected, ['k', 'n']);
   assert.deepEqual(packet?.pages.map((c) => c.id), ['m']);
+  // A page whose id looks like a marker is still a page next to an example page's root.
+  const odd = new Device('odd', { weekly: seedNotes(1).weekly, 'root:weekly': page('root:weekly') });
+  assert.ok(parsePacket(encodePacket(odd.send(seedNotes(0)))).ok);
   assert.ok(parsePacket(encodePacket(packet!)).ok);
   assert.ok(parseSnapshot(encodeSnapshot(a.replica.snapshot())).ok);
   // Storage keeps its own note n; only m's merged time could come back.
@@ -989,6 +1035,24 @@ test('records are the same in every arrival order when several devices created a
   second.receive([b1, b2, b3]);
   assert.deepEqual(first.snapshot().pages, second.snapshot().pages);
   assert.deepEqual(first.materialize(), second.materialize());
+});
+
+test('equal roots are one version whatever order their keys came in', () => {
+  const root = (title: string, order: 'plain' | 'sorted') => {
+    const note = page('n', { title });
+    const keys = Object.keys(note);
+    return Object.fromEntries((order === 'plain' ? keys : keys.sort()).map((k) => [k, note[k as keyof Note]])) as Note;
+  };
+  const packet = (device: string, note: Note): Packet => ({ format: FORMAT, kind: 'packet', device, seq: 1, pages: [{ id: 'n', root: true, note }] });
+  const one = packet('a', root('ОДИН', 'plain'));
+  const again = packet('b', root('ОДИН', 'sorted'));
+  const two = packet('c', root('ДВА', 'plain'));
+  const shown = permutations([one, again, two]).map((order) => {
+    const r = Replica.create('r');
+    for (const p of order) r.receive([p]);
+    return r.note('n')?.title;
+  });
+  assert.equal(new Set(shown).size, 1);
 });
 
 test('a packet whose base skips part of the history still leaves a replica that saves and restores', () => {

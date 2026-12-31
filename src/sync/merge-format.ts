@@ -12,7 +12,8 @@ export type Clock = Record<string, number>;
  * `note` is what the device saw. A permanent deletion carries no note. A root is the note a page
  * starts from that every device derives alike, an example page or a conflict copy: equal roots are
  * one version, and a root comes before every other version of its page. A copy names in `after` the
- * versions of its original that made it: it is not applied before those, and merging never reads it.
+ * versions of its original that made it: neither it nor any later change of that page is applied
+ * before those (they enter the base of every later change), and merging never reads it.
  */
 export type PageChange =
   | { id: string; base: Clock; fields: string[]; note: Note }
@@ -23,7 +24,7 @@ export type PageChange =
 export type Packet = { format: number; kind: 'packet'; device: string; seq: number; pages: PageChange[] };
 
 /** A page change together with the packet it came in. A root has no packet of its own: device '' and seq 0. */
-export type Version = { device: string; seq: number; base: Clock; fields: string[]; note: Note | null; root?: true };
+export type Version = { device: string; seq: number; base: Clock; fields: string[]; note: Note | null; root?: true; after?: Clock };
 
 /** The merge state that covers exactly the packets up to `clock`, in place of their history. */
 export type SyncSnapshot = { format: number; kind: 'snapshot'; clock: Clock; pages: Array<[string, Version[]]> };
@@ -74,6 +75,16 @@ export function readPage(x: unknown, id: string): Note | null {
     blocks.add(b.id);
   }
   return x as Note;
+}
+
+/** JSON with keys in a fixed order: equal notes read alike whatever order their keys came in. */
+export function canonical(x: unknown): string {
+  if (Array.isArray(x)) return '[' + x.map(canonical).join(',') + ']';
+  if (x && typeof x === 'object') {
+    const o = x as Record<string, unknown>;
+    return '{' + Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => JSON.stringify(k) + ':' + canonical(o[k])).join(',') + '}';
+  }
+  return JSON.stringify(x);
 }
 
 /** A root sets every key of its note. */
@@ -130,13 +141,16 @@ export function parsePacket(json: string): Parsed<Packet> {
     return { ok: false, error: 'malformed' };
   }
   const pages: PageChange[] = [];
-  // A page may get its root and one change in the same packet.
+  // A page may get its root and one change in the same packet. Neither can wait for its own packet.
   const ids = new Set<string>();
+  const roots = new Set<string>();
   for (const x of raw.pages) {
     const change = readChange(x);
-    const key = change && (change.root ? 'root:' : '') + change.id;
-    if (!change || ids.has(key!) || (change.base[raw.device] ?? 0) >= raw.seq) return { ok: false, error: 'malformed' };
-    ids.add(key!);
+    const seen = change?.root ? roots : ids;
+    if (!change || seen.has(change.id) || ((change.root ? change.after : change.base)?.[raw.device] ?? 0) >= raw.seq) {
+      return { ok: false, error: 'malformed' };
+    }
+    seen.add(change.id);
     pages.push(wireChange(change));
   }
   return { ok: true, value: { format: raw.format as number, kind: 'packet', device: raw.device, seq: raw.seq, pages } };
@@ -148,7 +162,7 @@ export function encodePacket(packet: Packet): string {
 
 /** A version as written. A deletion that names fields is not one, and stays malformed for the reader. */
 export function wireVersion(v: Version): unknown {
-  if (v.root) return { root: true, note: v.note };
+  if (v.root) return { root: true, note: v.note, ...(v.after ? { after: v.after } : {}) };
   if (v.note !== null || v.fields.length) return v;
   return { device: v.device, seq: v.seq, base: v.base, purged: true };
 }
@@ -156,7 +170,8 @@ export function wireVersion(v: Version): unknown {
 function readVersion(x: unknown, id: string, clock: Clock): Version | null {
   if (record(x) && x.root === true) {
     const change = readChange({ ...x, id });
-    return change && { device: '', seq: 0, base: {}, fields: change.fields, note: change.note, root: true };
+    if (!change || Object.entries(change.after ?? {}).some(([d, s]) => s > (clock[d] ?? 0))) return null;
+    return { device: '', seq: 0, base: {}, fields: change.fields, note: change.note, root: true, ...(change.after ? { after: change.after } : {}) };
   }
   if (!record(x) || !isDevice(x.device) || !isSeq(x.seq) || x.seq > (clock[x.device] ?? 0)) return null;
   const change = readChange({ ...x, id });
@@ -187,7 +202,7 @@ export function readSnapshot(raw: unknown): Parsed<SyncSnapshot> {
     const keys = new Set<string>();
     for (const x of entry[1]) {
       const ver = readVersion(x, id, clock);
-      const key = ver && (ver.root ? 'root:' + JSON.stringify(ver.note) : ver.device + '.' + ver.seq);
+      const key = ver && (ver.root ? 'root:' + canonical(ver.note) : ver.device + '.' + ver.seq);
       if (!ver || keys.has(key!)) return { ok: false, error: 'malformed' };
       keys.add(key!);
       versions.push(ver);

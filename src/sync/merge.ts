@@ -1,6 +1,6 @@
 import type { Note } from '../core';
 import {
-  FORMAT, encodePacket, isDevice, parsePacket, readPage, readSnapshot, readable, rootFields, wireVersion,
+  FORMAT, canonical, encodePacket, isDevice, parsePacket, readPage, readSnapshot, readable, rootFields, wireVersion,
   type Clock, type PageChange, type Packet, type SyncSnapshot, type Version,
 } from './merge-format';
 
@@ -25,8 +25,9 @@ export * from './merge-format';
  * - The body of v loses first; someone retitles or deletes `n~v` while the original still shows v's
  *   title; the original then loses that title too. The title is gone.
  * - A trash meets an edit v, so `n~v` exists; a restore that never saw v loses to v, so the original
- *   shows v's body again; someone changes the body of `n~v`; a later deletion that never saw v wins
- *   again. That body is gone.
+ *   shows v's text again; someone changes or deletes `n~v`; later a version that never saw v wins on
+ *   the original, a deletion or an edit. That text is gone. Any path that needs v to win on the
+ *   original again after `n~v` exists is this one.
  *
  * Once devices have exchanged every packet, the copies they made included, their notes are identical
  * and none of them makes another packet.
@@ -57,8 +58,8 @@ const versionKey = (v: { device: string; seq: number }) => v.device + '.' + v.se
 function rank(a: Version, b: Version): number {
   if (a.root || b.root) {
     if (!a.root || !b.root) return a.root ? -1 : 1;
-    const x = JSON.stringify(a.note);
-    const y = JSON.stringify(b.note);
+    const x = canonical(a.note);
+    const y = canonical(b.note);
     return x < y ? -1 : x > y ? 1 : 0;
   }
   const x: Clock = { ...a.base, [a.device]: a.seq };
@@ -145,10 +146,9 @@ function view(id: string, versions: Version[]): View {
     const own = fate(v);
     return !!deleted && savedFrom(v, deleted) && !(own && deletion(own) >= deletion(deleted));
   };
-  // Per losing version, the text groups it lost. A restore that met a deletion wanted the whole page.
+  // Per losing version, the text groups it lost. A restore writes the text it restores, so it is one of them.
   const lost = new Map<Version, Set<string>>();
   const lose = (v: Version, g: string) => lost.set(v, (lost.get(v) ?? new Set()).add(g));
-  if (deleted) for (const v of deleters) if (deletion(v) === 0) lose(v, 'blocks');
 
   const withNote = heads.filter((v) => v.note);
   const fallback = ((roots.length ? best(roots) : undefined)?.note ?? (withNote.length ? best(withNote).note : null)) as Note | null;
@@ -246,8 +246,9 @@ export class Replica {
 
   /**
    * A device that starts from someone's snapshot. Packets up to its clock are ignored afterwards.
-   * A device that already has notes commits them in a fresh replica first and passes those packets
-   * to receive() here, so they meet the snapshot as concurrent versions.
+   * A device that already has notes commits them in a fresh replica first and passes all those
+   * packets to receive() here in one call, so they meet the snapshot as concurrent versions; a copy
+   * that call makes takes the next number after them.
    */
   static fromSnapshot(device: string, snapshot: SyncSnapshot): Replica {
     // A plain, checked copy: the replica never shares objects with its caller.
@@ -417,13 +418,15 @@ export class Replica {
     return p.pages.every((c) => Object.entries('root' in c ? c.after ?? {} : c.base).every(([d, s]) => (this.clock[d] ?? 0) >= s));
   }
 
-  /** Versions of a page this device has, as a base for the next change. */
+  /**
+   * Versions of a page this device has, as a base for the next change, and what made the page exist:
+   * a change to a copy depends on the versions of its original that made the copy.
+   */
   private pageClock(id: string): Clock {
     const clock: Clock = {};
     for (const v of this.pages.get(id) ?? []) {
-      if (v.root) continue;
-      for (const [d, s] of Object.entries(v.base)) clock[d] = Math.max(clock[d] ?? 0, s);
-      clock[v.device] = Math.max(clock[v.device] ?? 0, v.seq);
+      for (const [d, s] of Object.entries(v.root ? v.after ?? {} : v.base)) clock[d] = Math.max(clock[d] ?? 0, s);
+      if (!v.root) clock[v.device] = Math.max(clock[v.device] ?? 0, v.seq);
     }
     return clock;
   }
@@ -443,12 +446,19 @@ export class Replica {
 
   private apply(p: Packet, tx: Tx) {
     for (const change of p.pages) {
-      const old = this.pages.get(change.id) ?? [];
+      const old = [...(this.pages.get(change.id) ?? [])];
       let v: Version;
       if ('root' in change) {
-        // Equal roots are one version.
-        if (old.some((x) => x.root && same(x.note, change.note))) continue;
-        v = { device: '', seq: 0, base: {}, fields: rootFields(change.note), note: change.note, root: true };
+        // Equal roots are one version; it depends on what made any of them.
+        const twin = old.find((x) => x.root && same(x.note, change.note));
+        const after: Clock = { ...twin?.after };
+        for (const [d, s] of Object.entries(change.after ?? {})) after[d] = Math.max(after[d] ?? 0, s);
+        v = { device: '', seq: 0, base: {}, fields: rootFields(change.note), note: change.note, root: true,
+          ...(Object.keys(after).length ? { after } : {}) };
+        if (twin) {
+          if (same(twin.after ?? {}, after)) continue;
+          old.splice(old.indexOf(twin), 1);
+        }
       } else {
         v = 'purged' in change
           ? { device: p.device, seq: p.seq, base: change.base, fields: [], note: null }
