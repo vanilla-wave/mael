@@ -240,7 +240,9 @@ test('connect from the settings with a count, an edit reaches the second profile
   assert.doesNotMatch(first, /объединятся/, 'nothing to merge in an empty cloud');
   const here = counted(first, 'На этом устройстве');
   assert.ok(here > 0);
-  assert.match(await settings(a.page).innerText(), /Google Drive · alice@example\.com[\s\S]*Последний полный обмен: сегодня в/);
+  // Right after the first exchange the section may still say "Идёт синхронизация…" for a moment.
+  await holds('the section names the account and the full exchange', async () =>
+    /Google Drive · alice@example\.com[\s\S]*Последний полный обмен: сегодня в/.test(await settings(a.page).innerText()));
   await shot(a.page, '02-connected-synced');
   await a.page.keyboard.press('Escape');
   // Connected, the example's "only in this browser" is no longer true: it goes.

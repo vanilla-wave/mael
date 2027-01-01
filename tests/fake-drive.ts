@@ -166,9 +166,11 @@ export class FakeDrive {
   stall(match: (r: Request) => boolean): Promise<void> {
     return new Promise((run) => this.rules.push({ match, action: 'stall', run }));
   }
-  /** Forgets the faults no request met yet. */
+  /** Forgets the faults no request met yet. A stall among them is an error: its test waited for nothing. */
   clearRules() {
+    const stalls = this.rules.filter((r) => r.action === 'stall').length;
     this.rules.length = 0;
+    if (stalls) throw new Error(`${stalls} stall(s) no request met`);
   }
   /**
    * The next matching request's connection breaks after `keep` bytes of its body: the server acts on

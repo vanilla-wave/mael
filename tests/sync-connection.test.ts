@@ -3,7 +3,7 @@
 // of what is below them: Google's token client on the web, the main process on desktop, the native layer
 // on the phone. A browser profile is one IndexedDB name plus one localStorage; tabs share both.
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
 import { openStoreWith, type Store, type SyncBackend, type SyncRead } from '../src/core';
 import { indexedDbBackend } from '../src/core/storage';
@@ -28,6 +28,8 @@ before(async () => {
   alice = await new FakeDrive().start();
   bob = await new FakeDrive().start();
 });
+// A stall no request met fails the test that left it.
+afterEach(() => [alice, bob].forEach((drive) => drive.clearRules()));
 after(async () => {
   await alice.stop();
   await bob.stop();
@@ -39,7 +41,6 @@ function accounts() {
     drive.files.clear();
     drive.log.length = 0;
     drive.requests.length = 0;
-    drive.clearRules();
     drive.user = { ...user };
     drive.token = 'token-' + user.permissionId + '-' + Math.random().toString(36).slice(2);
   }
@@ -1130,10 +1131,13 @@ test('a cancel whose read of the binding fails afterwards leaves no account once
   const tab = await p.tab();
   tab.answer(alice);
   const offer = await tab.sync.preview();
-  alice.stall((r) => r.path === '/drive/v3/changes/startPageToken');
+  // The stall itself: preview() asked for a start token already.
+  let joining = false;
+  void alice.stall((r) => r.path === '/drive/v3/changes/startPageToken').then(() => (joining = true));
   const connecting = offer.connect();
   connecting.catch(() => {});
-  await until('joining', () => alice.requests.some((r) => r.path === '/drive/v3/changes/startPageToken'));
+  const ended = settled(connecting);
+  await until('the join asks for its start token', () => joining, { gone: () => ended() && 'connect() ended first' });
   const readSync = tab.backend.readSync;
   let failures = 3;
   tab.backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids, query));
