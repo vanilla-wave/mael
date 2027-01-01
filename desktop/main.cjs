@@ -8,6 +8,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { app, BrowserWindow, Menu, ipcMain, protocol, safeStorage, session, shell } = require('electron');
 const { fromAppFrame, googleAuth, safeStore, serveIpc } = require('./google.cjs');
+const { placeWithin } = require('./place.cjs');
 
 // Keep the original origin and profile so existing IndexedDB notes remain accessible.
 const SCHEME = 'listy';
@@ -140,6 +141,8 @@ function googleClient() {
 }
 
 let google = null;
+// Where this installation runs (place.cjs), read once at launch; null: unknown.
+let place = null;
 
 // Sign-in and Drive requests run here, never in the window, which keeps its network lock.
 function setUpGoogle() {
@@ -230,7 +233,7 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       preload: path.join(__dirname, 'preload.cjs'),
-      additionalArguments: google?.available ? ['--mael-google-available'] : [],
+      additionalArguments: [...(google?.available ? ['--mael-google-available'] : []), ...(place ? [`--mael-place=${place}`] : [])],
       nodeIntegration: false,
       webSecurity: true,
       spellcheck: true,
@@ -278,7 +281,7 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     const webRoot = resolveWebRoot();
     if (!webRoot) {
       const { dialog } = require('electron');
@@ -290,6 +293,8 @@ if (!app.requestSingleInstanceLock()) {
     lockDownSession();
     setUpGoogle();
     buildMenu(!app.isPackaged);
+    // Only sync asks for it.
+    if (google?.available) place = await placeWithin(3000, app.getPath('userData')).catch(() => null);
     createWindow();
 
     app.on('activate', () => {

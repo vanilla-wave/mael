@@ -18,6 +18,13 @@
 // nor a recovery snapshot does. Once removals are quiet a minute (ten minutes at most) it writes a recovery
 // snapshot if the live ones do not cover what of the debt it has applied. Every device reads each live
 // recovery snapshot once and takes it in. Every file still to read is in one list, read by one reader.
+//
+// A restored backup or a copied profile would go on under the id of the original, and two devices under one
+// id make versions nobody can tell apart. So a copy is recognised before it makes anything: the state keeps
+// the place it was written in, and a device whose stored place is not the present one takes a new id first.
+// What it packaged before keeps its id and bytes; the original sends the same. A place known before and unknown
+// now counts as another one, and the other way round. A platform that never knows a place (the web) stays at
+// null: only packets under its id that it did not make tell it, as after a backup restored once the original is gone.
 
 import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../core';
 import { earlier as shippedBefore, seed as examples } from '../seed';
@@ -58,6 +65,8 @@ export type SyncOptions = {
   provider: CloudProvider;
   /** Names the cloud and the account in it. Nothing is exchanged for records bound to another account. */
   account: string;
+  /** Where this installation runs, the same on every start there and another after a copy; null: unknown, which differs from any known place. */
+  place?: string | null;
   /** The example pages every fresh install starts with, as every device derives them. */
   seed?: Record<string, Note>;
   /** Texts the example pages had in earlier versions: a page that still shows one is untouched. */
@@ -85,6 +94,8 @@ type Listed = { ids: string[]; failed?: 'missing' | 'broken'; late?: number; at?
 type State = {
   account: string;
   device: string;
+  /** The place the device took this id in; absent in states written before places. */
+  place?: string | null;
   clock: Clock;
   waiting: Packet[];
   cursor: string | null;
@@ -355,6 +366,32 @@ function hole(clock: Clock, packets: readonly Packet[]): string | undefined {
 }
 
 /**
+ * Stored packets in an order readers can apply as they come: a packet after every one it names as a base.
+ * Under one id that is the order of its numbers, and nothing is read; only ids it had before need the bases.
+ */
+export function inOrder(outbox: Array<[string, string]>, parse: typeof parsePacket = parsePacket) {
+  const stored = outbox.map(([key, bytes]) => ({ key, bytes, device: key.slice(OUT.length).split('.')[0], seq: Number(key.split('.')[1]) }))
+    .sort((x, y) => (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
+  if (new Set(stored.map((p) => p.device)).size < 2) return stored;
+  const left = stored.map((p) => {
+    const parsed = parse(p.bytes);
+    // A page at a time: a packet may hold more pages than a call takes arguments.
+    const needs: Clock = { [p.device]: p.seq - 1 };
+    for (const c of parsed.ok ? parsed.value.pages : []) {
+      for (const [d, s] of Object.entries('root' in c ? c.after ?? {} : c.base)) needs[d] = Math.max(needs[d] ?? 0, s);
+    }
+    return { ...p, needs };
+  });
+  const order: typeof left = [];
+  while (left.length) {
+    // The first whose bases none of the rest holds; by name when all wait (which a device cannot make).
+    const i = Math.max(0, left.findIndex((p) => !left.some((q) => q !== p && (p.needs[q.device] ?? 0) >= q.seq)));
+    order.push(...left.splice(i, 1));
+  }
+  return order;
+}
+
+/**
  * One job at a time: connect, disconnect, an exchange, a look (read storage and show it), a preview.
  * Only the running job reads storage, calls the cloud, and changes the merge state, the binding and
  * the facts. From outside come only flags and counters, scheduled or queued jobs, and aborts.
@@ -365,6 +402,7 @@ export class SyncEngine {
   private readonly cloud: CloudProvider;
   private readonly deadline: { at: number };
   private readonly account: string;
+  private readonly place: string | null;
   private readonly seed: Record<string, Note>;
   private readonly earlier: Record<string, readonly ShippedText[]>;
   private readonly editDelay: number;
@@ -432,6 +470,7 @@ export class SyncEngine {
   constructor(options: SyncOptions) {
     this.backend = options.backend;
     this.account = options.account;
+    this.place = options.place || null;
     this.seed = options.seed ?? exampleSeed();
     this.earlier = options.earlier ?? (options.seed ? {} : shippedBefore);
     this.editDelay = options.editDelay ?? 3000;
@@ -887,7 +926,7 @@ export class SyncEngine {
         const left = new Set(own.rejected);
         const gen = newId();
         const state = this.settle({
-          account: this.account, device, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
+          account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
           rejected: [...left].sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
           debt: cloud.owed, debtSince: cloud.owed ? this.now() : 0, debtAt: cloud.owed ? this.now() : 0, recs: cloud.recs,
           checkAt: this.now() + HOUR, looked: [],
@@ -1320,11 +1359,13 @@ export class SyncEngine {
       // exchange, or its names, cursor and listing would replace newer ones. The next starts now.
       if (state.device !== pulled.device || this.gen !== state.gen || !this.replica) return null;
       let replica = this.replica;
-      // Packets under this id, listed or named as a base, that it did not make (a restored backup): its
-      // numbers are taken, so it goes on under a new id. One a deletion hid is checked with cleanup, later.
+      // Another place: a copy, which goes on under a new id before it makes anything. Packets under this id,
+      // listed or named as a base, that it did not make (a restored backup): its numbers are taken, so it goes
+      // on under a new id too. One a deletion hid is checked with cleanup, later.
       const own = replica.device;
       const taken = Math.max(pulled.listed[own] ?? 0, tops([...pulled.packets, ...replica.waiting()])[own] ?? 0, ...pulled.takes.map((t) => t.clock[own] ?? 0));
-      if (taken > (replica.applied()[own] ?? 0)) {
+      const elsewhere = (state.place ?? null) !== this.place;
+      if (elsewhere || taken > (replica.applied()[own] ?? 0)) {
         replica = this.replica = Replica.restore({
           device: newId().replace(/-/g, ''), next: 1, snapshot: replica.snapshot(), waiting: replica.waiting(),
         });
@@ -1363,7 +1404,7 @@ export class SyncEngine {
       const opens = pulled.loss || !!pulled.owed;
       const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}) : state.debt;
       const next = this.settle({
-        ...state, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
+        ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
         debtSince: opens && !(state.debt && state.debtSince) ? this.now() : state.debtSince, debtAt: opens ? this.now() : state.debtAt, checkAt: pulled.checkAt,
         looked: hole(replica.applied(), replica.waiting()) ? pulled.looked : []
       }, replica, pulled.files, pulled.full, pulled.racy);
@@ -1395,11 +1436,13 @@ export class SyncEngine {
     }
   }
 
-  /** Uploads stored packets in order. After a disconnect in another tab the short queue still finishes: harmless files. */
+  /**
+   * Uploads stored packets, each after those it is made on (the ids a device had before included), so that
+   * none goes up that readers would keep waiting with. After a disconnect in another tab the short queue still
+   * finishes: harmless files.
+   */
   private async upload(outbox: Array<[string, string]>, signal: AbortSignal) {
-    const queue = outbox.map(([key, bytes]) => ({ key, bytes, device: key.slice(OUT.length).split('.')[0], seq: Number(key.split('.')[1]) }))
-      .sort((x, y) => (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
-    for (const { key, bytes, device, seq } of queue) {
+    for (const { key, bytes, device, seq } of inOrder(outbox)) {
       if (this.sent.has(key)) continue;
       await this.cloud.create(packetName(device, seq), new TextEncoder().encode(bytes), signal);
       this.alive(signal);
