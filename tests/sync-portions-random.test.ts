@@ -83,7 +83,8 @@ async function history(seed: number, lib: any, portion: number, xPortion: number
   const provider = lib.memoryProvider({ pageSize: 7 });
   const nx = notebook(r, 'X'), nw = notebook(r, 'W'), ny = notebook(r, 'Y');
   const order = r() < 0.5 ? ['aaaaa', 'bbbbb', 'ccccc'] : r() < 0.5 ? ['ccccc', 'aaaaa', 'bbbbb'] : ['bbbbb', 'ccccc', 'aaaaa'];
-  const snap = r() < 0.5 && false ? 1 + Math.floor(r() * 4) : 1e9, useW = r() < 0.6, edit = r() < 0.6, kx = 2 + Math.floor(r() * 12), ky = 2 + Math.floor(r() * 16), second = r() < 0.7;
+  // Without snapshots: where one falls, counted in packets, changes which copies the merge makes.
+  const snap = (r(), 1e9), useW = r() < 0.6, edit = r() < 0.6, kx = 2 + Math.floor(r() * 12), ky = 2 + Math.floor(r() * 16), second = r() < 0.7;
   const rx = rng(seed ^ 77), ry = rng(seed ^ 99), rx2 = rng(seed ^ 177), ry2 = rng(seed ^ 199);
   const x = dev(lib, provider, nx, xPortion, snap); const ds = [x];
   await as(order[0], () => x.engine.connect()); await settle(provider, ds, 'x');

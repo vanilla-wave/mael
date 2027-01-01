@@ -212,7 +212,7 @@ try {
   let exchanges = 0;
   const b = await device('b.db', {});
   await measure('second device joins (connect)', () => b.engine.connect());
-  // Joining may leave packets to read to the exchanges that follow, a batch each.
+  // Joining takes in everything: the exchange after it (counted) finds nothing left.
   await measure('second device takes in the rest', async () => (exchanges = await drain(b)));
   rows['second device takes in the rest']['exchanges'] = exchanges;
   clock += 60_000;
