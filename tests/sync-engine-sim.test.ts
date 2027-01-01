@@ -505,7 +505,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         what = 'another account';
         const other = new SyncEngine({
           backend: d.backend, provider: memoryProvider(), account: 'google:2', locks: null, now: () => clock.now,
-          setTimer: () => ({}), clearTimer: () => {},
+          setTimer: () => ({}), clearTimer: () => {}, pause: () => new Promise<void>((resolve) => setImmediate(resolve)),
         });
         await Promise.race([other.connect().catch(() => {}), ticks(100)]);
         other.stop();

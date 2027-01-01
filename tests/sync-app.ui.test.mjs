@@ -162,14 +162,16 @@ async function openSettings(page) {
   await settings(page).getByText('Синхронизация', { exact: true }).waitFor();
 }
 const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
-/** Waits until the button has not moved for 500 ms, at most 5 s: its place is measured at rest. */
-const atRest = (page, name) => button(page, name).evaluate((el) => new Promise((resolve) => {
+/** Waits until the button has not moved for 500 ms: its place is measured at rest. Fails if it still moves after 5 s or leaves the page. */
+const atRest = (page, name) => button(page, name).evaluate((el) => new Promise((resolve, reject) => {
   let [at, since] = ['', 0];
   const end = performance.now() + 5000;
   const look = (now) => {
+    if (!el.isConnected) return reject(new Error('the button left the page'));
     const { top, bottom } = el.getBoundingClientRect();
     if (`${top} ${bottom}` !== at) [at, since] = [`${top} ${bottom}`, now];
-    if (now - since >= 500 || now > end) resolve();
+    if (now - since >= 500) resolve();
+    else if (now > end) reject(new Error(`still moving after 5 s, now at ${at}`));
     else requestAnimationFrame(look);
   };
   requestAnimationFrame(look);
@@ -351,7 +353,8 @@ test('cancel at every step leaves nothing connected; after "Подключить
   // "Отмена" at the offer, on a phone: the offer is scrolled into sight with both its buttons.
   await page.setViewportSize(PHONE);
   await allow(await signInWindow(page, 'Подключить Google Drive'));
-  await atRest(page, 'Отмена');
+  // "Подключить", not "Отмена": the sign-in's progress has an "Отмена" of its own before the offer comes.
+  await atRest(page, 'Подключить');
   for (const name of ['Подключить', 'Отмена']) {
     const box = await button(page, name).boundingBox();
     assert.ok(box && box.y >= 0 && box.y + box.height <= PHONE.height, name + ' ' + JSON.stringify(box));
