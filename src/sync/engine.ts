@@ -520,10 +520,12 @@ export class SyncEngine {
   private held = false;
   /**
    * The binding (its device id) the lock, its place in line and a sign-in halt belong to: the last one this
-   * tab stored (write()) or saw. A binding new to this tab, stored by another (a connect, or a copy that
-   * took a new id there), starts over: the lock is asked for again, behind that tab, and a sign-in halt goes.
+   * tab stored or followed; foreign() decides on any other. `storing`: the one a commit of this tab is about
+   * to store, accepted as well until a read shows which of the two storage holds, as a commit may be applied
+   * and still fail for the caller.
    */
   private binding: string | null = null;
+  private storing: string | null = null;
   /** Settles once this tab knows whether it holds the lock. */
   private ready: Promise<void> = Promise.resolve();
   /** No exchange before this, after a failure; the cloud's own deadline is kept by paced(). */
@@ -766,12 +768,7 @@ export class SyncEngine {
         if (state) this.halt = 'account';
         else this.reset();
       } else if (this.on && this.halt === 'account') this.halt = null;
-      if (this.on && state && state.account === this.account && state.device !== this.binding) {
-        // A lock asked for under another binding would let this tab exchange before the one that connected.
-        this.release();
-        if (this.halt === 'auth') this.halt = null;
-        this.binding = state.device;
-      }
+      this.foreign(state);
       this.observe(read);
       // Waiting for a sign-in or an app update: the facts only, never the lock.
       if (!this.on || !state || state.account !== this.account || this.halt) return;
@@ -853,8 +850,35 @@ export class SyncEngine {
    */
   private async write(commit: SyncCommit, state?: State) {
     const putRecords = state ? [...(commit.putRecords ?? []), [STATE, JSON.stringify(state)] as [string, string]] : commit.putRecords;
+    if (state) this.storing = state.device;
     await this.backend.commitSync(putRecords ? { ...commit, putRecords } : commit);
-    if (state) this.binding = state.device;
+    if (state) [this.binding, this.storing] = [state.device, null];
+  }
+
+  /**
+   * Whether `state` is a binding of this account that is not this tab's: one another tab stored (a connect,
+   * or a new id a copy took there), which this tab's lock or place in line was not asked for. Then they go,
+   * with a sign-in halt and an error met, and the binding is followed: a look asks again, behind the tab that stored it. The
+   * only place that decides it. In an exchange (`running`), the look that follows takes the binding over, so
+   * that a sign-in halt from an error met on the old binding goes too.
+   * It runs between this tab's requests, never during one: an upload is awaited before the next storage read,
+   * and the exchange it ends makes no further request. So no file of this tab is on its way up once the lock
+   * is free; one whose answer was lost may still land, and the next tab sends the same bytes under the same
+   * name, a duplicate readers ignore.
+   */
+  private foreign(state: State | null, running = false): boolean {
+    if (!this.on || !state || state.account !== this.account) return false;
+    const mine = state.device === this.binding || state.device === this.storing;
+    this.storing = null;
+    // Without a lock manager no tab waits for another: nothing changes.
+    if (mine || !this.locks) return (this.binding = state.device), false;
+    this.release();
+    // What this tab met on the old binding is not what the tab that exchanges now meets.
+    if (this.halt === 'auth') this.halt = null;
+    this.error = null;
+    if (running) void this.look();
+    else this.binding = state.device;
+    return true;
   }
 
   /** Replaces every storage fact from one read; none: they are unknown. */
@@ -912,7 +936,7 @@ export class SyncEngine {
 
   private reset() {
     this.replica = null;
-    this.binding = null;
+    [this.binding, this.storing] = [null, null];
     this.gen = '';
     this.sent = new Set();
     this.failures = 0;
@@ -1166,6 +1190,9 @@ export class SyncEngine {
     const read = await this.load(signal).catch(() => null);
     if (signal.aborted) return;
     this.observe(read);
+    // Another tab's binding by now: the look that follows takes it over. Of what this exchange met, only an
+    // app update still counts.
+    if (read && this.foreign(readState(read), true)) return failure instanceof UpdateNeeded ? this.fail(failure) : undefined;
     if (stored && !failure) {
       try {
         moved = !(await this.finish(read, stored, signal));
@@ -1200,10 +1227,13 @@ export class SyncEngine {
   /** The state of a notebook connected to this account; otherwise the job ends, off or halted. */
   private check(read: SyncRead): State {
     const state = readState(read);
-    if (state?.account === this.account) return state;
-    this.release();
-    if (state) this.halt = 'account';
-    else this.reset();
+    if (state?.account === this.account) {
+      if (!this.foreign(state, true)) return state;
+    } else {
+      this.release();
+      if (state) this.halt = 'account';
+      else this.reset();
+    }
     this.observe(read);
     throw new Unbound();
   }
