@@ -23,7 +23,7 @@ import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type S
 import { earlier as shippedBefore, seed as examples } from '../seed';
 import {
   FORMAT, Replica, encodePacket, encodeSnapshot, isDevice, parsePacket, parseSnapshot, same, wireVersion,
-  type Clock, type Packet, type SyncSnapshot,
+  type Clock, type Packet, type ShippedText, type SyncSnapshot,
 } from './merge';
 import { Jobs } from './jobs';
 import { CloudError, abortError, untilAborted, type CloudFile, type CloudProvider } from './provider';
@@ -61,7 +61,7 @@ export type SyncOptions = {
   /** The example pages every fresh install starts with, as every device derives them. */
   seed?: Record<string, Note>;
   /** Texts the example pages had in earlier versions: a page that still shows one is untouched. */
-  earlier?: Record<string, ReadonlyArray<Pick<Note, 'title' | 'blocks'>>>;
+  earlier?: Record<string, readonly ShippedText[]>;
   /** After a local edit, in ms. Later edits never push an exchange further away. */
   editDelay?: number;
   /** Between exchanges when nothing happens, in ms. */
@@ -241,6 +241,14 @@ const debtDue = (state: State, quiet: number) => Math.min(state.debtAt + quiet, 
 
 /** The account storage shows the notebook connected to, or null. */
 export const boundAccount = (read: SyncRead): string | null => readState(read)?.account ?? null;
+/** The account bound, null also when the state record does not read. */
+function boundOrNull(read: SyncRead): string | null {
+  try {
+    return boundAccount(read);
+  } catch {
+    return null;
+  }
+}
 
 /** Per device, the highest packet the given packets are or name as a base. */
 function tops(packets: readonly Packet[]): Clock {
@@ -297,7 +305,7 @@ const stops = (e: unknown) => e instanceof CloudError && (e.kind === 'auth' || e
  * What failed for the line: the first error, whether it stops the exchange (access, the cloud's pace), whether
  * the line is down (two files in a row offline: the reader stops; a gap search counts afresh).
  */
-/** `unread`: a snapshot newer than the one taken in did not read. */
+/** `unread`: a snapshot newer than the one taken in did not read, or was not there to read. */
 type Fail = { error?: unknown; stop?: boolean; at?: string; down?: boolean; offline?: number; unread?: boolean };
 /**
  * What a housekeeping snapshot holds that neither a listed packet nor a read recovery snapshot does: whoever
@@ -358,7 +366,7 @@ export class SyncEngine {
   private readonly deadline: { at: number };
   private readonly account: string;
   private readonly seed: Record<string, Note>;
-  private readonly earlier: Record<string, ReadonlyArray<Pick<Note, 'title' | 'blocks'>>>;
+  private readonly earlier: Record<string, readonly ShippedText[]>;
   private readonly editDelay: number;
   private readonly interval: number;
   private readonly snapshotEvery: number;
@@ -546,8 +554,9 @@ export class SyncEngine {
    * stop(): the caller decides whether it syncs on, shows the error and offers to try again; a caller
    * that does not start it again calls stop(), or no other tab exchanges.
    * `only`: the account the disconnect is meant for. When storage shows the notebook bound to another
-   * one, nothing is removed, in the same guarded write, and it resolves false; stopped as after a
-   * disconnect. Without it, whatever binding there is goes.
+   * one, nothing is removed (the check and the guarded write go by one read) and it resolves false; the
+   * engine then stays stopped, still in the lock, as after a rejection. Without it, whatever binding
+   * there is goes, read or not.
    */
   async disconnect(only?: string): Promise<boolean> {
     this.on = false;
@@ -559,10 +568,9 @@ export class SyncEngine {
       for (let attempt = 1; ; attempt++) {
         const read = await this.load();
         if (!read.records.length) break;
-        const bound = boundAccount(read);
-        if (only !== undefined && bound !== null && bound !== only) {
+        if (only !== undefined && ![null, only].includes(boundOrNull(read))) {
           removed = false;
-          break;
+          return;
         }
         try {
           await this.write({
@@ -581,6 +589,7 @@ export class SyncEngine {
       void this.look();
       throw e;
     });
+    if (!removed) void this.look();
     return removed;
   }
 
@@ -1146,15 +1155,22 @@ export class SyncEngine {
 
   /** The newest snapshot listed that reads, if any. A broken one is skipped: if it leaves something missing, the hole says so. */
   private async newestSnapshot(listed: Array<[number, CloudFile]>, signal: AbortSignal, fail: Fail, failed: CloudFile[]) {
+    // Names newer than the one taken in that no copy of gave: what they held may be missing from the count.
+    const unread = new Set<string>();
     for (const [, f] of [...listed].sort(([a], [b]) => b - a)) {
       // Copies of one name count once toward the line being down.
       const read = await this.trySnapshot(f.id, signal, fail, failed.some((g) => g.name === f.name));
       if (read === null) failed.push(f);
-      if (read === 'broken') fail.unread = true;
+      if (read === 'broken' || read === 'gone') unread.add(f.name);
       if (fail.stop || fail.down) break;
       // One copy read: the others of its name are not needed.
-      if (isSnapshot(read)) return failed.splice(0, failed.length, ...failed.filter((g) => g.name !== f.name)), read;
+      if (isSnapshot(read)) {
+        unread.delete(f.name);
+        fail.unread = unread.size > 0;
+        return failed.splice(0, failed.length, ...failed.filter((g) => g.name !== f.name)), read;
+      }
     }
+    fail.unread = unread.size > 0;
     return null;
   }
 

@@ -16,9 +16,9 @@ const OLD_LINE = 'Синхронизации между устройствами
 type Device = { name: string; backend: ReturnType<typeof memoryBackend>; store: Store; engine: SyncEngine };
 
 /** An install made at `createdAt`, with the example pages of the current version or of the earlier one. */
-async function install(provider: CloudProvider, name: string, version: 'old' | 'new', createdAt: number): Promise<Device> {
+async function install(provider: CloudProvider, name: string, version: 'old' | 'new', createdAt: number, guide?: Note['blocks']): Promise<Device> {
   const notes = seedNotes(createdAt);
-  if (version === 'old') notes.guide = { ...notes.guide, title: OLD.title, blocks: structuredClone(OLD.blocks) };
+  if (version === 'old') notes.guide = { ...notes.guide, title: OLD.title, blocks: structuredClone(guide ?? OLD.blocks) };
   const backend = memoryBackend();
   const store = await openStoreWith({ notes, selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
   await store.flush();
@@ -149,11 +149,8 @@ for (const [version, lines] of Object.entries(SHIPPED_BEFORE)) {
     for (const oldFirst of [true, false]) {
       const provider = memoryProvider({ pageSize: 50 });
       const blocks = lines.map((line, i) => ({ id: 'guide-' + i, type: [1, 3, 5, 7].includes(i) ? 'h2' as const : 'text' as const, text: line }));
-      const made = async (name: string, shipped: boolean, at: number) => {
-        const d = await install(provider, name, 'new', at);
-        if (shipped) await edit(d, (s) => s.update('guide', { blocks }));
-        return d;
-      };
+      // Made by that version and never changed since.
+      const made = (name: string, shipped: boolean, at: number) => install(provider, name, shipped ? 'old' : 'new', at, blocks);
       const [first, second] = oldFirst ? [await made('old', true, 1), await made('new', false, 2)] : [await made('new', false, 1), await made('old', true, 2)];
       await first.engine.connect();
       await second.engine.connect();
@@ -164,6 +161,20 @@ for (const [version, lines] of Object.entries(SHIPPED_BEFORE)) {
     }
   });
 }
+
+test('deleting the archive paragraph on a 1.1 install, which gives the 1.0 text, is an edit and stays', async () => {
+  for (const oldFirst of [true, false]) {
+    const provider = memoryProvider({ pageSize: 50 });
+    const fresh = await install(provider, 'new', 'new', 1);
+    const old = await install(provider, 'old', 'old', 2);
+    const nine = old.store.getSnapshot().notes.guide.blocks.slice(0, 9);
+    await edit(old, (s) => s.update('guide', { blocks: nine }));
+    for (const d of oldFirst ? [old, fresh] : [fresh, old]) await d.engine.connect();
+    const notes = await settle(provider, [fresh, old]);
+    assert.deepEqual(copies(notes), []);
+    assert.deepEqual(notes.guide.blocks.map((b) => b.text), SHIPPED_BEFORE['1.0'], 'the deletion is not undone');
+  }
+});
 
 test('edits on a connected device win over an old install that joins between them, with no copy', async () => {
   const provider = memoryProvider({ pageSize: 50 });

@@ -687,11 +687,13 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
               throw e;
             }
             if (!gone) {
-              // Another tab bound another account just before the removal: follow it.
+              // Another tab bound another account just before the removal: nothing went. Follow storage;
+              // an engine still the notebook's syncs on, as after a failed disconnect. Not connected any
+              // more: the disconnect ends as asked.
               await follow();
-              throw elsewhere();
-            }
-            use(null);
+              if (engine === current) current.start();
+              if (bound !== null) throw bound !== only ? elsewhere() : new Error('The connection changed during the disconnect');
+            } else use(null);
           }
           keep(null);
         });

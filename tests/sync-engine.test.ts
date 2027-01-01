@@ -5409,6 +5409,19 @@ test('a preview says the count is incomplete when a snapshot does not read or th
   assert.deepEqual(await (await device(c2, {}, {})).engine.preview(), { here: 0, cloud: 1, partial: true });
 });
 
+test('a preview whose only snapshot is listed but not there says the count is incomplete; a copy that reads is enough', async () => {
+  const c = cloud();
+  const x = Replica.create('X');
+  x.commit({ x1: plain('x1') });
+  const s = await putSnapshot(c, x, 's');
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === s.id ? Promise.reject(new CloudError('missing', 'Not found')) : read(id, signal));
+  assert.deepEqual(await (await device(c, {}, {})).engine.preview(), { here: 0, cloud: 0, partial: true });
+  // A second copy of the same name reads: nothing is missing.
+  await putSnapshot(c, x, 's');
+  assert.deepEqual(await (await device(c, {}, {})).engine.preview(), { here: 0, cloud: 1 });
+});
+
 // ---- Round 6b of review, Opus: a bad line for a while on a device that joins, then a good one ----
 
 for (const minutes of [1, 5, 20]) {

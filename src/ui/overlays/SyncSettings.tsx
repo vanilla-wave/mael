@@ -265,6 +265,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     screen.set({ leaving: true, problem: null });
     const elsewhere = () => {
       const now = sync.view();
+      // Not connected any more by now: there is nothing to disconnect, and nothing to say.
+      if (connectionOf(now) === 'off') return;
       show({
         text: 'Пространство теперь подключено к ' + (now.account?.email ?? 'другому аккаунту') + '. Чтобы отключить его, нажмите «Отключить» ещё раз.',
       }, connectionOf(now));
@@ -357,7 +359,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
           На этом устройстве {pages(offer.here)}, {cloudCount(offer)}.
         </Text>
         {offer.partial && (
-          <Text style={styles.note}>Часть файлов в Google Drive сейчас не удалось прочитать, поэтому точное число страниц там неизвестно. Подключить можно и так.</Text>
+          <Text style={styles.note}>Сейчас не удалось точно посчитать страницы в Google Drive. Подключить можно и так.</Text>
         )}
         <Text style={styles.note}>Страницы в корзине не посчитаны, но синхронизируются тоже.</Text>
         {(offer.cloud > 0 || offer.partial) && (

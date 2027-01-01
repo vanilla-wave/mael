@@ -837,7 +837,7 @@ test('a count that could not read every cloud file says so, and connecting still
   const none = await settings(a.page).innerText();
   assert.match(none, /а сколько их в Google Drive, сейчас посчитать не удалось/);
   assert.doesNotMatch(none, /страниц пока нет/, 'an incomplete count never reads as an empty cloud');
-  assert.match(none, /точное число страниц там неизвестно\. Подключить можно и так\./);
+  assert.match(none, /Сейчас не удалось точно посчитать страницы в Google Drive\. Подключить можно и так\./);
   assert.match(none, /если страница здесь и в облаке различается, может появиться её копия/);
   await shot(a.page, '17-offer-uncounted');
   const here = counted(none, 'На этом устройстве');
@@ -852,7 +852,7 @@ test('a count that could not read every cloud file says so, and connecting still
   const some = await settings(b.page).innerText();
   assert.equal(Number(/в Google Drive по прочитанным файлам (\d+) страниц/.exec(some)?.[1]), here, some);
   assert.doesNotMatch(some, /в Google Drive \d+ страниц/, 'never shown as the whole count');
-  assert.match(some, /точное число страниц там неизвестно/);
+  assert.match(some, /не удалось точно посчитать страницы/);
   assert.doesNotMatch(some, /не меньше/, 'an incomplete count is no lower bound');
   await shot(b.page, '18-offer-as-read');
   await button(b.page, 'Отмена').click();

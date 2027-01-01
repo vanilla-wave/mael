@@ -1,4 +1,5 @@
 import type { Block, Note, Snapshot } from './core';
+import type { ShippedText } from './sync/merge';
 
 type Line = [Block['type'], string, boolean?];
 const notes: Snapshot['notes'] = {};
@@ -130,8 +131,11 @@ const guide10: Line[] = [
  * holds one: sync reads a page that shows one of them, or the current text, as untouched, so that it
  * takes the current text instead of sending the old one as an edit. When an example text changes, add
  * every text it had here: an install keeps the text of the version it was made with.
+ * Check each one for this trap: can a person reach an older text from a newer one by an ordinary edit?
+ * Then a page that shows it may be an edit, and taking the current text would undo it: mark it
+ * `onlyUnchanged`, and it counts only on a page never changed since the install.
  */
-export const earlier: Record<string, Array<Pick<Note, 'title' | 'blocks'>>> = {
+export const earlier: Record<string, ShippedText[]> = {
   guide: [
     {
       title: 'Как пользоваться',
@@ -140,7 +144,8 @@ export const earlier: Record<string, Array<Pick<Note, 'title' | 'blocks'>>> = {
         ['text', 'Для резервной копии нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.'],
       ]),
     },
-    { title: 'Как пользоваться', blocks: blocks('guide', guide10) },
+    // Deleting the archive paragraph from the 1.1 text gives exactly this one.
+    { title: 'Как пользоваться', blocks: blocks('guide', guide10), onlyUnchanged: true },
   ],
 };
 
