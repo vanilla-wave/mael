@@ -25,6 +25,9 @@ export const Tap = forwardRef<View, TapProps>(function Tap({ style, children, ..
   );
 });
 
+/** Marks a control whose press cannot be undone: a dialog never gives it the first focus (see useDialogLayer). */
+export const DESTRUCTIVE = { dataSet: { destructive: 'true' } } as object;
+
 type IconButtonProps = Omit<PressableProps, 'style' | 'children'> & {
   label: string;
   size?: number;
@@ -81,6 +84,7 @@ export const Button = forwardRef<View, ButtonProps>(function Button({ label, onP
   return (
     <Tap
       ref={ref}
+      {...(kind === 'danger' ? DESTRUCTIVE : null)}
       accessibilityRole="button"
       accessibilityState={disabled ? { disabled } : undefined}
       disabled={disabled}

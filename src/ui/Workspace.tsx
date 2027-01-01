@@ -332,8 +332,9 @@ export default function Workspace({ store }: { store: Store }) {
               <Sidebar width={drawerWidth} onCollapse={hideSidebar} insetTop={insets.top} insetBottom={insets.bottom} />
             </Drawer>
           )}
-          {overlays.map((overlay, i) => (
-            <OverlayView key={i} overlay={overlay} />
+          {overlays.map((overlay) => (
+            // A key of its own: a dialog that replaces another in the same place mounts afresh, with its own first focus.
+            <OverlayView key={overlayKey(overlay)} overlay={overlay} />
           ))}
         </View>
         {toast && (
@@ -347,6 +348,14 @@ export default function Workspace({ store }: { store: Store }) {
       </KeyboardAvoidingView>
     </UiContext.Provider>
   );
+}
+
+const overlayKeys = new WeakMap<Overlay, number>();
+let overlayCount = 0;
+function overlayKey(overlay: Overlay) {
+  let key = overlayKeys.get(overlay);
+  if (key === undefined) overlayKeys.set(overlay, (key = ++overlayCount));
+  return key;
 }
 
 function OverlayView({ overlay }: { overlay: Overlay }) {

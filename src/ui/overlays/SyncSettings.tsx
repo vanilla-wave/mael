@@ -27,14 +27,19 @@ type Step =
 
 type Busy = null | 'cancel' | 'sync' | 'signin';
 /**
- * `state`: the status it is about, if any; every failure of signing in again is about 'signin'.
- * `keep`: still there when the settings open again (a disconnect's or a sign-out's failure); any other
- * problem ends with the settings, and one that comes after they closed shows as a toast.
+ * What went wrong with an action of this section, shown in the section while it is open. `state`: the
+ * status it is about, if any; every failure of signing in again is about 'signin'.
  */
-type Problem = { text: string; retry?: { label: string; run: () => void }; state?: 'signin'; keep?: boolean };
+type Problem = { text: string; retry?: { label: string; run: () => void }; state?: 'signin' };
 
 /** The connection as view() shows it: connected or not, and to which account if known. */
 const connectionOf = (view: SyncView) => (view.status.state === 'off' ? 'off' : 'on:' + (view.account?.id ?? ''));
+/**
+ * The same connection: a connection whose account is not known yet is the same one once it is known;
+ * only off, or two known and different accounts, differ. Problems and the disconnect confirmation both
+ * go by this.
+ */
+const same = (a: string, b: string) => a === b || (a.startsWith('on:') && b.startsWith('on:') && (a === 'on:' || b === 'on:'));
 
 /**
  * Which action runs and what went wrong, kept with the CloudSync rather than the screen: a disconnect
@@ -54,7 +59,7 @@ function screenOf(sync: CloudSync) {
     sync.subscribe(() => {
       const problem = made.shown.problem;
       const view = sync.view();
-      if (!problem || (problem.connection === connectionOf(view) && (!problem.state || problem.state === view.status.state))) return;
+      if (!problem || (same(problem.connection, connectionOf(view)) && (!problem.state || problem.state === view.status.state))) return;
       made.shown = { ...made.shown, problem: null };
       for (const listener of [...made.listeners]) listener();
     });
@@ -134,12 +139,13 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     return () => {
       current.mounted = false;
       closed();
+      // A problem belongs to the section that showed it: none waits for the next opening.
+      if (!screen.isOpen()) screen.set({ problem: null });
       offering?.(false);
-      if (!screen.get().problem?.keep) screen.set({ problem: null });
       // Closing the settings during the sign-in or the count cancels; after "Подключить" it goes on.
       const s = current.step;
       // An open offer is cancelled here rather than by the abort, which says nothing of a failed sign-out.
-      if (s.kind === 'offer') void s.offer.cancel().catch((e: unknown) => e instanceof NotSignedOut && show(notSignedOut()));
+      if (s.kind === 'offer') void s.offer.cancel().catch((e: unknown) => e instanceof NotSignedOut && show(notSignedOut(), 'off'));
       if (s.kind === 'asking' || s.kind === 'offer') s.stop.abort();
       current.signIn?.abort();
     };
@@ -161,10 +167,17 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     setStep({ kind: 'idle' });
   }, [bound]);
 
-  /** Stored for the connection as it is now; once the settings closed, kept or told in a toast. */
-  const show = (next: Problem | null) => {
-    if (next && !next.keep && !screen.isOpen()) return ui.toast(next.text);
-    screen.set({ problem: next && { ...next, connection: connectionOf(sync.view()) } });
+  /**
+   * The failure of an action begun with the connection `began`. Once that connection is gone (another
+   * tab disconnected it or connected another account) it concerns nobody, and nothing is said; `or` is
+   * the action's own outcome ('off' for a disconnect). In an open section it shows there, otherwise as
+   * a toast, without a retry.
+   */
+  const show = (next: Problem, began: string, or?: 'off') => {
+    const now = connectionOf(sync.view());
+    if (!same(now, began) && now !== or) return;
+    if (!screen.isOpen()) return ui.toast(next.text);
+    screen.set({ problem: { ...next, connection: now } });
   };
   /** Runs one button's action at a time; its buttons are disabled meanwhile. */
   const run = async (what: Exclude<Busy, null>, action: () => Promise<void>) => {
@@ -180,12 +193,10 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   const notSignedOut = (): Problem => ({
     text: 'Подключение отменено, но выйти из аккаунта Google на этом устройстве не удалось.',
     retry: { label: 'Выйти из Google', run: () => void disconnect() },
-    keep: true,
   });
   const signOutAgain = (): Problem => ({
     text: 'Синхронизация выключена, но выйти из аккаунта Google на этом устройстве не удалось.',
     retry: { label: 'Выйти из Google', run: () => void disconnect() },
-    keep: true,
   });
 
   const begin = async () => {
@@ -208,9 +219,10 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       if (!live.current.mounted) return;
       setStep({ kind: 'idle' });
       if (aborted(e) || stop.signal.aborted) return;
-      if (e instanceof AlreadyConnected) return show({ text: 'Пространство уже подключено, например в другой вкладке.' });
+      // Connected meanwhile: the section shows that connection now.
+      if (e instanceof AlreadyConnected) return;
       // Trying again does not help before mael is updated.
-      show({ text: connectProblem(e), retry: e instanceof UpdateNeeded ? undefined : { label: 'Попробовать снова', run: () => void begin() } });
+      show({ text: connectProblem(e), retry: e instanceof UpdateNeeded ? undefined : { label: 'Попробовать снова', run: () => void begin() } }, 'off');
     }
   };
 
@@ -218,7 +230,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     try {
       await offer.cancel();
     } catch (e) {
-      if (e instanceof NotSignedOut) show(notSignedOut());
+      if (e instanceof NotSignedOut) show(notSignedOut(), 'off');
     }
     if (live.current.mounted) setStep({ kind: 'idle' });
   });
@@ -230,12 +242,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     try {
       await offer.connect();
     } catch (e) {
-      // Ended by "Отключить", or by a connection another tab made to this account: nothing to say.
-      if (!aborted(e)) {
-        show(e instanceof AlreadyConnected
-          ? { text: 'Пространство уже подключено к другому аккаунту Google, например в другой вкладке.' }
-          : { text: connectProblem(e) });
-      }
+      // Ended by "Отключить", or by a connection another tab made: that connection shows, nothing to say.
+      if (!aborted(e) && !(e instanceof AlreadyConnected)) show({ text: connectProblem(e) }, 'off');
     }
     if (live.current.mounted) setStep({ kind: 'idle' });
   };
@@ -243,15 +251,16 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   /** Also while another action runs: disconnect() ends a sign-in or an exchange itself. */
   const disconnect = async () => {
     if (screen.get().leaving) return;
+    const began = connectionOf(sync.view());
     screen.set({ leaving: true, problem: null });
     try {
       await sync.disconnect();
     } catch (e) {
-      show(e instanceof NotSignedOut ? signOutAgain() : {
-        text: 'Не удалось отключить синхронизацию.',
-        retry: { label: 'Попробовать снова', run: () => void disconnect() },
-        keep: true,
-      });
+      // NotSignedOut: disconnected ('off' is its own outcome), only the sign-out failed. Any other failure
+      // leaves the connection as it was, and "Отключить" itself is the way to try again; once another tab
+      // changed it, nobody is told.
+      if (e instanceof NotSignedOut) show(signOutAgain(), began, 'off');
+      else show({ text: 'Не удалось отключить синхронизацию. Попробуйте ещё раз.' }, began);
     } finally {
       screen.set({ leaving: false });
     }
@@ -259,22 +268,22 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
 
   /**
    * A confirmed disconnect disconnects. Only when another tab connected another account meanwhile, both
-   * known, it asks again, naming the account it would disconnect now.
+   * known, it does nothing but say so: disconnecting that one takes a fresh press.
    */
-  const confirmDisconnect = (asked = sync.view().account) => {
-    const now = sync.view().account;
-    const changed = !!asked && !!now && asked.id !== now.id;
+  const confirmDisconnect = () => {
+    const asked = connectionOf(sync.view());
     ui.open({
       type: 'confirm',
       title: 'Отключить синхронизацию?',
-      message: (changed ? 'Пространство теперь подключено к ' + now.email + '. ' : '')
-        + 'Синхронизация остановится только на этом устройстве. Заметки останутся здесь, а отправленное — в Google Drive.'
+      message: 'Синхронизация остановится только на этом устройстве. Заметки останутся здесь, а отправленное — в Google Drive.'
         + (sync.view().status.unsent > 0 ? ' Отправка последних изменений ещё не подтверждена: на этом устройстве они останутся.' : ''),
       confirmLabel: 'Отключить',
       destructive: true,
       onConfirm: () => {
-        const then = sync.view().account;
-        if (now && then && now.id !== then.id) return confirmDisconnect(now);
+        const now = sync.view();
+        if (now.account && !same(asked, connectionOf(now))) {
+          return show({ text: 'Пространство теперь подключено к ' + now.account.email + '. Чтобы отключить его, нажмите «Отключить» ещё раз.' }, connectionOf(now));
+        }
         void disconnect();
       },
     });
@@ -282,6 +291,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
 
   const signIn = () => run('signin', async () => {
     const stop = new AbortController();
+    const began = connectionOf(sync.view());
     live.current.signIn = stop;
     try {
       await sync.signIn(stop.signal);
@@ -290,7 +300,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       const email = sync.view().account?.email;
       show(e instanceof WrongAccount
         ? { text: email ? 'Это другой аккаунт. Войдите в ' + email + ': к нему подключено пространство.' : 'Это другой аккаунт. Войдите в тот, к которому подключено пространство.', state: 'signin' }
-        : { text: connectProblem(e), state: 'signin' });
+        : { text: connectProblem(e), state: 'signin' }, began);
     } finally {
       if (live.current.signIn === stop) live.current.signIn = null;
     }
@@ -323,7 +333,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   if (!connected && step.kind === 'offer') {
     const { offer } = step;
     return (
-      <View style={styles.card} accessibilityLiveRegion="polite">
+      <View key="offer" style={styles.card} accessibilityLiveRegion="polite">
         <Heading at={heading} style={styles.strong}>{offer.account.email}</Heading>
         <Text style={text.body}>
           На этом устройстве {pages(offer.here)}, в Google Drive {offer.cloud ? pages(offer.cloud) : 'страниц пока нет'}.
@@ -331,7 +341,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
         <Text style={styles.note}>Страницы в корзине не посчитаны, но синхронизируются тоже.</Text>
         {offer.cloud > 0 && (
           <Text style={styles.note}>
-            Страницы объединятся: если текст страницы здесь и в облаке отличается, появится её копия. Удалённые насовсем страницы могут вернуться.
+            Страницы объединятся: если страница здесь и в облаке различается, может появиться её копия. Удалённые насовсем страницы могут вернуться.
           </Text>
         )}
         {problemView}
@@ -346,7 +356,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   if (!connected) {
     const asking = step.kind === 'asking';
     return (
-      <View style={styles.card}>
+      <View key="start" style={styles.card}>
         <Heading at={heading} style={text.body}>Заметки будут одинаковыми на всех устройствах, где вы подключите тот же аккаунт Google.</Heading>
         <Text style={styles.note}>
           Заметки, в том числе из корзины, будут храниться в вашем Google Drive, в папке «mael». Они не защищены сквозным шифрованием: технически Google может их прочитать.
@@ -369,7 +379,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   // The window's part: once signed in, signIn() still waits for the exchange, and nothing is to cancel.
   const signingIn = busy === 'signin' && view.status.state === 'signin';
   return (
-    <View style={styles.card}>
+    <View key="connected" style={styles.card}>
       <Heading at={heading} style={styles.strong}>{view.account ? 'Google Drive · ' + view.account.email : 'Google Drive'}</Heading>
       <View accessibilityLiveRegion="polite" style={styles.status}>
         <Text style={[styles.strong, words.alarm && { color: color.dangerText }]}>{words.title}</Text>
@@ -409,7 +419,7 @@ function connectProblem(e: unknown): string {
   if (e instanceof UpdateNeeded) return 'В Google Drive есть данные новой версии приложения. Обновите mael, чтобы подключить синхронизацию.';
   if (e instanceof CloudError) return 'Не удалось связаться с Google Drive. Попробуйте ещё раз.';
   // Not the cloud: this device's own storage did not answer.
-  return 'Не удалось прочитать данные на этом устройстве. Попробуйте ещё раз.';
+  return 'Не удалось прочитать или сохранить данные на этом устройстве. Попробуйте ещё раз.';
 }
 
 const useStyles = themed(({ color, text }) => StyleSheet.create({

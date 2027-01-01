@@ -46,19 +46,43 @@ export function useDialogLayer(active = true) {
       }
     }
 
-    if (!layer.contains(document.activeElement)) tabStops(layer)[0]?.focus({ preventScroll: true });
+    // The first focus never lands on a control that cannot be undone.
+    if (!layer.contains(document.activeElement)) tabStops(layer).find((node) => node.dataset.destructive !== 'true')?.focus({ preventScroll: true });
     const trap = (event: KeyboardEvent) => {
       if (event.key !== 'Tab' || layer.inert) return;
       const stops = tabStops(layer);
       event.preventDefault();
       if (!stops.length) return;
-      const index = stops.indexOf(document.activeElement as HTMLElement);
-      const next = index < 0 ? (event.shiftKey ? stops.length - 1 : 0)
+      const active = document.activeElement as HTMLElement | null;
+      let index = stops.indexOf(active as HTMLElement);
+      // Focus on something that is no tab stop itself (a heading the screen focused): go on from where it is.
+      if (index < 0 && active && layer.contains(active)) {
+        const after = stops.findIndex((node) => active.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING);
+        index = event.shiftKey ? (after < 0 ? stops.length : after) : (after < 0 ? 0 : after) - 1;
+      }
+      const next = index < 0 && !layer.contains(active) ? (event.shiftKey ? stops.length - 1 : 0)
         : (index + (event.shiftKey ? -1 : 1) + stops.length) % stops.length;
       stops[next].focus();
     };
+    // A key already held down when the dialog opened presses nothing in it: its repeats and its release
+    // are dropped, so that a held Enter cannot confirm a dialog that appeared under it.
+    const downHere = new Set<string>();
+    const held = (event: KeyboardEvent) => {
+      if (layer.inert) return;
+      if (event.type === 'keydown' && !event.repeat) return void downHere.add(event.code);
+      if (downHere.has(event.code)) {
+        if (event.type === 'keyup') downHere.delete(event.code);
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    document.addEventListener('keydown', held, true);
+    document.addEventListener('keyup', held, true);
     document.addEventListener('keydown', trap, true);
     return () => {
+      document.removeEventListener('keydown', held, true);
+      document.removeEventListener('keyup', held, true);
       document.removeEventListener('keydown', trap, true);
       for (const node of siblings) node.inert = false;
       // A navigation or a creation has a new focus destination of its own.

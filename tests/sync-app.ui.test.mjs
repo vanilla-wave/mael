@@ -245,7 +245,7 @@ test('connect from the settings with a count, an edit reaches the second profile
   const b = await profile(t);
   const second = await connect(b.page, '03');
   assert.equal(counted(second, 'в Google Drive'), here);
-  assert.match(second, /Страницы объединятся: если текст страницы здесь и в облаке отличается, появится её копия/);
+  assert.match(second, /Страницы объединятся: если страница здесь и в облаке различается, может появиться её копия/);
   await b.page.keyboard.press('Escape');
   await b.page.getByRole('link', { name: 'Путешествия и маршруты', exact: true }).first().waitFor();
 
@@ -502,33 +502,70 @@ test('edits unsent for long show a quiet sign', async (t) => {
   await settings(page).getByText('Есть неотправленные изменения', { exact: false }).waitFor();
 });
 
-test('a failed disconnect still shows after the settings close, and goes once another tab disconnects', async (t) => {
+test('a disconnect that fails after the settings closed says so in a toast; one about a connection that is gone says nothing', async (t) => {
   freshCloud();
   const { page, context } = await profile(t);
   await connect(page);
   // The next disconnect fails, when the test says so.
-  await page.evaluate((handle) => {
+  const failing = () => page.evaluate((handle) => {
     const sync = window[handle];
+    window.realDisconnect ??= sync.disconnect;
     sync.disconnect = () => new Promise((resolve, reject) => (window.failDisconnect = () => reject(new Error('storage'))));
   }, HANDLE);
-  await button(page, 'Отключить').click();
-  await page.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  const confirmDisconnect = async (where) => {
+    await button(where, 'Отключить').click();
+    await where.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  };
+  await failing();
+  await confirmDisconnect(page);
   await page.keyboard.press('Escape');
   await settings(page).waitFor({ state: 'detached' });
   await page.evaluate(() => window.failDisconnect());
+  await page.getByText('Не удалось отключить синхронизацию. Попробуйте ещё раз.').waitFor();
+  // Still connected: "Отключить" is the way to try again; the failure does not wait in the section.
   await openSettings(page);
-  await settings(page).getByRole('alert').getByText('Не удалось отключить синхронизацию.').waitFor();
-  await button(page, 'Попробовать снова').waitFor();
+  assert.equal(await settings(page).getByRole('alert').count(), 0);
+  assert.notEqual(await button(page, 'Отключить').getAttribute('aria-disabled'), 'true');
 
-  // Another tab disconnects: the failure was about a connection that is gone, and it goes with it.
+  // Fails late, after another tab disconnected and connected another account: it concerns nobody.
+  await failing();
+  await confirmDisconnect(page);
   const other = await context.newPage();
   await other.goto(base);
   await other.getByText('Сохранено', { exact: true }).waitFor();
   await openSettings(other);
-  await button(other, 'Отключить').click();
-  await other.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
-  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  await confirmDisconnect(other);
+  await button(other, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  drive.user = { ...BOB };
+  await allow(await signInWindow(other, 'Подключить Google Drive'));
+  await button(other, 'Подключить').click();
+  await until(other, 'synced');
+  await settings(page).getByText('Google Drive · bob@example.com').waitFor({ timeout: 15000 });
+  await page.evaluate(() => window.failDisconnect());
+  await page.waitForTimeout(500);
   assert.equal(await settings(page).getByRole('alert').count(), 0);
+  assert.equal(await page.getByText('Не удалось отключить синхронизацию', { exact: false }).count(), 0);
+  assert.equal((await view(page)).status.state, 'synced');
+});
+
+test('a held Enter that opens the disconnect confirmation does not confirm it; the first focus is "Отмена"', async (t) => {
+  freshCloud();
+  const { page } = await profile(t);
+  await connect(page);
+  await button(page, 'Отключить').focus();
+  await page.keyboard.down('Enter');
+  const asked = page.getByRole('dialog', { name: 'Отключить синхронизацию?' });
+  await asked.waitFor();
+  for (let i = 0; i < 5; i++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await page.waitForTimeout(300);
+  assert.equal(await asked.count(), 1, 'still asking');
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Отмена');
+  assert.equal((await view(page)).status.state, 'synced');
+  // A fresh press does what it says.
+  await asked.getByRole('button', { name: 'Отключить' }).focus();
+  await page.keyboard.press('Enter');
+  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
 });
 
 test('signing in again can be cancelled in the settings; the revoke link opens from the keyboard', async (t) => {
@@ -621,8 +658,10 @@ test('by keyboard: the focus goes to each new card\'s heading, and a space or En
   await page.keyboard.press('Enter');
   await page.waitForTimeout(500);
   assert.equal((await view(page)).status.state, 'off');
-  // Tab reaches "Подключить"; Enter there connects, and the focus goes to the connection's heading.
-  await button(page, 'Подключить').focus();
+  // Tab from the heading goes on into the card, to "Подключить"; Enter there connects, and the focus
+  // goes to the connection's heading.
+  await page.keyboard.press('Tab');
+  assert.equal((await focused(page)).text, 'Подключить');
   await page.keyboard.press('Enter');
   await until(page, 'synced');
   await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
@@ -675,6 +714,47 @@ test('another tab disconnects while this one waits for the sign-in window: the s
   });
   assert.equal(await settings(page).getByText('Войдите в Google в открывшемся окне.').count(), 0);
   await left.close();
+});
+
+test('a disconnect that fails after another tab disconnected says nothing; focus on "Войти снова" goes to the new heading', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await connect(page);
+  await page.evaluate((handle) => {
+    const sync = window[handle];
+    window.realDisconnect = sync.disconnect;
+    sync.disconnect = () => new Promise((resolve, reject) => (window.failDisconnect = () => reject(new Error('storage'))));
+  }, HANDLE);
+  await button(page, 'Отключить').click();
+  await page.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  const other = await context.newPage();
+  await other.goto(base);
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  await openSettings(other);
+  await button(other, 'Отключить').click();
+  await other.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  await page.evaluate(() => window.failDisconnect());
+  await page.waitForTimeout(500);
+  assert.equal(await settings(page).getByRole('alert').count(), 0);
+  assert.equal(await page.getByText('Не удалось отключить синхронизацию', { exact: false }).count(), 0);
+
+  // Signing in again, the focus on its button; another tab disconnects: the start's heading takes it.
+  await page.evaluate(() => (window.maelSync.disconnect = window.realDisconnect));
+  await page.keyboard.press('Escape');
+  await connect(page);
+  await page.reload();
+  await page.getByText('Сохранено', { exact: true }).waitFor();
+  await until(page, 'signin');
+  await openSettings(page);
+  await button(page, 'Войти снова').focus();
+  await other.reload();
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  await openSettings(other);
+  await button(other, 'Отключить').click();
+  await other.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
 });
 
 test('a cloud of a newer version before connecting asks to update mael, with no retry', async (t) => {

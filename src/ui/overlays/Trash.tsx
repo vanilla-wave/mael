@@ -50,9 +50,10 @@ export function confirmPurge(ui: Ui, id: string, sync: CloudSync | null) {
         ui.toast('Корзина изменилась. Проверьте список ещё раз.');
         return;
       }
-      // Connected or disconnected meanwhile: ask again, with the words for the connection as it is now.
+      // Connected or disconnected meanwhile: what the confirmation said of the other devices is not true
+      // any more. Nothing is deleted; the person looks again and presses again.
       const connectedNow = !!sync && sync.view().status.state !== 'off';
-      if (connectedNow !== connected) return confirmPurge(ui, id, sync);
+      if (connectedNow !== connected) return ui.toast('Синхронизация изменилась. Проверьте ещё раз.');
       ui.store.purge(id);
     }, 'Не удалось удалить заметку'),
   });

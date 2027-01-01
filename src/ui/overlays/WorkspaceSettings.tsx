@@ -33,7 +33,11 @@ export default function WorkspaceSettings({ section }: { section?: 'sync' }) {
   const scroll = useRef<ScrollView>(null);
   // Where the sync section begins; opened from the sign, it is scrolled to once, not on every change.
   const syncAt = useRef<{ y: number; shown: boolean }>({ y: 0, shown: section !== 'sync' });
-  const reveal = () => scroll.current?.scrollTo({ y: syncAt.current.y, animated: true });
+  // Not while the person types in a field: it stays in sight.
+  const typing = () => isWeb
+    ? document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement
+    : !!TextInput.State.currentlyFocusedInput?.();
+  const reveal = () => !typing() && scroll.current?.scrollTo({ y: syncAt.current.y, animated: true });
   const submit = () => {
     if (!name.trim()) return setError('Введите название пространства.');
     if (draft && draft.base !== workspaceName && name.trim() !== workspaceName) {
