@@ -45,7 +45,7 @@ test('the phone: the same marker on every start, a new one where the cache lost 
   assert.equal(markedPlace(() => { throw new Error('No cache directory'); }, () => 'fifth'), 'fifth');
 });
 
-test('the desktop: the same hash for the same computer, user and marker; another when any of them changes', async () => {
+test('the desktop: the same hash for the same computer, user and marker; another when any of them changes, none without a computer id', async () => {
   const facts = { machine: '4c4c4544-0042', home: '/home/anna', arch: 'x64', mark: 'm1' };
   const here = await placeOf(facts);
   assert.match(here!, /^[0-9a-f]{32}$/);
@@ -54,9 +54,11 @@ test('the desktop: the same hash for the same computer, user and marker; another
   assert.notEqual(await placeOf({ ...facts, home: '/home/boris' }), here, 'another user');
   // A backup restored on this computer brings no marker: the cache folder is not in it.
   assert.notEqual(await placeOf({ ...facts, mark: 'm2' }), here, 'restored here');
-  // Without the computer's id or the marker nothing is known: no guess two computers could share.
+  // Without the computer's id nothing is known: no guess two computers could share.
   assert.equal(await placeOf({ ...facts, machine: '' }), null);
-  assert.equal(await placeOf({ ...facts, mark: '' }), null);
+  // Without a marker the computer still counts: a copy to another computer is another place.
+  assert.match((await placeOf({ ...facts, mark: '' }))!, /^[0-9a-f]{32}$/);
+  assert.notEqual(await placeOf({ ...facts, mark: '' }), await placeOf({ ...facts, machine: '4c4c4544-0043', mark: '' }));
 });
 
 test('the desktop marker: kept in the cache folder, made where it is missing, empty where it cannot be kept', async () => {
@@ -68,8 +70,8 @@ test('the desktop marker: kept in the cache folder, made where it is missing, em
   assert.notEqual(await marker(join(dir, 'mael')), first, 'a new one after the folder went');
   await writeFile(join(dir, 'file'), '');
   assert.equal(await marker(join(dir, 'file', 'mael')), '', 'cannot be kept');
-  assert.match(cacheDir('/Users/anna', 'darwin'), /Library\/Caches\/mael$/);
-  assert.match(cacheDir('/home/anna', 'linux', {}), /\.cache\/mael$/);
+  assert.equal(cacheDir('/Users/anna', 'darwin'), join('/Users/anna', 'Library', 'Caches', 'mael'));
+  assert.equal(cacheDir('/home/anna', 'linux', {}), join('/home/anna', '.cache', 'mael'));
   await rm(dir, { recursive: true });
 });
 

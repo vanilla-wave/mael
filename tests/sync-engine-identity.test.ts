@@ -445,3 +445,10 @@ test('the upload order reads no packet when the outbox holds one id, and each on
   const two = inOrder([packet('a', 1, { z: 2 }), packet('z', 2), packet('z', 1)], parse);
   assert.deepEqual([two.map((p) => p.device + p.seq), parses], [['z1', 'z2', 'a1'], 3]);
 });
+
+test('the upload order takes a packet with more pages than a call takes arguments', () => {
+  const pages = Array.from({ length: 200_000 }, (_, i) => ({ id: 'n' + i, base: { z: 1 }, purged: true }));
+  const big: [string, string] = ['out:a.1', JSON.stringify({ format: 1, kind: 'packet', device: 'a', seq: 1, pages })];
+  const small: [string, string] = ['out:z.1', JSON.stringify({ format: 1, kind: 'packet', device: 'z', seq: 1, pages: [] })];
+  assert.deepEqual(inOrder([big, small]).map((p) => p.device), ['z', 'a']);
+});

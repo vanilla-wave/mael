@@ -363,7 +363,12 @@ export function inOrder(outbox: Array<[string, string]>, parse: typeof parsePack
   if (new Set(stored.map((p) => p.device)).size < 2) return stored;
   const left = stored.map((p) => {
     const parsed = parse(p.bytes);
-    return { ...p, needs: joined({ [p.device]: p.seq - 1 }, ...(parsed.ok ? parsed.value.pages.map((c) => ('root' in c ? c.after ?? {} : c.base)) : [])) };
+    // A page at a time: a packet may hold more pages than a call takes arguments.
+    const needs: Clock = { [p.device]: p.seq - 1 };
+    for (const c of parsed.ok ? parsed.value.pages : []) {
+      for (const [d, s] of Object.entries('root' in c ? c.after ?? {} : c.base)) needs[d] = Math.max(needs[d] ?? 0, s);
+    }
+    return { ...p, needs };
   });
   const order: typeof left = [];
   while (left.length) {

@@ -51,8 +51,8 @@ async function marker(dir) {
 
 /**
  * A hash of the computer's id, the user's home folder, the architecture and a marker in the user's cache
- * folder, kept for this profile folder; nothing that moves with a network. Null when the computer's id or the
- * marker is missing, or finding them takes too long: unknown,
+ * folder, kept for this profile folder; nothing that moves with a network. Without a marker, the rest still
+ * tells computers apart. Null when the computer's id is missing, or finding it takes too long: unknown,
  * so sync changes nothing, rather than a guess two computers could share.
  */
 async function placeOf(facts, profile = '') {
@@ -61,7 +61,7 @@ async function placeOf(facts, profile = '') {
     // One marker per profile folder: another folder on this computer is another place.
     const folder = path.join(cacheDir(home), crypto.createHash('sha256').update(profile).digest('hex').slice(0, 16));
     const { machine, arch, mark } = facts ?? { machine: await machineId(), arch: os.arch(), mark: await marker(folder) };
-    if (!machine || !mark) return null;
+    if (!machine) return null;
     return crypto.createHash('sha256').update(['mael-place', machine, home, arch, mark].join('\0')).digest('hex').slice(0, 32);
   } catch {
     return null;
