@@ -306,11 +306,12 @@ function lone(clock: Clock, given: Clock, listed: (name: string) => boolean): Cl
 }
 
 /** A failed read stops only that file, kept for the status; access and the cloud's pace stop the exchange. */
-function onlyThisFile(e: unknown, fail: Fail): null {
+function onlyThisFile(e: unknown, fail: Fail, again = false): null {
   if (!ofConnection(e)) throw e;
   if (stops(e)) [fail.error, fail.stop] = [e, true];
   else fail.error ??= e;
-  if (e instanceof CloudError && e.kind === 'offline' && (fail.offline = (fail.offline ?? 0) + 1) >= 2) fail.down = true;
+  // Another copy of the same name counts once.
+  if (!again && e instanceof CloudError && e.kind === 'offline' && (fail.offline = (fail.offline ?? 0) + 1) >= 2) fail.down = true;
   return null;
 }
 
@@ -491,7 +492,8 @@ export class SyncEngine {
   async preview(): Promise<SyncPreview> {
     const counted = await this.jobs.add(async (signal) => {
       const cloud = await this.fetchCloud(signal);
-      if (cloud.error) throw cloud.error;
+      // A file that cannot be read now is not counted; the line down, access or the cloud's pace are an answer.
+      if (cloud.error && (cloud.down || stops(cloud.error))) throw cloud.error;
       const { replica } = fromCloud('preview', cloud, null);
       const read = await this.load(signal, 'all');
       const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
@@ -1072,7 +1074,7 @@ export class SyncEngine {
           if (e instanceof UpdateNeeded || signal.aborted) throw e;
           // For the line: tried again later, unmarked. The next copy may read.
           if (ofConnection(e)) {
-            onlyThisFile(e, fail);
+            onlyThisFile(e, fail, later.length > 0);
             if (fail.stop) fail.at ??= name;
             later.push(id);
             if (fail.stop || fail.down) break;
@@ -1209,11 +1211,10 @@ export class SyncEngine {
     const { takes, based } = got;
     // A hole that stays after a full listing: the listed snapshots, newest first, while one stays; each that
     // holds more is taken in. Each is read once while the gap stays (the state keeps it, stored with what it
-    // gave), and none that a larger one of its maker read covers.
+    // gave).
     const looked = state.looked.filter((id) => (listing ? snapshots.some(([, f]) => f.id === id) : !removed.has(id)));
     const known = () => joined(clock, ...takes.map((t) => t.clock));
     const gap = (name = hole(known(), [...replica.waiting(), ...got.packets.values()])) => !!name && !(files[name] && !files[name].failed && !files[name].late);
-    const makers = new Set<string>();
     let owed: Clock | null = null;
     const take = (read: SyncSnapshot) => {
       takes.push(read);
@@ -1226,15 +1227,15 @@ export class SyncEngine {
     };
     // A housekeeping snapshot joining wanted and could not read, read since: taken in the same way.
     for (const read of based) if (!covers(known(), read.clock)) take(read);
+    // The search counts the line afresh: what the reader met does not cut it short.
+    [fail.offline, fail.down] = [0, false];
     if (listing) for (const [, f] of [...snapshots].sort(([a], [b]) => b - a)) {
       if (!gap() || fail.stop || fail.down) break;
       // One the reader has in its list it reads itself.
-      if (!looked.includes(f.id) && !makers.has(SNAPSHOT.exec(f.name)![2]) && !files[f.name]?.ids.includes(f.id)) {
-        const read = await this.trySnapshot(f.id, signal, fail);
-        if (isSnapshot(read)) looked.push(f.id);
-        if (isSnapshot(read) && !covers(known(), read.clock)) take(read);
-      }
-      if (looked.includes(f.id)) makers.add(SNAPSHOT.exec(f.name)![2]);
+      if (looked.includes(f.id) || files[f.name]?.ids.includes(f.id)) continue;
+      const read = await this.trySnapshot(f.id, signal, fail);
+      if (isSnapshot(read)) looked.push(f.id);
+      if (isSnapshot(read) && !covers(known(), read.clock)) take(read);
     }
     if (listing) await this.readFiles(files, skip, clock, BATCH, signal, fail, got, true);
     // Something was removed, or the cursor expired: which file it was is never asked. The check of a listing
@@ -1417,14 +1418,12 @@ export class SyncEngine {
     const [replica, recs] = [this.replica!, { ...state.recs }];
     const clock = replica.applied();
     const applied = Object.fromEntries(Object.entries(state.debt).map(([d, s]) => [d, Math.min(s, clock[d] ?? 0)]));
-    // Every recovery snapshot still to read was tried in this exchange: one that failed covers nothing. But one
-    // named as this device would write it now is its own whose answer was lost: nothing is written again until
-    // that one reads, or reads as gone.
+    // Every recovery snapshot still to read was tried in this exchange: one that failed covers nothing. But an
+    // unread one of this device's own is one whose answer was lost: nothing is written again until it reads,
+    // reads as gone, or an hour has passed, so one that never reads does not hold the debt open for good.
     const name = `r.${total(clock)}.${replica.device}.json`;
-    // It holds off an hour at most: one that never reads does not hold the debt open for good.
-    const age = this.now() - (state.files[name]?.at ?? 0);
-    const mine = !!state.files[name] && state.files[name].failed !== 'missing' && age >= 0 && age < HOUR;
-    if (!covers(paid(recs), state.debt) && outKeys(read).some((key) => !this.sent.has(key))) return true;
+    const mine = Object.entries(state.files).some(([n, f]) => RECOVERY.exec(n)?.[2] === replica.device && f.failed !== 'missing' &&
+      this.now() - (f.at ?? 0) >= 0 && this.now() - (f.at ?? 0) < HOUR);
     if (!covers(paid(recs), applied) && !mine) {
       const file = await this.cloud.create(name, new TextEncoder().encode(encodeSnapshot(replica.snapshot())), signal).catch((e: unknown) => {
         if (signal.aborted || ofConnection(e)) throw e;
@@ -1491,7 +1490,7 @@ export class SyncEngine {
     const owed = lone(snapshot?.clock ?? {}, paid(got.recs), (name) => listed.has(name));
     return {
       snapshot, takes: got.takes, recs: got.recs, owed, packets: [...got.packets.values()], cursor: feed.cursor, files,
-      error: fail.error, total: most, racy: feed.removed.length > 0,
+      error: fail.error, down: !!fail.down, total: most, racy: feed.removed.length > 0,
     };
   }
 

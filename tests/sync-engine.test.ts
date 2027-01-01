@@ -3691,7 +3691,7 @@ test('a recovery snapshot that failed to read stops counting once a newer one of
   assert.equal(tries, 1, 'not read again');
 });
 
-test('a gap search takes a maker\'s newest snapshot and leaves its older ones alone', async () => {
+test('a gap search reads an older snapshot of a maker once at most', async () => {
   const c = cloud();
   const [x, y] = [Replica.create('X'), Replica.create('Y')];
   const d = await newcomer(c);
@@ -3706,7 +3706,7 @@ test('a gap search takes a maker\'s newest snapshot and leaves its older ones al
   let reads = 0;
   c.provider.read = (id, signal) => ((reads += id === older.id ? 1 : 0), read(id, signal));
   await hours(d, 3);
-  assert.equal(reads, 0, 'the newer X snapshot already says what X can give');
+  assert.ok(reads <= 1, 'the older X snapshot is read once at most');
   assert.deepEqual(namesOf(d), ['x1', 'x2', 'x3']);
   assert.equal(d.engine.status().file, 'p.Y.1.json');
 });
@@ -5337,4 +5337,30 @@ test('a retry that produces a readable copy after two unreadable ones', async ()
   await putPacket(c,p);
   await hours(d,20);
   assert.deepEqual(namesOf(d),['x']);
+});
+
+test('two copies of one packet that time out count once: the next file is still read', async () => {
+  const c = cloud();
+  const d = await newcomer(c);
+  await hours(d, 2);
+  const x = Replica.create('X');
+  const p = made(x, 'x1');
+  const a = await putPacket(c, p);
+  const b = await putPacket(c, p);
+  await putPacket(c, made(Replica.create('Z'), 'z1'));
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => ([a.id, b.id].includes(id) ? Promise.reject(new CloudError('offline', 'Timeout')) : read(id, signal));
+  await d.engine.sync();
+  assert.ok(namesOf(d).includes('z1'));
+});
+
+test('a preview counts what it can read: one snapshot that times out does not refuse it', async () => {
+  const c = cloud();
+  const x = Replica.create('X');
+  for (const t of ['x1', 'x2']) await putPacket(c, made(x, t));
+  const s = await putSnapshot(c, x, 's');
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === s.id ? Promise.reject(new CloudError('offline', 'Timeout')) : read(id, signal));
+  const d = await device(c, {}, {});
+  assert.equal((await d.engine.preview()).cloud, 2);
 });
