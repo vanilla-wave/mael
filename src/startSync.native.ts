@@ -25,7 +25,7 @@ export function startSync(backend: Backend): CloudSync {
     memory,
     alone: true,
     // Caches travel in no backup (iOS) and no transfer (Android): a restored phone is another place.
-    engine: { place: markedPlace(new File(Paths.cache, 'mael-place'), newId) },
+    engine: { place: markedPlace(() => new File(Paths.cache, 'mael-place'), newId) },
   });
   // The phone tells no network change without another library: coming to the front wakes it.
   if (sync.available) AppState.addEventListener('change', (state) => state === 'active' && sync.wake());

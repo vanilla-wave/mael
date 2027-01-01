@@ -358,3 +358,27 @@ test('a state from before places takes a new id once when the platform gives a p
     assert.equal(idOf(a) !== id, changes, 'and only once');
   }
 });
+
+test('packets under the id it had go up before those under the new one, whichever id sorts first', async () => {
+  const c = cloud();
+  const [a, b] = await pair(c);
+  const old = idOf(a);
+  await edit(a, 'weekly', 'Первая');
+  await packaged([a]);
+  a.engine.stop();
+  const k = await copyOf(c, a);
+  await edit(k, 'weekly', 'Вторая');
+  // The new id sorts before the old one; the upload of the old packet fails.
+  const { randomUUID } = globalThis.crypto;
+  Object.defineProperty(globalThis.crypto, 'randomUUID', { value: () => '00000000-0000-4000-8000-000000000000', configurable: true, writable: true });
+  c.fault((name) => (name === `p.${old}.2.json` ? 'refuse' : undefined));
+  try {
+    await k.engine.sync();
+  } finally {
+    Object.defineProperty(globalThis.crypto, 'randomUUID', { value: randomUUID, configurable: true, writable: true });
+  }
+  assert.ok(idOf(k) < old);
+  assert.deepEqual((await c.files()).filter((f) => f.name.startsWith(`p.${idOf(k)}.`)), [], 'nothing under the new id before the old packet');
+  await settle(c, [b, k]);
+  assert.ok(titles(b).includes('Вторая'));
+});

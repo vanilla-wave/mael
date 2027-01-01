@@ -141,6 +141,8 @@ function googleClient() {
 }
 
 let google = null;
+// Where this installation runs (place.cjs), read once at launch; null: unknown.
+let place = null;
 
 // Sign-in and Drive requests run here, never in the window, which keeps its network lock.
 function setUpGoogle() {
@@ -231,7 +233,7 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       preload: path.join(__dirname, 'preload.cjs'),
-      additionalArguments: [...(google?.available ? ['--mael-google-available'] : []), `--mael-place=${placeOf()}`],
+      additionalArguments: [...(google?.available ? ['--mael-google-available'] : []), ...(place ? [`--mael-place=${place}`] : [])],
       nodeIntegration: false,
       webSecurity: true,
       spellcheck: true,
@@ -279,7 +281,7 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
     const webRoot = resolveWebRoot();
     if (!webRoot) {
       const { dialog } = require('electron');
@@ -291,6 +293,7 @@ if (!app.requestSingleInstanceLock()) {
     lockDownSession();
     setUpGoogle();
     buildMenu(!app.isPackaged);
+    place = await placeOf().catch(() => null);
     createWindow();
 
     app.on('activate', () => {

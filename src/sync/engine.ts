@@ -1372,10 +1372,14 @@ export class SyncEngine {
     }
   }
 
-  /** Uploads stored packets in order. After a disconnect in another tab the short queue still finishes: harmless files. */
+  /**
+   * Uploads stored packets in order, those under an id it had before first: its packets under the new one are
+   * made on them. After a disconnect in another tab the short queue still finishes: harmless files.
+   */
   private async upload(outbox: Array<[string, string]>, signal: AbortSignal) {
+    const own = this.replica?.device;
     const queue = outbox.map(([key, bytes]) => ({ key, bytes, device: key.slice(OUT.length).split('.')[0], seq: Number(key.split('.')[1]) }))
-      .sort((x, y) => (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
+      .sort((x, y) => Number(x.device === own) - Number(y.device === own) || (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
     for (const { key, bytes, device, seq } of queue) {
       if (this.sent.has(key)) continue;
       await this.cloud.create(packetName(device, seq), new TextEncoder().encode(bytes), signal);

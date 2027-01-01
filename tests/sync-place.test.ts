@@ -1,10 +1,17 @@
 // Where an installation runs: the phone's marker in its cache, the desktop's hash of the computer and user.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { markedPlace, type MarkerFile } from '../src/sync/place';
 
-const { placeOf } = createRequire(import.meta.url)('../desktop/place.cjs') as { placeOf: (facts?: Record<string, string>) => string };
+const { placeOf, marker, cacheDir } = createRequire(import.meta.url)('../desktop/place.cjs') as {
+  placeOf: (facts?: Record<string, string>) => Promise<string | null>;
+  marker: (dir: string) => Promise<string>;
+  cacheDir: (home: string, platform?: string, env?: Record<string, string>) => string;
+};
 
 function file(text?: string, broken = false): MarkerFile & { text?: string } {
   const f = {
@@ -24,22 +31,38 @@ function file(text?: string, broken = false): MarkerFile & { text?: string } {
 
 test('the phone: the same marker on every start, a new one where the cache lost it, null when it cannot be kept', () => {
   const kept = file();
-  const place = markedPlace(kept, () => 'first');
+  const place = markedPlace(() => kept, () => 'first');
   assert.equal(place, 'first');
-  assert.equal(markedPlace(kept, () => 'second'), 'first', 'read back on the next start');
-  assert.equal(markedPlace(file(''), () => 'third'), 'third', 'an empty marker is none');
-  assert.equal(markedPlace(file(undefined, true), () => 'fourth'), null);
+  assert.equal(markedPlace(() => kept, () => 'second'), 'first', 'read back on the next start');
+  assert.equal(markedPlace(() => file(''), () => 'third'), 'third', 'an empty marker is none');
+  assert.equal(markedPlace(() => file(undefined, true), () => 'fourth'), null);
+  assert.equal(markedPlace(() => { throw new Error('No cache directory'); }, () => 'fifth'), null);
 });
 
-test('the desktop: the same hash for the same computer and user, another for either changed, nothing readable in it', () => {
-  const facts = { machine: '4c4c4544-0042', home: '/home/anna', arch: 'x64', cpu: 'Intel' };
-  const here = placeOf(facts);
-  assert.match(here, /^[0-9a-f]{32}$/);
-  assert.equal(placeOf({ ...facts }), here);
-  assert.notEqual(placeOf({ ...facts, machine: '4c4c4544-0043' }), here, 'another computer');
-  assert.notEqual(placeOf({ ...facts, home: '/home/boris' }), here, 'another user');
-  // The processor counts only when the system gives no machine id.
-  assert.equal(placeOf({ ...facts, cpu: 'AMD' }), here);
-  assert.notEqual(placeOf({ ...facts, machine: '', cpu: 'AMD' }), placeOf({ ...facts, machine: '' }));
-  assert.equal(placeOf(), placeOf(), 'this computer, twice');
+test('the desktop: the same hash for the same computer, user and marker; another when any of them changes', async () => {
+  const facts = { machine: '4c4c4544-0042', home: '/home/anna', arch: 'x64', mark: 'm1' };
+  const here = await placeOf(facts);
+  assert.match(here!, /^[0-9a-f]{32}$/);
+  assert.equal(await placeOf({ ...facts }), here);
+  assert.notEqual(await placeOf({ ...facts, machine: '4c4c4544-0043' }), here, 'another computer');
+  assert.notEqual(await placeOf({ ...facts, home: '/home/boris' }), here, 'another user');
+  // A backup restored on this computer brings no marker: the cache folder is not in it.
+  assert.notEqual(await placeOf({ ...facts, mark: 'm2' }), here, 'restored here');
+  // Without the computer's id or the marker nothing is known: no guess two computers could share.
+  assert.equal(await placeOf({ ...facts, machine: '' }), null);
+  assert.equal(await placeOf({ ...facts, mark: '' }), null);
+});
+
+test('the desktop marker: kept in the cache folder, made where it is missing, empty where it cannot be kept', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mael-place-'));
+  const first = await marker(join(dir, 'mael'));
+  assert.ok(first);
+  assert.equal(await marker(join(dir, 'mael')), first);
+  await rm(join(dir, 'mael'), { recursive: true });
+  assert.notEqual(await marker(join(dir, 'mael')), first, 'a new one after the folder went');
+  await writeFile(join(dir, 'file'), '');
+  assert.equal(await marker(join(dir, 'file', 'mael')), '', 'cannot be kept');
+  assert.match(cacheDir('/Users/anna', 'darwin'), /Library\/Caches\/mael$/);
+  assert.match(cacheDir('/home/anna', 'linux', {}), /\.cache\/mael$/);
+  await rm(dir, { recursive: true });
 });
