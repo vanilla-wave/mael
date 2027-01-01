@@ -153,7 +153,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   let operations = 0;
   let offers = 0;
   /** Storage could not be read when the sign-in was to be settled: the next read settles it. */
-  let due = false;
+  let due: boolean | 'launch' = false;
   /**
    * The connection this tab is making, from connect() until it settles. It alone owns the engine that
    * joins; cancel() and disconnect() stop it here and wait for its end.
@@ -263,10 +263,10 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    * wake() and sync(), here or from another tab: a file read that has run longer than the plain wait goes
    * (see limits.ts), and the engine goes again at once rather than waiting out the backoff of that read.
    */
-  function cutLongReads() {
-    if (!timing.cut() || !engine) return;
+  function cutLongReads(): Promise<void> {
+    if (!timing.cut() || !engine) return Promise.resolve();
     const target = engine;
-    void target.sync().then(() => target.sync()).catch(() => {});
+    return target.sync().then(() => target.sync()).catch(() => {});
   }
 
   /**
@@ -358,7 +358,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     // only while the notebook is bound, as no other tab can be signing in for a connection then.
     const launch = !launched;
     launched = true;
-    if (due || (launch && (id !== null || options.alone))) void settleSignIn(launch && !due).catch(() => {});
+    // A launch settle that could not read storage is retried as one.
+    if (due || (launch && (id !== null || options.alone))) void settleSignIn(due ? due === 'launch' : launch).catch(() => {});
     await learn();
   }
 
@@ -387,7 +388,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     if (what === 'saved') return engine?.edited();
     if (what === 'wake' || what === 'sync') {
       // As if pressed here: a read of this tab that runs longer than usual goes.
-      cutLongReads();
+      void cutLongReads();
       if (!engine || joining) return;
       return what === 'wake' ? engine.wake() : void engine.sync();
     }
@@ -419,7 +420,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         id = boundAccount(await (backend as SyncBackend).readSync());
       } catch {
         // Asked again, as the binding is: the read that succeeds settles it.
-        due = true;
+        due = launch && due !== true ? 'launch' : true;
         return missed();
       }
       due = false;
@@ -543,10 +544,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       } catch (e) {
         // A disconnect under way owns the engine until its records are gone; otherwise it stops here.
         if (disconnecting) await disconnecting.catch(() => {});
-        else made.stop();
+        // Not stopped before storage says: an engine that stays the notebook's keeps the tab lock.
         await refresh();
         // Bound to this account all the same (another tab, or storage unread): the engine is the notebook's.
         if (engine === made) start();
+        else made.stop();
         throw e;
       }
     }
@@ -674,10 +676,12 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       });
     },
     async sync() {
-      // "Sync now" does not wait for a read that has run longer than usual.
-      cutLongReads();
+      // "Sync now" does not wait for a read that has run longer than usual: it ends it, and resolves once
+      // the exchange after it is over.
+      const again = cutLongReads();
       if (unknown) void refresh();
       await chain;
+      await again;
       if (!engine || joining) return;
       // A tab that waits for the lock exchanges nothing itself: the tab that holds it does, at once.
       (backend as SyncBackend).nudge('sync');
@@ -704,7 +708,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     },
     wake() {
       // Back to the front, or the network is back: a read that has run longer than usual goes.
-      cutLongReads();
+      void cutLongReads();
       if (unknown) void refresh();
       if (!engine || joining) return;
       engine.wake();

@@ -1403,3 +1403,50 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
   await b.sync.sync();
   await until('arrived', () => title(a, 'weekly') === 'Издалека', 1500);
 });
+
+test('sync now ends a read that hangs and resolves once the exchange after it is over', async () => {
+  accounts();
+  const other = await profile().tab();
+  await connect(other, alice);
+  const platform = desktop();
+  let hang = false;
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
+    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    return fetch(url, init);
+  };
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 100, cutAfter: 50 } });
+  await connect(tab, alice);
+  hang = true;
+  await edit(other, 'weekly', 'Наконец');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  // Reads vanish a few times: the engine backs off longer each time.
+  for (let n = 0; n < 3; n++) await tab.sync.sync();
+  const reading = tab.sync.sync();
+  reading.catch(() => {});
+  await pause(70);
+  hang = false;
+  await tab.sync.sync();
+  assert.equal(title(tab, 'weekly'), 'Наконец');
+});
+
+test('a read of storage that fails after a disconnect during the first exchange keeps the lock', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  alice.stall(upload);
+  const connecting = offer.connect();
+  connecting.catch(() => {});
+  await until('uploading', () => alice.requests.some(upload));
+  await until('b follows', () => b.sync.view().account?.id === ALICE.permissionId || state(b) !== 'off');
+  const readSync = a.backend.readSync;
+  a.backend.readSync = () => Promise.reject(new Error('storage busy'));
+  await assert.rejects(a.sync.disconnect(), /storage busy|Could not read/);
+  a.backend.readSync = readSync;
+  await edit(b, 'weekly', 'Из B');
+  await until('sent by a', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('Из B')));
+  await pause(300);
+  assert.notEqual(state(b), 'signin');
+});
