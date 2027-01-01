@@ -1795,6 +1795,44 @@ test('a tab that asks for a sign-in follows a new connection made while its read
   await until('b says so', () => state(b) === 'synced', 4000);
 });
 
+test('a copied profile whose signed-in tab takes a new device id keeps the lock there: the tab without a token asks again behind it', async () => {
+  accounts();
+  const [p, q] = [profile(), profile()];
+  const original = await p.tab();
+  await connect(original, alice);
+  // The copy: everything the profile's database holds, in another one.
+  const filler = await q.tab();
+  const [from, at] = [await original.backend.readSync('all'), await filler.backend.readSync('all')];
+  await filler.backend.commitSync({ revision: at.revision, syncRevision: at.syncRevision, nextRevision: 'copy', put: from.notes as Array<[string, string]>, putRecords: from.records, clear: at.pending });
+  filler.close();
+  // The original goes on: the copy's next number is taken, and the copy takes a new id at its next exchange.
+  await edit(original, 'weekly', 'Оригинал');
+  await until('sent', () => sentBy(alice, 'Оригинал'));
+  original.close();
+  const grants: string[] = [];
+  const tab = (name: string) => {
+    const locks = { request: (lock: string, opts: LockOptions, grant: LockGrantedCallback<unknown>) => navigator.locks.request(lock, opts, (l) => (l && grants.push(name), grant(l))) };
+    return q.tab(q.web(), { engine: { editDelay: 30, interval: 1e9, lockName: q.name, random: () => 0.5, locks: locks as LockManager } });
+  };
+  const [a, b] = [await tab('a'), await tab('b')];
+  await until('both ask for a sign-in', () => state(a) === 'signin' && state(b) === 'signin');
+  const device = async () => (JSON.parse((await a.backend.readSync()).records.find(([key]) => key === 'state')![1]) as { device: string }).device;
+  const before = await device();
+  a.answer(alice);
+  await a.sync.signIn();
+  await until('a synced', () => state(a) === 'synced');
+  assert.notEqual(await device(), before);
+  grants.length = 0;
+  // B's save brings a look in A, which sees the id A took itself: A keeps the lock, and B stays in line.
+  await edit(b, 'travel', 'Правка B');
+  await until('sent by a', () => sentBy(alice, 'Правка B'));
+  await edit(b, 'travel', 'Ещё B');
+  await until('sent again', () => sentBy(alice, 'Ещё B'));
+  await until('b says so', () => state(b) === 'synced', 2000);
+  assert.equal(state(a), 'synced');
+  assert.deepEqual(grants, []);
+});
+
 /** A commit that writes the state record: the first one of a connect stores the binding. */
 const writesBinding = (commit: Parameters<SyncBackend['commitSync']>[0]) => !!commit.putRecords?.some(([key]) => key === 'state');
 const sentBy = (drive: FakeDrive, text: string) => [...drive.files.values()].some((f) => new TextDecoder().decode(f.data).includes(text));

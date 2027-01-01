@@ -519,9 +519,9 @@ export class SyncEngine {
   private lock: AbortController | null = null;
   private held = false;
   /**
-   * The binding (its device id) the lock, its place in line and a sign-in halt belong to. A binding new to
-   * this tab (another connect, or a copy that took a new id) starts over: the lock is asked for again,
-   * behind the tab that connected, and a sign-in halt goes.
+   * The binding (its device id) the lock, its place in line and a sign-in halt belong to: the last one this
+   * tab stored (write()) or saw. A binding new to this tab, stored by another (a connect, or a copy that
+   * took a new id there), starts over: the lock is asked for again, behind that tab, and a sign-in halt goes.
    */
   private binding: string | null = null;
   /** Settles once this tab knows whether it holds the lock. */
@@ -846,9 +846,15 @@ export class SyncEngine {
     return read;
   }
 
-  /** A commit is always waited for, also by an aborted job: storage answers, and what it wrote must be known. */
-  private write(commit: SyncCommit) {
-    return this.backend.commitSync(commit);
+  /**
+   * A commit is always waited for, also by an aborted job: storage answers, and what it wrote must be known.
+   * Every state this tab stores goes through here: its binding is this tab's own from then on, a device id
+   * taken here included, so a look that sees it keeps the lock.
+   */
+  private async write(commit: SyncCommit, state?: State) {
+    const putRecords = state ? [...(commit.putRecords ?? []), [STATE, JSON.stringify(state)] as [string, string]] : commit.putRecords;
+    await this.backend.commitSync(putRecords ? { ...commit, putRecords } : commit);
+    if (state) this.binding = state.device;
   }
 
   /** Replaces every storage fact from one read; none: they are unknown. */
@@ -1071,13 +1077,11 @@ export class SyncEngine {
           })(), signal);
           for (const p of made) putRecords.push([outKey(p.packet), p.bytes]);
           for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
-          putRecords.push([STATE, JSON.stringify(state)]);
-          const keep = new Set(putRecords.map(([key]) => key));
+          const keep = new Set([STATE, ...putRecords.map(([key]) => key)]);
           this.alive(signal);
           // In the tab lock, or next in its line, before the binding can be seen: a tab that follows the binding
           // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
           this.ask();
-          this.binding = device;
           await this.ready;
           this.alive(signal);
           try {
@@ -1086,7 +1090,7 @@ export class SyncEngine {
               // Left by an interrupted disconnect.
               removeRecords: keysOf(read).filter((key) => !keep.has(key)),
               clear: read.pending.filter((id) => !left.has(id)),
-            });
+            }, state);
           } catch (e) {
             if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
             throw e;
@@ -1635,9 +1639,9 @@ export class SyncEngine {
         try {
           await this.write({
             revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-            put, remove, putRecords: [...putRecords, [STATE, JSON.stringify(next)]], removeRecords: arrived,
+            put, remove, putRecords, removeRecords: arrived,
             clear,
-          });
+          }, next);
         } catch (e) {
           // Whether or not it was applied, the next read tells: the replica goes back (below). If the commit
           // was applied after all, the state's revision shows it, and the next exchange rebuilds.
@@ -1772,9 +1776,8 @@ export class SyncEngine {
       try {
         await this.write({
           revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-          putRecords: [[STATE, JSON.stringify({ ...now, gen, synced: complete ? time : now.synced })]],
           removeRecords: done,
-        });
+        }, { ...now, gen, synced: complete ? time : now.synced });
         this.alive(signal);
         this.gen = gen;
         for (const key of done) this.sent.delete(key);
@@ -1838,8 +1841,7 @@ export class SyncEngine {
     try {
       await this.write({
         revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-        putRecords: [[STATE, JSON.stringify({ ...state, gen, recs, debt, debtSince: 0, debtAt: 0 })]],
-      });
+      }, { ...state, gen, recs, debt, debtSince: 0, debtAt: 0 });
     } catch (e) {
       this.alive(signal);
       if (!(e instanceof StaleWrite)) throw e;
