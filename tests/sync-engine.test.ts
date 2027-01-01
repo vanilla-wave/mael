@@ -5825,10 +5825,18 @@ const PLACES: Array<[Where, boolean]> = [
 ];
 const WAKES = ['an announcement', 'wake()', 'an edit', 'sync now', 'the timer'] as const;
 // Only these have a timer when they are woken: elsewhere nothing is scheduled, so no timer can wake them.
-const TIMED: Where[] = ['holding, idle', 'after a failed look'];
+const TIMED: Where[] = ['holding, idle', 'in finish', 'after a failed look'];
+// Here the step T stands in follows the new binding by itself, before anything wakes it; elsewhere the wake-up
+// does, except where it reads nothing: wake() and an edit leave a halted tab as it is until it hears more.
+const PENDING: Where[] = ['in line', 'in an exchange, before the store', 'in the upload', 'after its upload'];
+const idle = (where: Where, wake: (typeof WAKES)[number]) => where === 'halted on sign-in' && (wake === 'wake()' || wake === 'an edit');
 
 for (const [where, signed] of PLACES) for (const wake of WAKES.filter((w) => w !== 'the timer' || TIMED.includes(where))) {
-  test(`connected again while a tab ${signed ? 'with' : 'without'} a token is ${where}, woken by ${wake}: one tab exchanges, no false sign-in`, async () => {
+  const how = PENDING.includes(where) ? `its step follows by itself, then ${wake}`
+    : idle(where, wake) ? `${wake} leaves it halted until it hears more`
+    : where === 'after a failed look' && wake === 'an edit' ? 'an edit, whose sooner retry follows'
+    : `woken by ${wake}`;
+  test(`connected again while a tab ${signed ? 'with' : 'without'} a token is ${where}; ${how}: one tab exchanges, no false sign-in`, async () => {
     const c = cloud();
     const locks = webLocks();
     const a = await device(c);
@@ -5941,7 +5949,11 @@ for (const [where, signed] of PLACES) for (const wake of WAKES.filter((w) => w !
     assert.ok(changed, 'the new binding is stored');
     phase = 'after';
     go();
-    await spin();
+    await advance(0);
+    const now = (JSON.parse((await a.backend.readSync()).records.find(([key]) => key === 'state')![1]) as { device: string }).device;
+    const followed = () => t['binding'] === now && !t['held'] && t['lock'] !== null && t['halt'] === null;
+    if (PENDING.includes(where)) assert.ok(followed(), 'its step follows the new binding by itself');
+    else assert.ok(!followed(), 'T has not followed yet');
     switch (wake) {
       case 'an announcement': t.start(); break;
       case 'wake()': t.wake(); break;
@@ -5956,10 +5968,11 @@ for (const [where, signed] of PLACES) for (const wake of WAKES.filter((w) => w !
         await advance(Math.max(0, t['due'] - clock.now));
         break;
     }
-    // What it set off runs before the late announcement: an edit's exchange after its delay. That alone makes T
-    // give up the lock.
-    await advance(EDIT);
-    assert.equal(t['held'], false, 'T gives up the lock before it hears of the new binding');
+    // What it set off runs before the late announcement, and nothing else: an edit's exchange after its delay,
+    // no other time. After a failed look an edit leaves the sooner retry in place, and that follows.
+    await advance(wake === 'an edit' ? EDIT : 0);
+    if (idle(where, wake)) assert.ok(!followed() && t['halt'] === 'auth', 'a halted tab stays as it is');
+    else assert.ok(followed(), 'T follows the new binding before it hears of it');
     // What T missed arrives late; after a failed look, the look it brings fails too. D's later commits are not
     // heard: it may not be able to make any (a full Drive), so T has to be right by itself.
     if (where === 'after a failed look') failRead = 1;
