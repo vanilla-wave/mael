@@ -1,6 +1,7 @@
 // Where an installation runs: the phone's marker in its cache, the desktop's hash of the computer and user.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -89,4 +90,11 @@ test('the desktop on this computer: one place per profile folder, the same on th
     else process.env.XDG_CACHE_HOME = before;
     await rm(dir, { recursive: true });
   }
+});
+
+test('the desktop marker: a pipe where the marker belongs is no marker and does not hold the launch', { skip: process.platform === 'win32' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mael-pipe-'));
+  execFileSync('mkfifo', [join(dir, 'place')]);
+  assert.equal(await marker(dir), '');
+  await rm(dir, { recursive: true });
 });

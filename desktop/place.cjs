@@ -43,7 +43,10 @@ function cacheDir(home, platform = process.platform, env = process.env) {
 /** A random marker kept in `dir`, a new one where there is none; '' when it cannot be kept. */
 async function marker(dir) {
   const file = path.join(dir, 'place');
-  const text = (await fs.readFile(file, 'utf8').catch(() => '')).trim();
+  // Only a plain file: reading a pipe would wait, and keep the app alive after it quits.
+  const kind = await fs.stat(file).catch(() => null);
+  if (kind && !kind.isFile()) return '';
+  const text = kind ? (await fs.readFile(file, 'utf8').catch(() => '')).trim() : '';
   if (text) return text;
   const made = crypto.randomUUID();
   return fs.mkdir(dir, { recursive: true }).then(() => fs.writeFile(file, made)).then(() => made, () => '');

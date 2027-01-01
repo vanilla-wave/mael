@@ -452,3 +452,22 @@ test('the upload order takes a packet with more pages than a call takes argument
   const small: [string, string] = ['out:z.1', JSON.stringify({ format: 1, kind: 'packet', device: 'z', seq: 1, pages: [] })];
   assert.deepEqual(inOrder([big, small]).map((p) => p.device), ['z', 'a']);
 });
+
+test('a place known before and unknown now is another place, and back again: a new id each time, nothing lost', async () => {
+  const c = cloud();
+  const [a, b] = await pair(c);
+  const ids = [idOf(a)];
+  // The first cold start on a new computer could not find out where it runs.
+  const k = await copyOf(c, a, 0, null);
+  await edit(k, 'travel', 'Неизвестно где');
+  await edit(a, 'reading', 'Оригинал');
+  await packaged([k, a]);
+  ids.push(idOf(k));
+  restart(c, k, newPlace());
+  await edit(k, 'ideas', 'Снова известно');
+  await k.engine.sync();
+  ids.push(idOf(k));
+  await settle(c, [a, b, k]);
+  assert.equal(new Set(ids).size, 3);
+  for (const t of ['Неизвестно где', 'Оригинал', 'Снова известно']) assert.ok(titles(b).includes(t), t);
+});

@@ -22,8 +22,9 @@
 // A restored backup or a copied profile would go on under the id of the original, and two devices under one
 // id make versions nobody can tell apart. So a copy is recognised before it makes anything: the state keeps
 // the place it was written in, and a device whose stored place is not the present one takes a new id first.
-// What it packaged before keeps its id and bytes; the original sends the same. Without a place (the web),
-// only packets under its id that it did not make tell it, as after a backup restored once the original is gone.
+// What it packaged before keeps its id and bytes; the original sends the same. A place known before and unknown
+// now counts as another one, and the other way round. A platform that never knows a place (the web) stays at
+// null: only packets under its id that it did not make tell it, as after a backup restored once the original is gone.
 
 import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../core';
 import { seed as examples } from '../seed';
@@ -64,7 +65,7 @@ export type SyncOptions = {
   provider: CloudProvider;
   /** Names the cloud and the account in it. Nothing is exchanged for records bound to another account. */
   account: string;
-  /** Where this installation runs, the same on every start there and another after a copy; null: unknown. */
+  /** Where this installation runs, the same on every start there and another after a copy; null: unknown, which differs from any known place. */
   place?: string | null;
   /** The example pages every fresh install starts with, as every device derives them. */
   seed?: Record<string, Note>;
@@ -1326,7 +1327,7 @@ export class SyncEngine {
       // on under a new id too. One a deletion hid is checked with cleanup, later.
       const own = replica.device;
       const taken = Math.max(pulled.listed[own] ?? 0, tops([...pulled.packets, ...replica.waiting()])[own] ?? 0, ...pulled.takes.map((t) => t.clock[own] ?? 0));
-      const elsewhere = this.place !== null && state.place !== this.place;
+      const elsewhere = (state.place ?? null) !== this.place;
       if (elsewhere || taken > (replica.applied()[own] ?? 0)) {
         replica = this.replica = Replica.restore({
           device: newId().replace(/-/g, ''), next: 1, snapshot: replica.snapshot(), waiting: replica.waiting(),
