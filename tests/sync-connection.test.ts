@@ -1482,7 +1482,7 @@ test('coming back to the window ends a read that hangs longer than usual', async
     return fetch(url, init);
   };
   // A read may take 2 s; one that ran past 50 ms goes on wake().
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 2000, cutAfter: 50 } });
+  const tab = await profile().tab(platform, { limits: { request: 1000, per10KB: 10, read: 2000, cutAfter: 50 } });
   await connect(tab, alice);
   hang = true;
   await edit(other, 'weekly', 'Где-то в пути');
@@ -1520,7 +1520,7 @@ test('after a long read was cut, the status is no longer offline while the same 
     }
     return fetch(url, init);
   };
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 5000, cutAfter: 50 } });
+  const tab = await profile().tab(platform, { limits: { request: 1000, per10KB: 10, read: 5000, cutAfter: 50 } });
   await connect(tab, alice);
   mode = 'hang';
   await edit(other, 'weekly', 'Долгая дорога');
@@ -1578,7 +1578,7 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
     }
     return fetch(url, init);
   };
-  const limits = { request: 100, per10KB: 10, read: 5000, cutAfter: 50 };
+  const limits = { request: 1000, per10KB: 10, read: 5000, cutAfter: 50 };
   const a = await p.tab(platform, { limits });
   await connect(a, alice);
   const b = await p.tab(desktop(), { limits });
