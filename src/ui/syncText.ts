@@ -21,8 +21,8 @@ export type SyncWords = {
 
 export const pages = (n: number) => n + ' ' + plural(n, 'страница', 'страницы', 'страниц');
 
-/** The words for a status; `pageTitle` names the page a `damaged` status points to. */
-export function syncWords(status: SyncStatus, pageTitle: (id: string) => string): SyncWords {
+/** The words for a status; `pageTitle` names the page a `damaged` status points to, null when there is none to open. */
+export function syncWords(status: SyncStatus, pageTitle: (id: string) => string | null): SyncWords {
   // `unsent` counts pages and packets together: how many pages, it does not say.
   const unsent = status.unsent > 0 ? 'Есть неотправленные изменения.' : '';
   switch (status.state) {
@@ -61,6 +61,13 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string)
         step: null, attention: true, alarm: true,
       };
     case 'damaged':
+      if (status.page && pageTitle(status.page) === null) {
+        return {
+          title: 'Одну страницу не удаётся отправить',
+          detail: 'Остальные страницы синхронизируются. На всякий случай сохраните архив.',
+          step: 'archive', attention: true, alarm: true,
+        };
+      }
       if (status.page) {
         return {
           title: 'Страницу «' + pageTitle(status.page) + '» не удаётся отправить',
@@ -69,7 +76,7 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string)
         };
       }
       return {
-        title: 'Файл в Google Drive не читается',
+        title: 'Файл в Google Drive не читается или пропал',
         detail: 'Заметки на этом устройстве в безопасности, остальное синхронизируется дальше. mael сам попробует прочитать файл снова: он может ещё загружаться в Google Drive. На всякий случай сохраните архив.',
         step: 'archive', attention: true, alarm: true,
       };

@@ -41,6 +41,10 @@ test('next steps: signing in again, and the page that cannot be sent by its titl
   const page = syncWords(status('damaged', { page: 'p1' }), title);
   assert.equal(page.step, 'page');
   assert.match(page.title, /«Планы»/);
+  // A page the store does not have: nothing to open, and no title to name.
+  const gone = syncWords(status('damaged', { page: 'gone' }), () => null);
+  assert.equal(gone.step, 'archive');
+  assert.doesNotMatch(gone.detail, /Откройте/);
   const file = syncWords(status('damaged', { file: 'p.device.1.json' }), title);
   assert.equal(file.step, 'archive');
   assert.match(file.detail, /в безопасности, остальное синхронизируется/);

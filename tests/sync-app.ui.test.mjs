@@ -245,7 +245,7 @@ test('connect from the settings with a count, an edit reaches the second profile
   const b = await profile(t);
   const second = await connect(b.page, '03');
   assert.equal(counted(second, 'в Google Drive'), here);
-  assert.match(second, /Страницы объединятся\. Текст не потеряется: если страницу меняли в двух местах, появится её копия/);
+  assert.match(second, /Страницы объединятся: если текст страницы здесь и в облаке отличается, появится её копия/);
   await b.page.keyboard.press('Escape');
   await b.page.getByRole('link', { name: 'Путешествия и маршруты', exact: true }).first().waitFor();
 
@@ -559,6 +559,122 @@ test('signing in again can be cancelled in the settings; the revoke link opens f
   const opened = page.waitForEvent('popup');
   await page.keyboard.press('Enter');
   assert.match((await opened).url(), /^https:\/\/myaccount\.google\.com\/permissions/);
+});
+
+/** Holds Drive's listing (the count, the first exchange) until the returned function is called. */
+async function holdListing(context) {
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await context.route('https://www.googleapis.com/drive/v3/**', async (route) => {
+    const at = new URL(route.request().url()).pathname;
+    if (route.request().method() !== 'OPTIONS' && (at.startsWith('/drive/v3/files') || at.startsWith('/drive/v3/changes'))) await held;
+    return route.fallback();
+  });
+  return release;
+}
+const focused = (page) => page.evaluate(() => {
+  const at = document.activeElement;
+  return { tag: at?.tagName, role: at?.getAttribute('role'), text: at?.textContent ?? '' };
+});
+
+test('typing in the name while the count comes keeps the focus and the text there: a space never confirms', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  const release = await holdListing(context);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  // The sign-in window is gone and the page has its focus back.
+  await page.bringToFront();
+  await page.waitForTimeout(300);
+  const name = settings(page).getByRole('textbox', { name: 'Название пространства' });
+  await name.click();
+  // The field selects its text on focus, a moment later; a page in the background may be late.
+  await page.waitForFunction(() => {
+    const at = document.activeElement;
+    return at instanceof HTMLInputElement && at.selectionStart === 0 && at.selectionEnd === at.value.length;
+  });
+  await name.press('End');
+  await page.keyboard.type(' ab');
+  release();
+  await button(page, 'Подключить').waitFor({ timeout: 15000 });
+  await page.keyboard.type(' cd');
+  assert.match(await name.inputValue(), / ab cd$/);
+  assert.equal((await focused(page)).tag, 'INPUT');
+  await page.waitForTimeout(500);
+  assert.equal((await view(page)).status.state, 'off');
+  assert.ok(![...drive.files.values()].some((f) => f.name.startsWith('p.')), 'nothing sent');
+});
+
+test('by keyboard: the focus goes to each new card\'s heading, and a space or Enter there confirms nothing', async (t) => {
+  freshCloud();
+  const { page } = await profile(t);
+  await openSettings(page);
+  await button(page, 'Подключить Google Drive').focus();
+  const popup = page.waitForEvent('popup');
+  await page.keyboard.press('Enter');
+  await allow(await popup);
+  await button(page, 'Подключить').waitFor({ timeout: 15000 });
+  await page.bringToFront();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
+  assert.equal((await focused(page)).text, 'alice@example.com');
+  await page.keyboard.press('Space');
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(500);
+  assert.equal((await view(page)).status.state, 'off');
+  // Tab reaches "Подключить"; Enter there connects, and the focus goes to the connection's heading.
+  await button(page, 'Подключить').focus();
+  await page.keyboard.press('Enter');
+  await until(page, 'synced');
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
+  assert.match((await focused(page)).text, /^Google Drive/);
+  // Disconnecting by keyboard: the focus goes to the start's heading.
+  await button(page, 'Отключить').focus();
+  await page.keyboard.press('Enter');
+  await page.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).press('Enter');
+  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
+});
+
+test('"Отключить" pressed while connecting, before the account is known, disconnects once confirmed', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await button(page, 'Подключить').waitFor({ timeout: 15000 });
+  const release = await holdListing(context);
+  await button(page, 'Подключить').click();
+  await button(page, 'Отключить').click();
+  const asked = page.getByRole('dialog', { name: 'Отключить синхронизацию?' });
+  await asked.waitFor();
+  release();
+  await page.waitForFunction((handle) => window[handle].view().account !== null, HANDLE, { timeout: 15000 });
+  await asked.getByRole('button', { name: 'Отключить' }).click();
+  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  assert.equal((await view(page)).status.state, 'off');
+});
+
+test('another tab disconnects while this one waits for the sign-in window: the start is usable at once', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await connect(page);
+  await page.reload();
+  await page.getByText('Сохранено', { exact: true }).waitFor();
+  await until(page, 'signin');
+  await openSettings(page);
+  const left = await signInWindow(page, 'Войти снова');
+  const other = await context.newPage();
+  await other.goto(base);
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  await openSettings(other);
+  await button(other, 'Отключить').click();
+  await other.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  await page.waitForFunction(() => {
+    const start = [...document.querySelectorAll('[role=button]')].find((b) => b.textContent === 'Подключить Google Drive');
+    return start && start.getAttribute('aria-disabled') !== 'true';
+  });
+  assert.equal(await settings(page).getByText('Войдите в Google в открывшемся окне.').count(), 0);
+  await left.close();
 });
 
 test('a cloud of a newer version before connecting asks to update mael, with no retry', async (t) => {

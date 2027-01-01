@@ -20,6 +20,8 @@ export function confirmPurge(ui: Ui, id: string, sync: CloudSync | null) {
   const snapshot = ui.store.getSnapshot();
   const ids = deletionGroup(snapshot, id);
   if (!ids.length) return;
+  // What it says of the other devices is true only for the connection as it is now.
+  const connected = !!sync && sync.view().status.state !== 'off';
   const path = pathLabel(snapshot, id, untitled);
   const names = ids.map((key) => name(snapshot.notes[key]));
   const count = plural(ids.length, 'заметка будет удалена', 'заметки будут удалены', 'заметок будут удалены');
@@ -29,7 +31,7 @@ export function confirmPurge(ui: Ui, id: string, sync: CloudSync | null) {
     `${ids.length} ${count} без возможности восстановления.`,
     names.map((title) => `• ${title}`).join('\n'),
     excerpt && `«${excerpt}»`,
-    sync && sync.view().status.state !== 'off' && (ids.length === 1 ? 'Эта заметка удалится' : 'Эти заметки удалятся') + ' и на других устройствах, подключённых к синхронизации.',
+    connected && (ids.length === 1 ? 'Эта заметка удалится' : 'Эти заметки удалятся') + ' и на других устройствах, подключённых к синхронизации.',
     'Заметки, удалённые отдельно, останутся в корзине.',
   ].filter(Boolean).join('\n\n');
 
@@ -48,6 +50,9 @@ export function confirmPurge(ui: Ui, id: string, sync: CloudSync | null) {
         ui.toast('Корзина изменилась. Проверьте список ещё раз.');
         return;
       }
+      // Connected or disconnected meanwhile: ask again, with the words for the connection as it is now.
+      const connectedNow = !!sync && sync.view().status.state !== 'off';
+      if (connectedNow !== connected) return confirmPurge(ui, id, sync);
       ui.store.purge(id);
     }, 'Не удалось удалить заметку'),
   });
