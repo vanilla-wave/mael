@@ -338,31 +338,9 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
 
   const newEngine = (id: string) => new SyncEngine({ ...engineOptions, backend: backend as SyncBackend, provider: providerFor(id), account: id });
 
-  /** Undoes the wait of tellAfterExchange(). */
-  let untold = () => {};
-  /**
-   * Once `target` has finished an exchange after now, tells the other tabs ('sync'): a tab without a
-   * token of its own that took the lock a moment (while this one signed in again, or failed to
-   * disconnect) asks for a sign-in until it hears that this one holds the lock and syncs.
-   */
-  function tellAfterExchange(target: SyncEngine) {
-    untold();
-    const since = target.status().synced ?? -Infinity;
-    const stop = target.subscribe(() => {
-      if ((target.status().synced ?? -Infinity) <= since) return;
-      untold();
-      (backend as SyncBackend).nudge('sync');
-    });
-    untold = () => {
-      stop();
-      untold = () => {};
-    };
-  }
-
   /** Follows storage to `id`: the old engine stops before another starts. `made` is started by its caller. */
   function use(id: string | null, made?: SyncEngine) {
     if (engine) {
-      untold();
       unlisten();
       engine.stop();
     }
@@ -687,11 +665,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
             try {
               await current.disconnect();
             } catch (e) {
-              // Everything as it was: connected, and syncing again.
-              if (engine === current) {
-                tellAfterExchange(current);
-                current.start();
-              }
+              // Everything as it was: connected, and syncing again. The engine kept the tab lock all along.
+              if (engine === current) current.start();
               throw e;
             }
             use(null);
@@ -729,8 +704,9 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         // A disconnect, a close or another tab may have moved the binding meanwhile.
         const current = engine;
         if (closed || mine !== attempt || account.id !== bound || !current) return;
-        tellAfterExchange(current);
         await current.sync();
+        // Other tabs of the notebook may wait for a sign-in: the exchange shows them it holds.
+        (backend as SyncBackend).nudge('sync');
       });
     },
     wake() {
@@ -742,7 +718,6 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     close() {
       closed = true;
       attempt++;
-      untold();
       unwritten();
       signing?.abort();
       offered?.drop();

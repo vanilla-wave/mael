@@ -1098,7 +1098,7 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
     platforms[t].reset!();
     platforms[t].answer(who);
   };
-  /** A web tab reloaded with a sign-in of its own under way: the next operation's end settles what it left. */
+  /** A tab reloaded (on the web always, as it settles nothing at launch): the next operation's end settles what it left. */
   let left = false;
   let reloads = 0;
   async function rule(when: string) {
@@ -1149,7 +1149,9 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
       track(`${t}.signIn(${who === alice ? 'a' : 'b'})`, tab.sync.signIn());
     } else if (x < 0.88) {
       // A reload: the tab's operations and offers go with it; a desktop window keeps its sign-in.
-      if (pending.size || [...offers.values()].some((entry) => entry.tab === t)) left = true;
+      // The web does not settle at launch: what the closed tab had under way, or still due because
+      // storage did not answer, waits for the next operation (a documented limit). The desktop settles.
+      if (!desk || pending.size || [...offers.values()].some((entry) => entry.tab === t)) left = true;
       reloads++;
       for (const [key, entry] of [...offers]) if (entry.tab === t) offers.delete(key);
       // Gone at once: a press timed for its screen never comes.

@@ -429,14 +429,16 @@ export class SyncEngine {
   }
 
   /**
-   * Stops, and forgets the connection: every note stays here and every file stays in the cloud. When it
-   * rejects, the notebook is still connected and this engine stays stopped until start(): the caller
-   * decides whether it syncs on, shows the error and offers to try again.
+   * Stops, and forgets the connection: every note stays here and every file stays in the cloud. The tab
+   * lock is let go only once the records are gone, so no other tab exchanges meanwhile. When it rejects,
+   * the notebook is still connected and this engine stays stopped, still in the lock, until start() or
+   * stop(): the caller decides whether it syncs on, shows the error and offers to try again.
    */
   async disconnect(): Promise<void> {
     this.on = false;
     this.abort();
-    this.release();
+    // A scheduled exchange goes; the lock stays until the records are gone.
+    this.clear();
     await this.jobs.add(async () => {
       for (let attempt = 1; ; attempt++) {
         const read = await this.load();
@@ -451,6 +453,7 @@ export class SyncEngine {
           if (!(e instanceof StaleWrite) || attempt >= ATTEMPTS) throw e;
         }
       }
+      this.release();
       this.reset();
       this.report();
     }, { lasting: true }).catch((e: unknown) => {
