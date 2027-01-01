@@ -14,7 +14,7 @@ const { SyncEngine } = engine;
 // What the app reads at launch to learn the binding (everything, in versions before the narrower read).
 const BINDING = (engine as { BINDING?: Parameters<SyncBackend['readSync']>[1] }).BINDING;
 import { Replica } from '../src/sync/merge';
-import { encodePacket, type SyncSnapshot } from '../src/sync/merge-format';
+import { complete, decodingUtf8, encodePacket, encodeSnapshot, parseSnapshot, type SyncSnapshot } from '../src/sync/merge-format';
 import { memoryProvider, type CloudProvider } from '../src/sync/provider';
 // @ts-expect-error A plain module without types.
 import { largeNotebook } from './large-notebook.mjs';
@@ -209,8 +209,12 @@ try {
   await edit(a, ids[(ids.length >> 1) + 1], 'Правка два');
   await measure('one more edit: its exchange', () => a.engine.sync());
 
+  let exchanges = 0;
   const b = await device('b.db', {});
-  await measure('second device joins (takes everything in)', () => b.engine.connect());
+  await measure('second device joins (connect)', () => b.engine.connect());
+  // Joining takes in everything: the exchange after it (counted) finds nothing left.
+  await measure('second device takes in the rest', async () => (exchanges = await drain(b)));
+  rows['second device takes in the rest']['exchanges'] = exchanges;
   clock += 60_000;
   await measure('second device: one exchange, nothing new', () => b.engine.sync());
 
@@ -226,7 +230,6 @@ try {
     await cloud.create(`p.${packet.device}.${packet.seq}.json`, new TextEncoder().encode(encodePacket(packet)));
   }
   clock += 60_000;
-  let exchanges = 0;
   await measure('1000 small packets arrive', async () => (exchanges = await drain(a)));
   rows['1000 small packets arrive']['exchanges'] = exchanges;
 
@@ -245,6 +248,38 @@ try {
   clock += 60_000;
   await measure('recovery snapshot and 1000 packets taken in', async () => (exchanges = await drain(b)));
   rows['recovery snapshot and 1000 packets taken in']['exchanges'] = exchanges;
+
+  // A snapshot stays one whole file: what writing and reading one costs, and a device that joins from it.
+  const saved = (await a.raw.readSync()).records;
+  const at = JSON.parse(saved.find(([k]) => k === 'state')![1]);
+  const replica = Replica.restore({ device: at.device, next: 1, waiting: [], snapshot: {
+    format: 1, kind: 'snapshot', clock: at.clock, pages: saved.filter(([k]) => k.startsWith('page:')).map(([k, v]) => [k.slice(5), JSON.parse(v)]),
+  } as SyncSnapshot });
+  let snapshotBytes = new Uint8Array();
+  await measure('snapshot: write one (encode)', async () => {
+    snapshotBytes = new TextEncoder().encode(encodeSnapshot(replica.snapshot()));
+  });
+  rows['snapshot: write one (encode)']['snapshot MB'] = mb(snapshotBytes.length);
+  await measure('snapshot: read one (decode, check, build)', async () => {
+    const parsed = parseSnapshot(complete(decodingUtf8(snapshotBytes))!);
+    if (!parsed.ok) throw new Error('snapshot');
+    Replica.fromSnapshot('loadreader', parsed.value);
+  });
+  const names = [];
+  for (let cursor: string | null = null; ;) {
+    const page = await cloud.changes(cursor);
+    names.push(...page.files.map((f) => f.name));
+    cursor = page.cursor;
+    if (!page.more) break;
+  }
+  if (!names.some((n) => n.startsWith('s.'))) {
+    const total = Object.values(at.clock as Record<string, number>).reduce((x, y) => x + y, 0);
+    await cloud.create(`s.${total}.${at.device}.json`, snapshotBytes);
+  }
+  const c = await device('c.db', {});
+  await measure('third device joins from a snapshot (connect)', () => c.engine.connect());
+  await measure('third device takes in the rest', async () => (exchanges = await drain(c)));
+  rows['third device takes in the rest']['exchanges'] = exchanges;
 
   await opened.engine.connect();
   await measure('open store, connected', async () => {

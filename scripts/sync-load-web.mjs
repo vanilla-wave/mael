@@ -25,8 +25,10 @@ const PAGES = Number(process.env.PAGES ?? 10_000);
 const TYPE_MS = Number(process.env.TYPE_MS ?? 60_000);
 const CONTROL = process.env.CONTROL !== '0';
 // OTHERS=0: nobody else sends pages while the person types. STOP=typing: nothing after the minute of typing.
+// ONLY=connect: connecting alone, the first device and the second, without typing and what follows.
 const OTHERS = process.env.OTHERS !== '0';
 const STOP = process.env.STOP;
+const ONLY = process.env.ONLY;
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const CORS = {
   'access-control-allow-origin': '*',
@@ -290,14 +292,14 @@ try {
     await fill(a.page);
     out['open, not connected'] = await open(a.page, a.cdp);
     // The same minute of typing without sync: what the app costs by itself.
-    if (CONTROL) out['typing a minute, not connected'] = await typing(a.page, a.cdp, false);
+    if (CONTROL && ONLY !== 'connect') out['typing a minute, not connected'] = await typing(a.page, a.cdp, false);
 
     let stop = heap(a.cdp);
     const first = await connect(a.page);
     out['first connection (sends everything)'] = { 'ms': Math.round(first.ms), ...(await blocks(a.page, first.t)), 'heap peak MB': await stop() };
     console.error(rate, out);
 
-    out['typing a minute while sync runs'] = await typing(a.page, a.cdp, OTHERS);
+    if (ONLY !== 'connect') out['typing a minute while sync runs'] = await typing(a.page, a.cdp, OTHERS);
     await synced(a.page);
     console.error(rate, out);
     if (STOP === 'typing') {
@@ -312,6 +314,10 @@ try {
     out['second device joins (takes everything in)'] = { 'ms': Math.round(joined.ms), ...(await blocks(b.page, joined.t)), 'heap peak MB': await stop() };
     await b.context.close();
     console.error(rate, out);
+    if (ONLY === 'connect') {
+      await a.context.close();
+      continue;
+    }
 
     // 1000 small packets from another device, then the first profile exchanges.
     const other = otherDevice();
