@@ -68,7 +68,8 @@ export type SyncRead = {
 
 /**
  * What a sync read returns besides the revisions and the pending ids. A pattern is a record key, or a
- * prefix followed by '*' ('*' alone: every record). A backend may return more than was asked for.
+ * prefix followed by '*' ('*' alone: every record). A backend may return more than was asked for, and a
+ * record that patterns overlap on more than once.
  */
 export type SyncQuery = {
   /** Records returned with their values. Default: every one. */

@@ -32,8 +32,10 @@ const ONLY = process.env.ONLY;
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const CORS = {
   'access-control-allow-origin': '*',
-  'access-control-allow-headers': 'authorization, content-type',
-  'access-control-allow-methods': 'GET, POST, DELETE, PATCH',
+  'access-control-allow-headers': 'authorization, content-type, content-range, x-upload-content-length',
+  'access-control-allow-methods': 'GET, POST, PUT, DELETE, PATCH',
+  // Resumable uploads: the session's address and what it holds.
+  'access-control-expose-headers': 'location, range',
 };
 const FAKE_GIS = `window.google = { accounts: { oauth2: {
   initTokenClient(config) {
@@ -109,7 +111,7 @@ async function profile(rate) {
     const request = route.request();
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
     const url = new URL(request.url());
-    const headers = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => ['authorization', 'content-type'].includes(name)));
+    const headers = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => ['authorization', 'content-type', 'content-range', 'x-upload-content-length'].includes(name)));
     const answer = await fetch(drive.origin + url.pathname + url.search, {
       method: request.method(), headers, body: ['GET', 'HEAD'].includes(request.method()) ? undefined : request.postDataBuffer(),
     });

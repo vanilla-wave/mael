@@ -75,7 +75,8 @@ async function run(seed: number) {
     d.timers.clear();
     return new SyncEngine({ backend: d.backend, provider: providerFor(() => d), account: 'google:1', locks: null, random: rnd, editDelay: 3000, interval: 10 * MIN,
       snapshotEvery: pick([2, 6, 200]), quiet: 60_000, now: () => clock.now,
-      setTimer: (fn: () => void, ms: number) => { const t = { at: clock.now + ms, fn }; d.timers.add(t); return t; }, clearTimer: (t: any) => void d.timers.delete(t) } as any);
+      setTimer: (fn: () => void, ms: number) => { const t = { at: clock.now + ms, fn }; d.timers.add(t); return t; }, clearTimer: (t: any) => void d.timers.delete(t),
+      pause: () => new Promise<void>((resolve) => setImmediate(resolve)) } as any);
   };
   const settle = async (p?: Promise<unknown>) => {
     let over = !p; p?.then(() => (over = true), () => (over = true));

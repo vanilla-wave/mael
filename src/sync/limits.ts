@@ -93,7 +93,11 @@ export function requestLimits(clock: LimitClock, limits: RequestLimits = DEFAULT
         // Ended also when the fetch does not listen to the signal.
         const response = await untilAborted(fetch(url, { ...init, signal: controller.signal }), controller.signal);
         const body = NO_BODY.has(response.status) ? null
-          : await untilAborted<ArrayBuffer | string>(file === null ? response.text() : response.arrayBuffer(), controller.signal);
+          : await untilAborted<ArrayBuffer | string>(file === null ? response.text() : response.arrayBuffer(), controller.signal).catch((e) => {
+            // An error whose body was cut off: its status and Retry-After still say what happened.
+            if (response.ok || controller.signal.aborted) throw e;
+            return null;
+          });
         // A long file stays long: a preview that reads it again is not cut there.
         if (entry && response.ok && clock.now() - entry.begun > limits.cutAfter) spare(entry.file);
         return new Response(body, { status: response.status, headers: response.headers });

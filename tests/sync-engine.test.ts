@@ -112,6 +112,8 @@ function engineFor(backend: SyncBackend, provider: CloudProvider, extra: Partial
       return t;
     },
     clearTimer: (t) => void live.delete(t as object),
+    // No real clock: a pause between slices is a turn that spin() takes.
+    pause: tick,
     ...extra,
   });
 }
@@ -1748,8 +1750,8 @@ test('an edit saved while a read is on its way stays news until a later read sho
   // The exchange's last read starts, then the edit lands before that read answers.
   const read = a.backend.readSync;
   let reads = 0;
-  a.backend.readSync = async (ids) => {
-    const result = await read(ids);
+  a.backend.readSync = async (ids, query) => {
+    const result = await read(ids, query);
     if (++reads === 3) await edit(a, (s) => s.update('weekly', { title: 'Посреди чтения' }));
     return result;
   };
@@ -1866,7 +1868,7 @@ test('a halt shows even when the last read of storage fails', async () => {
   c.fault((x) => (x.op === 'changes' ? new CloudError('auth', 'Expired') : undefined));
   const read = a.backend.readSync;
   let reads = 0;
-  a.backend.readSync = async (ids) => (++reads === 2 ? Promise.reject(new Error('Storage busy')) : read(ids));
+  a.backend.readSync = async (ids, query) => (++reads === 2 ? Promise.reject(new Error('Storage busy')) : read(ids, query));
   await a.engine.sync();
   a.backend.readSync = read;
   assert.equal(a.engine.status().state, 'signin');
@@ -1890,8 +1892,8 @@ test('a read that began earlier never replaces what a later one showed', async (
   const read = a.backend.readSync;
   let first = true;
   let late = () => {};
-  a.backend.readSync = async (ids) => {
-    const result = await read(ids);
+  a.backend.readSync = async (ids, query) => {
+    const result = await read(ids, query);
     if (first) {
       first = false;
       await new Promise<void>((r) => (late = r));
@@ -1928,8 +1930,8 @@ test('"not connected" from a read older than an announcement decides nothing', a
   const read = a.backend.readSync;
   let arm = false;
   let late = () => {};
-  a.backend.readSync = async (ids) => {
-    const result = await read(ids);
+  a.backend.readSync = async (ids, query) => {
+    const result = await read(ids, query);
     if (arm) {
       arm = false;
       await new Promise<void>((r) => (late = r));
@@ -2360,8 +2362,8 @@ test('an exchange cut short by connect() on a connected notebook shows nothing a
   const read = a.backend.readSync;
   let hold: Promise<void> | null = null;
   let go = () => {};
-  a.backend.readSync = async (ids) => {
-    const result = await read(ids);
+  a.backend.readSync = async (ids, query) => {
+    const result = await read(ids, query);
     if (hold) await hold;
     return result;
   };
@@ -2489,8 +2491,8 @@ test('a read that began before an announcement never shows "synced"', async () =
   // Every read of storage waits to be let through.
   const read = a.backend.readSync;
   const waiting: Array<() => void> = [];
-  a.backend.readSync = async (ids) => {
-    const r = await read(ids);
+  a.backend.readSync = async (ids, query) => {
+    const r = await read(ids, query);
     await new Promise<void>((go) => waiting.push(go));
     return r;
   };
@@ -2519,8 +2521,8 @@ test('a read that began before a restart never shows "synced"', async () => {
   await settle(c, [a]);
   const read = a.backend.readSync;
   const waiting: Array<() => void> = [];
-  a.backend.readSync = async (ids) => {
-    const r = await read(ids);
+  a.backend.readSync = async (ids, query) => {
+    const r = await read(ids, query);
     await new Promise<void>((go) => waiting.push(go));
     return r;
   };
@@ -2672,12 +2674,12 @@ test('a tab halted for another account goes on when the notebook is back, even i
   let fail = false;
   const tab = engineFor({
     ...d.backend,
-    readSync: async (ids) => {
+    readSync: async (ids, query) => {
       if (fail) {
         fail = false;
         throw new Error('Storage busy');
       }
-      return d.backend.readSync(ids);
+      return d.backend.readSync(ids, query);
     },
   }, c.provider);
   tab.start();

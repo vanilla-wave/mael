@@ -14,7 +14,7 @@ import { indexedDbBackend } from '../src/core/storage';
 import { BINDING, SyncEngine, boundAccount } from '../src/sync/engine';
 import { Replica } from '../src/sync/merge';
 import { complete, type Packet, type SyncSnapshot } from '../src/sync/merge-format';
-import { memoryProvider, type CloudProvider } from '../src/sync/provider';
+import { CloudError, memoryProvider, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
 
 const shim = path.join(__dirname, 'support', 'expo-sqlite.mjs');
@@ -80,6 +80,17 @@ async function device(kit: (name: string) => SyncBackend, name: string, cloud: C
   });
   return { raw, backend, store, take, engine: engine(), another: () => engine() };
 }
+
+/** Resolves once the next read through `backend` has answered. */
+const answered = (backend: SyncBackend) => new Promise<void>((resolve) => {
+  const read = backend.readSync;
+  backend.readSync = async (ids, query) => {
+    backend.readSync = read;
+    const r = await read(ids, query);
+    resolve();
+    return r;
+  };
+});
 
 async function edit(store: Store, engine: SyncEngine, id: string, title: string) {
   store.update(id, { title });
@@ -192,12 +203,91 @@ for (const [name, kit] of Object.entries(kits)) {
       const a = await device(kit, 'binding', cloud, notebook(200));
       a.take();
       assert.equal(boundAccount(await a.backend.readSync([], BINDING)), null);
+      assert.equal(a.take().reads, 1);
+      let looked = answered(a.backend);
       a.engine.start();
-      await new Promise((r) => setTimeout(r, 20));
+      await looked;
+      await new Promise((r) => setTimeout(r, 0));
       const count = a.take();
+      assert.ok(count.reads >= 1, 'the look read storage');
       assert.equal(count.notes, 0, 'no note read');
       assert.equal(count.records, 0, 'nothing connected: no record');
       assert.equal(a.engine.status().state, 'off');
+      a.engine.stop();
+      // Connected, with a record for every page: a restarted engine's look reads none of them.
+      await a.engine.connect();
+      a.engine.stop();
+      for (let i = 0; i < 20; i++) await edit(a.store, a.engine, 'n' + i, 'Не отправлено ' + i);
+      a.take();
+      assert.equal(boundAccount(await a.backend.readSync([], BINDING)), 'google:1');
+      const restarted = a.another();
+      looked = answered(a.backend);
+      restarted.start();
+      await looked;
+      await new Promise((r) => setTimeout(r, 0));
+      restarted.stop();
+      const connected = a.take();
+      assert.ok(connected.reads >= 2, 'the look read storage');
+      assert.equal(connected.pages, 0, 'no page record read');
+      assert.equal(connected.notes, 0, 'no note read');
+    });
+
+    test('a throw after the edit went into the merge state, before the commit, loses nothing', async () => {
+      const cloud = memoryProvider({ pageSize: 100 });
+      const a = await device(kit, 'throw', cloud, notebook(5));
+      await a.engine.connect();
+      await a.engine.sync();
+      await edit(a.store, a.engine, 'n2', 'Правка до сбоя');
+      const receive = Replica.prototype.receive;
+      Replica.prototype.receive = function () {
+        Replica.prototype.receive = receive;
+        throw new Error('boom');
+      };
+      try {
+        await a.engine.sync();
+      } finally {
+        Replica.prototype.receive = receive;
+      }
+      assert.deepEqual((await a.raw.readSync([], BINDING)).pending, ['n2'], 'still pending');
+      await a.engine.sync();
+      assert.ok(await inCloud(cloud, 'Правка до сбоя'), 'the edit went up');
+      assert.equal(a.engine.status().state, 'synced');
+      a.engine.stop();
+    });
+
+    test('a packet stored earlier and gone before the upload holds back the packets made on it', async () => {
+      const cloud = memoryProvider({ pageSize: 100 });
+      const a = await device(kit, 'gap', cloud, notebook(5));
+      const create = cloud.create;
+      // Offline at the first connection: its packet stays in the outbox.
+      cloud.create = async () => {
+        throw new CloudError('offline', 'offline');
+      };
+      await a.engine.connect();
+      cloud.create = create;
+      await edit(a.store, a.engine, 'n1', 'Правка после');
+      // Another tab disconnects right after this exchange committed the packet of the edit.
+      const other = a.another();
+      const commit = a.backend.commitSync;
+      let armed = true;
+      a.backend.commitSync = async (c) => {
+        await commit(c);
+        if (armed && c.putRecords?.some(([key]) => key.startsWith('out:'))) {
+          armed = false;
+          await other.disconnect();
+        }
+      };
+      await a.engine.sync();
+      a.backend.commitSync = commit;
+      assert.ok(!armed);
+      // No packet went up without the ones before it: a new device finds no hole.
+      const listed = (await cloud.changes(null)).files.map((f) => f.name).filter((n) => n.startsWith('p.'));
+      const seqs = listed.map((n) => Number(n.split('.')[2])).sort((x, y) => x - y);
+      assert.deepEqual(seqs, seqs.map((_, i) => i + 1), JSON.stringify(listed));
+      const b = await device(kit, 'gap-b', cloud, {});
+      await b.engine.connect();
+      for (let i = 0; i < 3; i++) await b.engine.sync();
+      assert.equal(b.engine.status().state, 'synced');
       a.engine.stop();
     });
   });
@@ -239,15 +329,55 @@ test('storage returns exactly the records a query names, on every backend', asyn
     assert.deepEqual(await ask([], ['out:*']), { records: [], keys: ['out:x.1', 'out:x.2'] }, name);
     assert.deepEqual(await ask(['nothing', 'out:x.2'], ['*']), { records: values('out:x.2'), keys: [...keys].sort() }, name);
     assert.deepEqual((await ask()).records, values(...keys), name);
+    // More than a part (200) of a range: read on past its end, and stop at the range's end.
+    const many = Array.from({ length: 405 }, (_, i) => 'page:m' + String(i).padStart(3, '0'));
+    const now = await backend.readSync();
+    await backend.commitSync({ revision: now.revision, syncRevision: now.syncRevision, nextRevision: newId(), putRecords: many.map((k) => [k, 'v' + k]) });
+    assert.deepEqual(await ask(['page:m*']), { records: values(...many), keys: [] }, name);
+    assert.deepEqual((await ask([], ['page:*'])).keys, ['page:a', 'page:b', 'page:', 'page:\uffff', 'page:😀', ...many].sort(), name);
+    assert.deepEqual((await ask([], ['*'])).keys, [...keys, ...many].sort(), name);
   }
+});
+
+test('a rebuild pauses between slices in a page that is seen, and not in a hidden one', async () => {
+  const g = globalThis as { performance?: unknown; document?: unknown };
+  const real = Object.getOwnPropertyDescriptor(globalThis, 'performance')!;
+  const cloud = memoryProvider({ pageSize: 100 });
+  const a = await device(kits.memory, 'hidden', cloud, notebook(30));
+  await a.engine.connect();
+  a.engine.stop();
+  const pauses: Record<string, number> = {};
+  try {
+    // Every look at the clock is 20 ms on: each step is a slice of its own.
+    let t = 0;
+    Object.defineProperty(globalThis, 'performance', { value: { now: () => (t += 20) }, configurable: true, writable: true });
+    for (const visibilityState of ['visible', 'hidden']) {
+      g.document = { visibilityState };
+      pauses[visibilityState] = 0;
+      const engine = new SyncEngine({
+        backend: a.backend, provider: cloud, account: 'google:1', locks: null, quiet: 0, random: () => 0.5,
+        setTimer: () => ({}), clearTimer: () => {}, pause: async () => void pauses[visibilityState]++,
+      });
+      engine.start();
+      await engine.sync();
+      engine.stop();
+    }
+  } finally {
+    Object.defineProperty(globalThis, 'performance', real);
+    delete g.document;
+  }
+  assert.ok(pauses.visible >= 30, JSON.stringify(pauses));
+  assert.equal(pauses.hidden, 0);
 });
 
 test('building the replica a step at a time gives what building it at once does', () => {
   const a = Replica.create('deva');
-  a.commit(notebook(60));
+  const first = a.commit(notebook(60)).packet!;
   const b = Replica.create('devb');
-  b.receive([a.commit({ n1: { ...page(1), title: 'Правка', parentId: 'n2' }, n2: { ...page(2), parentId: 'n1' } }).packet!]);
+  b.receive([first, a.commit({ n1: { ...page(1), title: 'Правка', parentId: 'n2' }, n2: { ...page(2), parentId: 'n1' } }).packet!]);
   const saved = b.save();
+  assert.equal(saved.snapshot.pages.length, 60);
+  assert.equal(saved.waiting.length, 0);
   const steps = Replica.restoring(saved);
   let count = 0;
   while (!steps.next().done) count++;
@@ -278,9 +408,9 @@ test('undo() after random commits, receives and takeIns gives the replica a fres
   };
   // What an exchange does to the replica: own edits, a snapshot of another device now and then, packets.
   const exchange = (r: Replica, packets: Packet[], snapshot: SyncSnapshot | null, id: string, gone: boolean, round: number) => {
-    r.commit({ [id]: gone ? null : { ...(r.note(id) ?? page(0)), id, title: 'Здесь ' + round } });
-    if (snapshot) r.takeIn(snapshot);
-    r.receive(packets);
+    const mine = r.commit({ [id]: gone ? null : { ...(r.note(id) ?? page(0)), id, title: 'Здесь ' + round } });
+    const took = snapshot ? r.takeIn(snapshot) : null;
+    return [mine, took, r.receive(packets)];
   };
   let undone = 0;
   for (let round = 0; round < 80; round++) {

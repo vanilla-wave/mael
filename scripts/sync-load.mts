@@ -59,7 +59,9 @@ function counted(inner: SyncBackend): SyncBackend {
       count.reads++;
       count.readRecords += read.records.length + (read.keys?.length ?? 0);
       count.readNotes += read.notes.length;
-      count.readBytes += read.records.reduce((n, [k, v]) => n + k.length + v.length, 0) + read.notes.reduce((n, [k, v]) => n + k.length + size(v), 0);
+      // Characters (UTF-16 code units), not UTF-8 bytes; keys read without values included.
+      count.readBytes += read.records.reduce((n, [k, v]) => n + k.length + v.length, 0) + read.notes.reduce((n, [k, v]) => n + k.length + size(v), 0) +
+        (read.keys ?? []).reduce((n, k) => n + k.length, 0);
       return read;
     },
     async commitSync(commit) {
@@ -132,12 +134,12 @@ async function measure(name: string, step: () => Promise<unknown>) {
     'reads': count.reads,
     'records read': count.readRecords,
     'notes read': count.readNotes,
-    'KB read': kb(count.readBytes),
+    'K chars read': kb(count.readBytes),
     'read ms': Math.round(count.readMs),
     'commits': count.commits,
     'records written': count.putRecords,
     'notes written': count.putNotes,
-    'KB written': kb(count.writeBytes),
+    'K chars written': kb(count.writeBytes),
     'commit ms': Math.round(count.commitMs),
     'cloud calls': count.cloudCalls,
     'cloud KB in': kb(count.cloudBytesIn),
@@ -165,7 +167,7 @@ async function device(file: string, notes: Record<string, Note>, seed?: Record<s
 }
 type Device = Awaited<ReturnType<typeof device>>;
 
-/** Exchanges until nothing is left to read. */
+/** Exchanges until nothing is left to read. Its own check reads all of storage, outside the counts but inside the times. */
 async function drain(d: Device) {
   for (let i = 0; i < 200; i++) {
     await d.engine.sync();
@@ -178,7 +180,7 @@ async function drain(d: Device) {
 const notebook: Record<string, Note> = largeNotebook(PAGES);
 const ids = Object.keys(notebook);
 const bytes = Object.values(notebook).reduce((n, note) => n + JSON.stringify(note).length, 0);
-console.error(`${PAGES} pages, ${mb(bytes)} MB of notes`);
+console.error(`${PAGES} pages, ${mb(bytes)} M characters of notes (${mb(Object.values(notebook).reduce((n, note) => n + Buffer.byteLength(JSON.stringify(note)), 0))} MB as UTF-8)`);
 
 try {
   const a = await device('a.db', notebook);
@@ -201,10 +203,10 @@ try {
     d.engine.edited();
   };
   clock += 60_000;
-  await edit(a, ids[5000], 'Правка один');
+  await edit(a, ids[ids.length >> 1], 'Правка один');
   await measure('one edit: its exchange', () => a.engine.sync());
   clock += 60_000;
-  await edit(a, ids[5001], 'Правка два');
+  await edit(a, ids[(ids.length >> 1) + 1], 'Правка два');
   await measure('one more edit: its exchange', () => a.engine.sync());
 
   let exchanges = 0;
