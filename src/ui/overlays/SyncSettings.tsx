@@ -127,9 +127,10 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     const at = heading.current as unknown as HTMLElement | null;
     if (!at) return;
     at.tabIndex = -1;
-    // Without scrolling: the settings scroll the offer into sight at the same moment, and a focus that
-    // scrolls would stop that. A screen reader still lands on the heading.
-    at.focus({ preventScroll: true });
+    // The offer's heading without scrolling: the settings scroll the offer into sight at the same moment,
+    // and a focus that scrolls would stop that. The other cards have no such scroll: their heading is
+    // scrolled into sight by the focus. A screen reader lands on the heading either way.
+    at.focus({ preventScroll: card === 'offer' });
   }, [card]);
 
   // The sign-in window has to open within the click: get it ready now. A failure only means the window
