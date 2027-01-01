@@ -17,7 +17,8 @@ import type { Backend, SyncBackend, Written } from '../core';
 import { SyncEngine, boundAccount, type SyncOptions, type SyncPreview, type SyncStatus } from './engine';
 import { googleDriveProvider } from './google/drive';
 import type { GoogleAccount, GoogleSignIn } from './google/signin';
-import { CloudError, abortError, untilAborted, type AuthorizedFetch, type CloudProvider } from './provider';
+import { DEFAULT_LIMITS, requestLimits, type RequestLimits } from './limits';
+import { CloudError, abortError, type AuthorizedFetch, type CloudProvider } from './provider';
 
 export type SyncView = {
   /** The engine's status; 'off' while the notebook is not connected. */
@@ -101,13 +102,8 @@ export type CloudSyncOptions = {
   engine?: Omit<SyncOptions, 'backend' | 'provider' | 'account'>;
   /** At most one start() per this many ms for another tab's note writes. */
   settle?: number;
-  /**
-   * How long a cloud request may take before it counts as 'offline', in ms, on the engine's timers:
-   * `request` plus `per10KB` for every 10 KB of an upload; for reading a file, body included, `read`,
-   * or `request` plus `per10KB` for every 10 KB of its announced length when that is longer; twice as
-   * long again after each read that ended late, and half again after one done in a quarter of its time.
-   */
-  limits?: { request?: number; per10KB?: number; read?: number };
+  /** How long a cloud request may take before it counts as 'offline', on the engine's timers (see limits.ts). */
+  limits?: Partial<RequestLimits>;
   /** No other tab shares the sign-in (desktop, phone): the sign-in is settled at launch too. */
   alone?: boolean;
 };
@@ -118,18 +114,7 @@ const UNKNOWN: SyncStatus = { state: 'working', synced: null, unsent: 0 };
 const ACCOUNT_KEY = 'mael:sync-account';
 /** The longest wait before storage is asked again for the binding. */
 const MAX_RETRY = 60_000;
-/** A file read waits at most `read` times 2 to this: 40 minutes by default, about 24 MB at 10 KB/s. */
-const MAX_LEVEL = 3;
-/** Statuses a Response is built without a body for. */
-const NO_BODY = new Set([204, 205, 304]);
 
-/** The size of a request body, in bytes as far as it is known. */
-function size(body: RequestInit['body']): number {
-  if (!body) return 0;
-  if (typeof body === 'string') return new TextEncoder().encode(body).length;
-  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return body.byteLength;
-  return 0;
-}
 
 const isSync = (backend: Backend): backend is SyncBackend =>
   typeof (backend as Partial<SyncBackend>).readSync === 'function' && typeof (backend as Partial<SyncBackend>).written === 'function';
@@ -145,7 +130,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   const setTimer = engineOptions.setTimer ?? ((run, ms) => setTimeout(run, ms));
   const clearTimer = engineOptions.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
   const settle = options.settle ?? 1000;
-  const limits = { request: 120_000, per10KB: 1000, read: 300_000, ...options.limits };
+  const limits = { ...DEFAULT_LIMITS, ...options.limits };
   const makeProvider = options.provider ?? ((fetch) => googleDriveProvider({ fetch }));
 
   /** The account storage showed last, and its engine; both null while not connected. */
@@ -272,112 +257,16 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   const settled = () => !signing && !signingOut;
 
   const providers = new Map<string, CloudProvider>();
+  /** Every cloud request within its time limit: a request that never answers ends as 'offline'. */
+  const timing = requestLimits({ now, setTimer, clearTimer }, limits);
   /**
-   * Sends one request, and reads its answer whole, within `limits`: a request that never answers ends
-   * as 'offline', so the engine backs off and its queue goes on.
+   * wake() and sync(), here or from another tab: a file read that has run longer than the plain wait goes
+   * (see limits.ts), and the engine goes again at once rather than waiting out the backoff of that read.
    */
-  const slow = (bytes: number) => limits.request + limits.per10KB * Math.ceil(bytes / 10_000);
-  /**
-   * How slow the line has shown itself, and what each file that once ended late needs: a file read gets
-   * `read` times 2 to the larger of the two, at most 2^MAX_LEVEL. A read that ends late raises both by
-   * one. A read that arrives sets the line's to what four times its time needs, so one fast read brings
-   * it back, and its file's to what twice its time needs: a slow file keeps its time while fast ones
-   * pass. wake() forgets the line's. Desktop and phones answer only once the whole body is in, so a long
-   * file on a slow line arrives after a try or two, also after a restart. The latest hundred slow files
-   * are kept.
-   */
-  let slowness = 0;
-  const needs = new Map<string, number>();
-  /**
-   * File reads under way. wake() and sync() end those that have run longer than the plain limit, so the
-   * network's return or "sync now" gets through; but a file only once in a row, and not one whose length
-   * says it needs long, so a long file on a slow line still gets to its end.
-   */
-  const reading = new Set<{ begun: number; long: boolean; cut(): void }>();
-  const spared = new Set<string>();
   function cutLongReads() {
-    let cut = 0;
-    for (const read of [...reading]) if (!read.long && now() - read.begun > limits.read) (read.cut(), cut++);
-    // The exchange it ended backs off as after any 'offline'; once that is in, the engine goes again at once.
-    if (cut && engine) {
-      const target = engine;
-      void target.sync().then(() => target.sync()).catch(() => {});
-    }
-  }
-  /** The least level whose read limit covers `ms`. */
-  const levelFor = (ms: number) => Math.min(MAX_LEVEL, Math.max(0, Math.ceil(Math.log2(ms / limits.read))));
-
-  async function timed(url: string, init: RequestInit | undefined): Promise<Response> {
-    const outer = init?.signal ?? undefined;
-    if (outer?.aborted) throw abortError();
-    const read = /[?&]alt=media(&|$)/.test(url);
-    const file = read ? /\/files\/([^/?]+)/.exec(url)?.[1] ?? '' : '';
-    const level = Math.max(slowness, needs.get(file) ?? 0);
-    const begun = now();
-    const controller = new AbortController();
-    const stop = () => controller.abort();
-    outer?.addEventListener('abort', stop);
-    let ended = false;
-    /** Cut by wake() or sync(): it ends as 'offline' too, but says nothing about the line. */
-    let cut = false;
-    const expire = () => {
-      ended = true;
-      controller.abort();
-    };
-    // At the top level a request's own time comes on top, as for an announced length.
-    const plain = read ? limits.read * 2 ** level + (level === MAX_LEVEL ? limits.request : 0) : slow(size(init?.body));
-    let timeout = setTimer(expire, plain);
-    const entry = {
-      begun,
-      long: spared.has(file),
-      cut: () => {
-        cut = true;
-        spared.add(file);
-        if (spared.size > 100) spared.delete(spared.values().next().value!);
-        expire();
-      },
-    };
-    if (read) reading.add(entry);
-    try {
-      // Ended also when the sign-in's fetch does not listen to the signal.
-      const response = await untilAborted(google!.fetch(url, { ...init, signal: controller.signal }), controller.signal);
-      // Where the length is announced before the body (the web), a long file gets the time it needs.
-      const length = Number(response.headers.get('content-length'));
-      if (read && length > 0 && slow(length) > plain) {
-        entry.long = true;
-        clearTimer(timeout);
-        // A clock set back waits no longer than the length needs.
-        timeout = setTimer(expire, Math.min(slow(length), Math.max(0, begun + slow(length) - now())));
-      }
-      // Files as bytes; answers as text, which every platform's Response decodes as UTF-8.
-      const body = NO_BODY.has(response.status) ? null
-        : await untilAborted<ArrayBuffer | string>(read ? response.arrayBuffer() : response.text(), controller.signal);
-      if (read && response.ok) {
-        spared.delete(file);
-        // A clock set back counts as a fast read.
-        const took = Math.max(0, now() - begun);
-        slowness = levelFor(4 * took);
-        const need = needs.has(file) ? levelFor(2 * took) : 0;
-        needs.delete(file);
-        if (need) needs.set(file, need);
-      }
-      return new Response(body, { status: response.status, headers: response.headers });
-    } catch (e) {
-      if (ended && !outer?.aborted) {
-        if (read && !cut) {
-          slowness = Math.min(MAX_LEVEL, slowness + 1);
-          needs.delete(file);
-          needs.set(file, Math.min(MAX_LEVEL, level + 1));
-          if (needs.size > 100) needs.delete(needs.keys().next().value!);
-        }
-        throw new CloudError('offline', 'Google Drive did not answer in time');
-      }
-      throw e;
-    } finally {
-      reading.delete(entry);
-      clearTimer(timeout);
-      outer?.removeEventListener('abort', stop);
-    }
+    if (!timing.cut() || !engine) return;
+    const target = engine;
+    void target.sync().then(() => target.sync()).catch(() => {});
   }
 
   /**
@@ -392,7 +281,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         const asked = epoch;
         const holds = settled() && (await google!.account())?.id === id;
         if (!holds || !settled() || asked !== epoch) throw new CloudError('auth', 'Sign in to Google again');
-        return timed(url, init);
+        return timing.send(url, init, google!.fetch);
       };
       providers.set(id, (provider = makeProvider(fetch)));
     }
@@ -498,7 +387,6 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     if (what === 'saved') return engine?.edited();
     if (what === 'wake' || what === 'sync') {
       // As if pressed here: a read of this tab that runs longer than usual goes.
-      if (what === 'wake') slowness = 0;
       cutLongReads();
       if (!engine || joining) return;
       return what === 'wake' ? engine.wake() : void engine.sync();
@@ -815,9 +703,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       });
     },
     wake() {
-      // Back to the front, or the network is back: how slow the line was is old news, and a read that
-      // has run longer than usual goes, so the exchange starts again.
-      slowness = 0;
+      // Back to the front, or the network is back: a read that has run longer than usual goes.
       cutLongReads();
       if (unknown) void refresh();
       if (!engine || joining) return;

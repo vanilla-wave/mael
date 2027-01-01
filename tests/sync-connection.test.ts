@@ -1214,37 +1214,27 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   return found;
 }
 
-test('on the desktop large files on a slow line: each late read gives the next twice the time, so pressing again connects', async () => {
+test('on the desktop files on a slow line arrive on the first try, within the fixed read limit', async () => {
   accounts();
-  // Another device's packet waits in alice's Drive.
+  // Two packets of another device wait in alice's Drive.
   const other = await profile().tab();
   await connect(other, alice);
   await edit(other, 'weekly', 'С другого устройства');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
-  // The desktop bridge answers a file read only once its whole body is in, here after 300 ms; the
-  // plain limit for a read is 150 ms, and each late read gives the next ones twice the time.
+  // The desktop bridge answers a file read only once its whole body is in, here after 300 ms; a read
+  // may take 1 s, any other request 100 ms.
   const platform = desktop();
-  const bridge = platform.signIn;
-  const fetch = bridge.fetch;
-  bridge.fetch = async (url, init) => {
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
     if (/alt=media/.test(url)) await pause(300);
     return fetch(url, init);
   };
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 1000, read: 150 } });
-  // The count reads the packets: late at 150 ms, maybe late at 300 ms, in time at 600 ms.
-  let offer: Awaited<ReturnType<CloudSync['preview']>> | null = null;
-  const tries: string[] = [];
-  for (let n = 0; n < 4 && !offer; n++) {
-    tab.answer(alice);
-    offer = await tab.sync.preview().catch((e: Error) => (tries.push(e.name + ':' + (e as CloudError).kind + ':' + e.message), null));
-  }
-  assert.ok(offer, tries.join());
-  assert.ok(tries.length >= 1 && tries.length <= 3, tries.join());
-  await offer.connect();
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 1000 } });
+  await connect(tab, alice);
   await until('arrived', () => title(tab, 'weekly') === 'С другого устройства');
 });
 
-test('on the desktop a file listed before a restart still arrives on a slow line', async () => {
+test('on the desktop a file listed before a restart arrives after it on a slow line', async () => {
   accounts();
   const other = await profile().tab();
   await connect(other, alice);
@@ -1258,8 +1248,7 @@ test('on the desktop a file listed before a restart still arrives on a slow line
     if (slow && /alt=media/.test(url)) await pause(300);
     return fetch(url, init);
   };
-  // A read gets 150 ms unless its size is known; this line needs 300 ms.
-  const limits = { request: 100, per10KB: 1000, read: 150 };
+  const limits = { request: 100, per10KB: 10, read: 1000 };
   let tab = await p.tab(platform, { limits, alone: true });
   await connect(tab, alice);
   // The packet is listed and stored to read, but the network cuts every read; then the app restarts.
@@ -1271,39 +1260,7 @@ test('on the desktop a file listed before a restart still arrives on a slow line
   tab.close();
   [cut, slow] = [false, true];
   tab = await p.tab(platform, { limits, alone: true });
-  // How slow the line is went with the old run; each late try gives the next twice the time.
   await until('arrived', () => title(tab, 'weekly') === 'Издалека', 8000);
-});
-
-test('on the desktop a slow file keeps its time while a fast one passes, so previewing again connects', async () => {
-  accounts();
-  // Two packets of another device wait in alice's Drive.
-  const other = await profile().tab();
-  await connect(other, alice);
-  await edit(other, 'weekly', 'Первая');
-  await until('first sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
-  await edit(other, 'weekly', 'Вторая');
-  await until('second sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
-  // The first file read of a preview is fast, every other one slow.
-  const platform = desktop();
-  const fetch = platform.signIn.fetch;
-  const order: string[] = [];
-  platform.signIn.fetch = async (url, init) => {
-    const id = /alt=media/.test(url) ? /\/files\/([^/?]+)/.exec(url)?.[1] : undefined;
-    if (id) {
-      if (!order.includes(id)) order.push(id);
-      await pause(order.indexOf(id) === 0 ? 20 : 180);
-    }
-    return fetch(url, init);
-  };
-  const tab = await profile().tab(platform, { limits: { request: 80, per10KB: 10, read: 120 } });
-  let offer: Awaited<ReturnType<CloudSync['preview']>> | null = null;
-  const tries: string[] = [];
-  for (let n = 0; n < 5 && !offer; n++) {
-    tab.answer(alice);
-    offer = await tab.sync.preview().catch((e: Error) => (tries.push(e.message), null));
-  }
-  assert.ok(offer, tries.join());
 });
 
 test('a disconnect that fails during the first exchange keeps the lock, so a tab without a token does not ask for a sign-in', async () => {
@@ -1342,35 +1299,29 @@ test('a web reload of a bound notebook signs out another account left signed in'
   assert.equal(await boundTo(tab), ALICE.permissionId);
 });
 
-test('after a line that swallowed reads comes back, one fast read brings the read limit back', async () => {
+test('a read that vanishes always ends at the fixed read limit, also after many did', async () => {
   accounts();
   const other = await profile().tab();
   await connect(other, alice);
   const platform = desktop();
-  let mode: 'hang' | 'fast' = 'fast';
+  let hang = false;
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (mode === 'hang' && /alt=media/.test(url)) await new Promise(() => {});
+    if (hang && /alt=media/.test(url)) await new Promise(() => {});
     return fetch(url, init);
   };
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 50 } });
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 150 } });
   await connect(tab, alice);
-  // Reads vanish: each try waits twice as long as the one before.
-  mode = 'hang';
+  hang = true;
   await edit(other, 'weekly', 'Сквозь туннель');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   for (let n = 0; n < 5; n++) await tab.sync.sync();
-  // Back: the read arrives, fast.
-  mode = 'fast';
-  await tab.sync.sync();
-  await until('arrived', () => title(tab, 'weekly') === 'Сквозь туннель');
-  // A read that vanishes now ends at about the plain limit, not at 16 times it.
-  mode = 'hang';
-  await edit(other, 'weekly', 'Ещё раз');
-  await until('sent again', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   const begun = Date.now();
   await tab.sync.sync();
-  assert.ok(Date.now() - begun < 400, String(Date.now() - begun));
+  assert.ok(Date.now() - begun < 600, String(Date.now() - begun));
+  hang = false;
+  await tab.sync.sync();
+  await until('arrived', () => title(tab, 'weekly') === 'Сквозь туннель');
 });
 
 test('coming back to the window ends a read that hangs longer than usual', async () => {
@@ -1384,19 +1335,21 @@ test('coming back to the window ends a read that hangs longer than usual', async
     if (hang && /alt=media/.test(url)) await new Promise(() => {});
     return fetch(url, init);
   };
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 50 } });
+  // A read may take 2 s; one that ran past 50 ms goes on wake().
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 2000, cutAfter: 50 } });
   await connect(tab, alice);
   hang = true;
   await edit(other, 'weekly', 'Где-то в пути');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
-  // Three reads vanish: the line's slowness lets the next one wait 400 ms.
-  for (let n = 0; n < 3; n++) await tab.sync.sync();
   const begun = Date.now();
   const syncing = tab.sync.sync();
   await pause(120);
+  hang = false;
   tab.sync.wake();
   await syncing;
-  assert.ok(Date.now() - begun < 300, String(Date.now() - begun));
+  assert.ok(Date.now() - begun < 1000, String(Date.now() - begun));
+  // And the engine goes again at once, not after the backoff of the read it ended.
+  await until('arrived', () => title(tab, 'weekly') === 'Где-то в пути', 1000);
 });
 
 test('a clock set back during a file read leaves the next reads their time', async () => {
@@ -1435,7 +1388,7 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
     if (hang && /alt=media/.test(url)) await new Promise(() => {});
     return fetch(url, init);
   };
-  const limits = { request: 100, per10KB: 10, read: 50 };
+  const limits = { request: 100, per10KB: 10, read: 5000, cutAfter: 50 };
   const a = await p.tab(platform, { limits });
   await connect(a, alice);
   const b = await p.tab(desktop(), { limits });
@@ -1443,16 +1396,10 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
   hang = true;
   await edit(other, 'weekly', 'Издалека');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
-  for (let n = 0; n < 3; n++) await a.sync.sync();
-  // A's next read may wait 400 ms; "sync now" in B ends it once it ran past 50 ms.
-  const reads = () => alice.requests.filter((r) => r.query.get('alt') === 'media').length;
-  const before = reads();
+  // A's read hangs and may wait 5 s; "sync now" in B ends it once it ran past 50 ms.
   void a.sync.sync();
   await pause(120);
-  const begun = Date.now();
   hang = false;
   await b.sync.sync();
-  await until('a reads again', () => reads() > before, 250);
-  await until('arrived', () => title(a, 'weekly') === 'Издалека', 2000);
-  assert.ok(Date.now() - begun < 2000);
+  await until('arrived', () => title(a, 'weekly') === 'Издалека', 1500);
 });
