@@ -21,9 +21,7 @@ type Step =
   | { kind: 'idle' }
   /** The sign-in window and then the count; closing the settings aborts it. */
   | { kind: 'asking'; stop: AbortController }
-  | { kind: 'offer'; offer: Offer; stop: AbortController }
-  /** "Подключить" was pressed: from here on the way back is "Отключить". */
-  | { kind: 'connecting' };
+  | { kind: 'offer'; offer: Offer; stop: AbortController };
 
 type Busy = null | 'cancel' | 'sync' | 'signin';
 /**
@@ -46,16 +44,18 @@ const same = (a: string, b: string) => a === b || (a.startsWith('on:') && b.star
  * goes on when the settings close, and a failure that arrives while another section is open shows
  * there, without a retry (the retry belongs to the section that raised it).
  * `leaving`: a disconnect runs. It may start while another action runs: it ends them itself.
+ * `making`: "Подключить" was pressed on this offer, and its attempt has not settled yet; from then on the
+ * way back is "Отключить", also in a section opened later.
  * A problem is stored with the connection it was about, and deleted here, also while the settings are
  * closed, the moment that connection changes or the status it is about ends. Nothing else decides.
  */
-type Shown = { busy: Busy; leaving: boolean; problem: (Problem & { connection: string }) | null };
+type Shown = { busy: Busy; leaving: boolean; making: Offer | null; problem: (Problem & { connection: string }) | null };
 const screens = new WeakMap<CloudSync, { shown: Shown; listeners: Set<() => void>; open: number }>();
 
 function screenOf(sync: CloudSync) {
   let screen = screens.get(sync);
   if (!screen) {
-    const made = (screen = { shown: { busy: null, leaving: false, problem: null } as Shown, listeners: new Set<() => void>(), open: 0 });
+    const made = (screen = { shown: { busy: null, leaving: false, making: null, problem: null } as Shown, listeners: new Set<() => void>(), open: 0 });
     screens.set(sync, made);
     sync.subscribe(() => {
       const problem = made.shown.problem;
@@ -102,7 +102,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   const { color, text } = useTheme();
   const view = useSyncView(sync)!;
   const [screen] = useState(() => screenOf(sync));
-  const { busy, leaving, problem } = useSyncExternalStore(screen.subscribe, screen.get, screen.get);
+  const { busy, leaving, making, problem } = useSyncExternalStore(screen.subscribe, screen.get, screen.get);
   /** Every button but "Отключить" waits for the action that runs. */
   const held = !!busy || leaving;
   const [step, setStep] = useState<Step>({ kind: 'idle' });
@@ -110,7 +110,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   const live = useRef({ step, signIn: null as AbortController | null, mounted: true });
   live.current.step = step;
 
-  const connected = view.status.state !== 'off' || step.kind === 'connecting';
+  const connected = view.status.state !== 'off' || !!making;
   const card = !connected ? (step.kind === 'offer' ? 'offer' : 'start') : 'connected';
   useEffect(() => offering?.(card === 'offer'), [card]); // eslint-disable-line react-hooks/exhaustive-deps
   // A new card (the offer, the start again, the connection): when the focus was on nothing or on a
@@ -242,25 +242,42 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
 
   const connect = async (offer: Offer) => {
     if (live.current.step.kind !== 'offer' || screen.get().busy || screen.get().leaving) return;
-    setStep({ kind: 'connecting' });
-    live.current.step = { kind: 'connecting' };
+    setStep({ kind: 'idle' });
+    live.current.step = { kind: 'idle' };
+    screen.set({ making: offer });
     try {
       await offer.connect();
     } catch (e) {
       // Ended by "Отключить", or by a connection another tab made: that connection shows, nothing to say.
       if (!aborted(e) && !(e instanceof AlreadyConnected)) show({ text: connectProblem(e) }, 'off');
+    } finally {
+      if (screen.get().making === offer) screen.set({ making: null });
     }
-    if (live.current.mounted) setStep({ kind: 'idle' });
   };
 
-  /** Also while another action runs: disconnect() ends a sign-in or an exchange itself. */
-  const disconnect = async () => {
+  /**
+   * Also while another action runs: disconnect() ends a sign-in or an exchange itself. `asked`: the
+   * connection the person confirmed; when its account is known, nothing but that one is disconnected.
+   */
+  const disconnect = async (asked?: string) => {
     if (screen.get().leaving) return;
     const began = connectionOf(sync.view());
     screen.set({ leaving: true, problem: null });
+    const elsewhere = () => {
+      const now = sync.view();
+      // Not connected any more by now: there is nothing to disconnect, and nothing to say.
+      if (connectionOf(now) === 'off') return;
+      show({
+        text: 'Пространство теперь подключено к ' + (now.account?.email ?? 'другому аккаунту') + '. Чтобы отключить его, нажмите «Отключить» ещё раз.',
+      }, connectionOf(now));
+    };
     try {
-      await sync.disconnect();
+      const now = sync.view();
+      if (asked !== undefined && now.account && !same(asked, connectionOf(now))) return elsewhere();
+      await sync.disconnect(asked?.startsWith('on:') && asked.length > 3 ? asked.slice(3) : undefined);
     } catch (e) {
+      // Another tab connected another account meanwhile: nothing was disconnected, and the section shows it.
+      if (e instanceof AlreadyConnected) return elsewhere();
       // NotSignedOut: disconnected ('off' is its own outcome), only the sign-out failed. Any other failure
       // leaves the connection as it was, and "Отключить" itself is the way to try again; once another tab
       // changed it, nobody is told.
@@ -272,12 +289,15 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   };
 
   /**
-   * A confirmed disconnect disconnects. Only when another tab connected another account meanwhile, both
-   * known, it does nothing but say so: disconnecting that one takes a fresh press.
+   * A confirmed disconnect disconnects. Only when another tab connected another account than the one
+   * asked about meanwhile, it does nothing but say so: disconnecting that one takes a fresh press.
    */
   const confirmDisconnect = () => {
-    // Pressed while connecting, before storage shows it: the connection being made, account not known yet.
-    const asked = live.current.step.kind === 'connecting' && sync.view().status.state === 'off' ? 'on:' : connectionOf(sync.view());
+    // Pressed while connecting, before the view knows the account: the connection being made, to the
+    // offer's account. Another tab may connect another account meanwhile; this question is not about that one.
+    const shown = connectionOf(sync.view());
+    const making = screen.get().making;
+    const asked = making && (shown === 'off' || shown === 'on:') ? 'on:' + making.account.id : shown;
     ui.open({
       type: 'confirm',
       title: 'Отключить синхронизацию?',
@@ -285,13 +305,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
         + (sync.view().status.unsent > 0 ? ' Отправка последних изменений ещё не подтверждена: на этом устройстве они останутся.' : ''),
       confirmLabel: 'Отключить',
       destructive: true,
-      onConfirm: () => {
-        const now = sync.view();
-        if (now.account && !same(asked, connectionOf(now))) {
-          return show({ text: 'Пространство теперь подключено к ' + now.account.email + '. Чтобы отключить его, нажмите «Отключить» ещё раз.' }, connectionOf(now));
-        }
-        void disconnect();
-      },
+      onConfirm: () => void disconnect(asked),
     });
   };
 
@@ -342,10 +356,13 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       <View key="offer" style={styles.card} accessibilityLiveRegion="polite">
         <Heading at={heading} style={styles.strong}>{offer.account.email}</Heading>
         <Text style={text.body}>
-          На этом устройстве {pages(offer.here)}, в Google Drive {offer.cloud ? pages(offer.cloud) : 'страниц пока нет'}.
+          На этом устройстве {pages(offer.here)}, {cloudCount(offer)}.
         </Text>
+        {offer.partial && (
+          <Text style={styles.note}>Сейчас не удалось точно посчитать страницы в Google Drive. Подключить можно и так.</Text>
+        )}
         <Text style={styles.note}>Страницы в корзине не посчитаны, но синхронизируются тоже.</Text>
-        {offer.cloud > 0 && (
+        {(offer.cloud > 0 || offer.partial) && (
           <Text style={styles.note}>
             Страницы объединятся: если страница здесь и в облаке различается, может появиться её копия. Удалённые насовсем страницы могут вернуться.
           </Text>
@@ -378,7 +395,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
   }
 
   // Confirmed, and storage does not show the connection yet.
-  const words = step.kind === 'connecting' && view.status.state === 'off'
+  const words = making && view.status.state === 'off'
     ? { title: 'Подключение…', detail: '', step: null, attention: false, alarm: false } as const
     : syncWords(view.status, title);
   const damagedPage = view.status.page;
@@ -399,7 +416,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
         {signingIn && <Button label="Отмена" onPress={() => live.current.signIn?.abort()} />}
         {words.step === 'page' && damagedPage && <Button label="Открыть страницу" kind="primary" onPress={() => openPage(damagedPage)} />}
         {words.step === 'archive' && <Button label="Открыть архив" onPress={openArchive} />}
-        {words.step !== 'signin' && <Button label="Синхронизировать сейчас" disabled={held || step.kind === 'connecting'} onPress={() => void syncNow()} />}
+        {words.step !== 'signin' && <Button label="Синхронизировать сейчас" disabled={held || !!making} onPress={() => void syncNow()} />}
         <Button label="Отключить" disabled={leaving} onPress={() => confirmDisconnect()} />
       </View>
       <View style={styles.revoke}>
@@ -413,6 +430,16 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       </View>
     </View>
   );
+}
+
+/**
+ * The pages in the cloud, as far as they could be counted. An incomplete count is neither the whole nor
+ * a lower bound: a file not read may trash pages counted, or add others.
+ */
+function cloudCount(offer: Offer): string {
+  if (!offer.partial) return 'в Google Drive ' + (offer.cloud ? pages(offer.cloud) : 'страниц пока нет');
+  if (!offer.cloud) return 'а сколько их в Google Drive, сейчас посчитать не удалось';
+  return 'в Google Drive по прочитанным файлам ' + pages(offer.cloud);
 }
 
 /** What went wrong with a sign-in or a count, in words: never the error's own text. */

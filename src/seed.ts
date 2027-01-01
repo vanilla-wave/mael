@@ -1,4 +1,5 @@
 import type { Block, Note, Snapshot } from './core';
+import type { ShippedText } from './sync/merge';
 
 type Line = [Block['type'], string, boolean?];
 const notes: Snapshot['notes'] = {};
@@ -11,11 +12,14 @@ function page(
 ) {
   notes[id] = {
     id, title, icon, parentId, order: order++, createdAt, updatedAt: createdAt,
-    deletedAt: null, cover: '', favorite: false, ...options,
-    blocks: lines.map(([type, text, checked], i) => ({
-      id: id + '-' + i, type, text, ...(type === 'todo' ? { checked: !!checked } : {}),
-    })),
+    deletedAt: null, cover: '', favorite: false, ...options, blocks: blocks(id, lines),
   };
+}
+
+function blocks(id: string, lines: Line[]): Block[] {
+  return lines.map(([type, text, checked], i) => ({
+    id: id + '-' + i, type, text, ...(type === 'todo' ? { checked: !!checked } : {}),
+  }));
 }
 
 // First launch only. These are regular editable pages, including the examples below.
@@ -104,9 +108,37 @@ page('guide', null, 'Как пользоваться', 'Росток', [
   ['h2', 'Поиск'],
   ['text', 'Нажмите Ctrl + K или ⌘ + K на Mac. Поиск учитывает и названия, и текст.'],
   ['h2', 'Где мои данные?'],
-  ['text', 'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их. Синхронизации между устройствами пока нет.'],
-  ['text', 'Для резервной копии нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.'],
+  ['text', 'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их.'],
+  ['text', 'Если в настройках пространства есть раздел «Синхронизация», заметки можно держать одинаковыми на нескольких устройствах через ваш Google Drive.'],
+  ['text', 'Резервную копию всё равно стоит сохранять: нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.'],
 ]);
+
+/**
+ * Texts of example pages as earlier versions shipped them, per page. An install made before still
+ * holds one: sync reads a page that shows one of them, or the current text, as untouched, so that it
+ * takes the current text instead of sending the old one as an edit. When an example text changes, add
+ * the text it had here: an install keeps the text of the version it was made with.
+ * Only a text that no ordinary edit of a later one can produce belongs here: a page that shows such a
+ * text may be a person's edit, and taking the current text would undo it. So the 1.0 guide, which is
+ * the 1.1 guide without its archive paragraph, is not here: a 1.0 install's guide travels as an edit.
+ */
+export const earlier: Record<string, ShippedText[]> = {
+  guide: [{
+    title: 'Как пользоваться',
+    blocks: blocks('guide', [
+      ['text', 'Эти примеры можно менять и удалять. Новая заметка появляется в конце списка.'],
+      ['h2', 'Дерево заметок'],
+      ['text', 'Откройте меню страницы, чтобы добавить вложенную заметку или перенести всю ветку. Звёздочка добавляет страницу в избранное.'],
+      ['h2', 'Редактор'],
+      ['text', 'В пустой строке наберите /, чтобы выбрать заголовок, список, задачу или цитату.'],
+      ['h2', 'Поиск'],
+      ['text', 'Нажмите Ctrl + K или ⌘ + K на Mac. Поиск учитывает и названия, и текст.'],
+      ['h2', 'Где мои данные?'],
+      ['text', 'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их. Синхронизации между устройствами пока нет.'],
+      ['text', 'Для резервной копии нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.'],
+    ]),
+  }],
+};
 
 export const seed: Snapshot = {
   notes, selectedId: 'japan', expanded: ['travel', 'japan', 'projects'],

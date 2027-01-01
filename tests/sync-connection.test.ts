@@ -649,6 +649,106 @@ test('disconnect and cancel stop a connection that is being made at once; cancel
   assert.equal(p.storage.getItem('mael:sync-account'), null);
 });
 
+test('a disconnect meant for one account removes nothing once another tab bound another, also while this tab joins', async () => {
+  // This tab's join to Alice hangs on its listing; meanwhile another tab connects Bob.
+  accounts();
+  const p = profile();
+  const a = await p.tab();
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  alice.stall((r) => r.path === '/drive/v3/files');
+  const connecting = offer.connect();
+  connecting.catch(() => {});
+  await pause(100);
+  const b = await p.tab();
+  await connect(b, bob);
+  assert.equal(await boundTo(b), BOB.permissionId);
+  assert.equal(await outcome(a.sync.disconnect(ALICE.permissionId)), 'AlreadyConnected');
+  assert.equal(await boundTo(b), BOB.permissionId, 'Bob stays');
+  assert.notEqual(await outcome(connecting), 'pending', 'this tab\'s attempt ended');
+  await until('a shows Bob', () => a.sync.view().account?.email === BOB.emailAddress && state(a) !== 'off');
+  assert.notEqual(state(b), 'off');
+
+  // Connected, not joining: the same.
+  assert.equal(await outcome(b.sync.disconnect(ALICE.permissionId)), 'AlreadyConnected');
+  assert.equal(await boundTo(b), BOB.permissionId);
+  // Meant for the account bound, or for none: it disconnects.
+  assert.equal(await outcome(a.sync.disconnect(BOB.permissionId)), 'resolved');
+  assert.equal(await bound(a), false);
+  await until('b off', () => state(b) === 'off');
+});
+
+test('a disconnect meant for one account that meets another for a moment, then its own again, leaves the tab syncing', async () => {
+  accounts();
+  const a = await profile().tab();
+  await connect(a, alice);
+  // Writes as another tab would, with nobody told: only what storage shows can wake this tab.
+  const commit = a.backend.commitSync.bind(a.backend);
+  const readSync = a.backend.readSync.bind(a.backend);
+  const bindTo = async (id: string) => {
+    const read = await readSync();
+    const raw = read.records.find(([key]) => key === 'state')![1];
+    await commit({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: 'other-' + id, putRecords: [['state', JSON.stringify({ ...JSON.parse(raw), account: id })]] });
+  };
+  let stage = 0;
+  a.backend.commitSync = async (c) => {
+    // The removal meets Bob's binding: refused, and read again.
+    if (stage === 0 && c.removeRecords?.length) [stage] = [1, await bindTo(BOB.permissionId)];
+    return commit(c);
+  };
+  a.backend.readSync = async (ids) => {
+    const read = await readSync(ids);
+    // That read shows Bob; right after it, Alice is back.
+    if (stage === 1) [stage] = [2, await bindTo(ALICE.permissionId)];
+    return read;
+  };
+  assert.equal(await outcome(a.sync.disconnect(ALICE.permissionId)), 'Error');
+  assert.equal(stage, 2);
+  assert.equal(await boundTo(a), ALICE.permissionId);
+  await until('syncing again', () => state(a) === 'synced');
+  await edit(a, 'weekly', 'После отказа');
+  await until('the edit goes', () => state(a) === 'synced' && a.sync.view().status.unsent === 0);
+  assert.ok([...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('После отказа')));
+});
+
+test('a disconnect meant for one account that meets another for a moment, then none, ends disconnected and says nothing false', async () => {
+  accounts();
+  const p = profile();
+  const a = await p.tab();
+  await connect(a, alice);
+  const commit = a.backend.commitSync.bind(a.backend);
+  const readSync = a.backend.readSync.bind(a.backend);
+  const write = async (change: (raw: string) => Partial<Parameters<typeof commit>[0]>) => {
+    const read = await readSync();
+    const raw = read.records.find(([key]) => key === 'state')![1];
+    await commit({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: 'other-' + Math.random(), ...change(raw) });
+  };
+  let stage = 0;
+  a.backend.commitSync = async (c) => {
+    if (stage === 0 && c.removeRecords?.length) {
+      stage = 1;
+      await write((raw) => ({ putRecords: [['state', JSON.stringify({ ...JSON.parse(raw), account: BOB.permissionId })]] }));
+    }
+    return commit(c);
+  };
+  a.backend.readSync = async (ids) => {
+    const read = await readSync(ids);
+    // That read shows Bob; right after it, the other tab disconnects.
+    if (stage === 1) {
+      stage = 2;
+      const all = await readSync();
+      await write(() => ({ removeRecords: all.records.map(([key]) => key) }));
+    }
+    return read;
+  };
+  assert.equal(await outcome(a.sync.disconnect(ALICE.permissionId)), 'resolved');
+  assert.equal(stage, 2);
+  assert.equal(await bound(a), false);
+  assert.equal(state(a), 'off');
+  assert.equal(a.sync.view().account, null);
+  assert.equal(p.storage.getItem('mael:google-account'), null, 'signed out');
+});
+
 test('a request that never answers ends, and sync, signing in again and another tab\'s disconnect come through', async () => {
   accounts();
   const p = profile();

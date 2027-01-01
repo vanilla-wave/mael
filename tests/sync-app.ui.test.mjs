@@ -825,6 +825,121 @@ test('two tabs: connecting in one shows in the other, and so does disconnecting'
   await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
 });
 
+test('a count that could not read every cloud file says so, and connecting still works', async (t) => {
+  freshCloud();
+  // A file in the folder that is no packet anyone can read: the count cannot be complete.
+  const folder = drive.add({ name: 'mael', mimeType: 'application/vnd.google-apps.folder', appProperties: { mael: 'sync-folder' } });
+  drive.add({ name: 'p.brokendevice.1.json', parents: [folder.id], appProperties: { mael: 'sync-file' }, data: new TextEncoder().encode('{"not":"a packet"}') });
+  const a = await profile(t);
+  await openSettings(a.page);
+  await allow(await signInWindow(a.page, 'Подключить Google Drive'));
+  await button(a.page, 'Подключить').waitFor({ timeout: 15000 });
+  const none = await settings(a.page).innerText();
+  assert.match(none, /а сколько их в Google Drive, сейчас посчитать не удалось/);
+  assert.doesNotMatch(none, /страниц пока нет/, 'an incomplete count never reads as an empty cloud');
+  assert.match(none, /Сейчас не удалось точно посчитать страницы в Google Drive\. Подключить можно и так\./);
+  assert.match(none, /если страница здесь и в облаке различается, может появиться её копия/);
+  await shot(a.page, '17-offer-uncounted');
+  const here = counted(none, 'На этом устройстве');
+  await button(a.page, 'Подключить').click();
+  await settings(a.page).getByText('Google Drive · alice@example.com').waitFor({ timeout: 15000 });
+  await a.page.waitForFunction((handle) => window[handle].view().status.state !== 'working', HANDLE, { timeout: 15000 });
+
+  const b = await profile(t);
+  await openSettings(b.page);
+  await allow(await signInWindow(b.page, 'Подключить Google Drive'));
+  await button(b.page, 'Подключить').waitFor({ timeout: 15000 });
+  const some = await settings(b.page).innerText();
+  assert.equal(Number(/в Google Drive по прочитанным файлам (\d+) страниц/.exec(some)?.[1]), here, some);
+  assert.doesNotMatch(some, /в Google Drive \d+ страниц/, 'never shown as the whole count');
+  assert.match(some, /не удалось точно посчитать страницы/);
+  assert.doesNotMatch(some, /не меньше/, 'an incomplete count is no lower bound');
+  await shot(b.page, '18-offer-as-read');
+  await button(b.page, 'Отмена').click();
+  await button(b.page, 'Подключить Google Drive').waitFor();
+});
+
+test('"Отключить" pressed while connecting asks about that account: once another tab connected another one, confirming disconnects nothing', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await button(page, 'Подключить').waitFor({ timeout: 15000 });
+  // This tab's listing waits, then fails: its connection to Alice never comes.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route('https://www.googleapis.com/drive/v3/**', async (route) => {
+    const at = new URL(route.request().url()).pathname;
+    if (route.request().method() === 'OPTIONS' || !(at.startsWith('/drive/v3/files') || at.startsWith('/drive/v3/changes'))) return route.fallback();
+    await held;
+    return route.abort('internetdisconnected');
+  });
+  await button(page, 'Подключить').click();
+  await button(page, 'Отключить').click();
+  const asked = page.getByRole('dialog', { name: 'Отключить синхронизацию?' });
+  await asked.waitFor();
+  release();
+  await page.waitForFunction((handle) => window[handle].view().status.state === 'off', HANDLE, { timeout: 15000 });
+
+  // Meanwhile another tab connects Bob.
+  const other = await context.newPage();
+  await other.goto(base);
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  drive.user = { ...BOB };
+  await connect(other);
+  await page.waitForFunction((handle) => window[handle].view().account?.email === 'bob@example.com', HANDLE, { timeout: 15000 });
+  await shot(page, '19-disconnect-asked-while-connecting');
+
+  await asked.getByRole('button', { name: 'Отключить' }).click();
+  await page.getByText('Пространство теперь подключено к bob@example.com. Чтобы отключить его, нажмите «Отключить» ещё раз.').first().waitFor();
+  await shot(page, '20-disconnect-other-account');
+  await page.waitForTimeout(500);
+  assert.equal((await view(page)).account?.email, 'bob@example.com', 'Bob stays connected');
+  assert.notEqual((await view(other)).status.state, 'off');
+});
+
+for (const reopen of [false, true]) test(`"Отключить" confirmed while this tab still connects${reopen ? ', in settings opened again' : ''}: another tab's connection to another account stays`, async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await button(page, 'Подключить').waitFor({ timeout: 15000 });
+  // This tab's listing hangs until the end: its join to Alice is under way all along.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  await page.route('https://www.googleapis.com/drive/v3/**', async (route) => {
+    const at = new URL(route.request().url()).pathname;
+    if (route.request().method() === 'OPTIONS' || !(at.startsWith('/drive/v3/files') || at.startsWith('/drive/v3/changes'))) return route.fallback();
+    await held;
+    return route.abort('internetdisconnected').catch(() => {});
+  });
+  await button(page, 'Подключить').click();
+  if (reopen) {
+    // Connecting goes on with the settings closed; opened again, they still know which attempt it is.
+    await button(page, 'Отключить').waitFor();
+    await page.keyboard.press('Escape');
+    await openSettings(page);
+  }
+  await button(page, 'Отключить').click();
+  const asked = page.getByRole('dialog', { name: 'Отключить синхронизацию?' });
+  await asked.waitFor();
+
+  const other = await context.newPage();
+  await other.goto(base);
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  drive.user = { ...BOB };
+  await connect(other);
+  await other.waitForFunction((handle) => window[handle].view().account?.email === 'bob@example.com', HANDLE, { timeout: 15000 });
+
+  await asked.getByRole('button', { name: 'Отключить' }).click();
+  await page.getByText('Пространство теперь подключено к bob@example.com. Чтобы отключить его, нажмите «Отключить» ещё раз.').first().waitFor({ timeout: 15000 });
+  await page.waitForTimeout(500);
+  assert.equal((await view(page)).account?.email, 'bob@example.com', 'Bob stays connected here');
+  assert.equal((await view(other)).account?.email, 'bob@example.com', 'and in the other tab');
+  assert.notEqual((await view(other)).status.state, 'off');
+});
+
 test('the usual build without client ids shows nothing of sync, asks no other host and holds no test handle', async (t) => {
   assert.ok(!(await scripts(path.join(root, 'dist'))).includes(HANDLE), 'no handle in the bundle');
   const context = await browser.newContext({ locale: 'ru-RU', viewport: { width: 1280, height: 850 } });

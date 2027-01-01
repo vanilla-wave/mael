@@ -230,6 +230,9 @@ type Tx = { prior: Map<string, Note | undefined>; edges: Set<string>; records: S
  * remote change would overwrite it in storage. Store and send the packet receive() returns like a
  * commit. If a storage transaction fails, restore the replica from what was saved.
  */
+/** A text an example page shipped with before. */
+export type ShippedText = Pick<Note, 'title' | 'blocks'>;
+
 export class Replica {
   readonly device: string;
   private next: number;
@@ -315,11 +318,16 @@ export class Replica {
   /**
    * Packages local changes: id → the note as stored now, or null when it was deleted permanently.
    * `seed` holds the example pages every fresh install starts with: a page from it starts from that
-   * note as a root, and a change to it is measured against it. Returns the packet to upload (null when
-   * nothing changed), what to store, and the ids of notes that are not valid pages: those are left
-   * out, and storage keeps them as they are.
+   * note as a root, and a change to it is measured against it. `earlier` holds texts those pages had
+   * in earlier versions: a title or a body that shows one is as untouched as one that shows the seed's,
+   * and takes the seed's; only the rest is a change. Returns the packet
+   * to upload (null when nothing changed), what to store, and the ids of notes that are not valid
+   * pages: those are left out, and storage keeps them as they are.
    */
-  commit(changes: Record<string, Note | null | undefined>, seed?: Record<string, Note>): { packet: Packet | null; delta: Delta; rejected: string[] } {
+  commit(
+    changes: Record<string, Note | null | undefined>, seed?: Record<string, Note>,
+    earlier?: Record<string, readonly ShippedText[]>,
+  ): { packet: Packet | null; delta: Delta; rejected: string[] } {
     const pages: PageChange[] = [];
     const rejected: string[] = [];
     const add = (id: string, ...list: PageChange[]) => {
@@ -351,8 +359,15 @@ export class Replica {
         if (shown.deletedAt !== null) for (const g of TEXT) if (!fields.includes(g)) fields.push(g);
         add(id, { id, base: this.pageClock(id), fields: fields.sort(), note });
       } else {
-        const fields = changedKeys(note, fromSeed ?? ({} as Note), ['id', 'updatedAt']);
-        add(id, ...root, ...(fields.length || !fromSeed ? [{ id, base: known ? this.pageClock(id) : {}, fields, note }] : []));
+        // Title and body are groups of their own: each that shows a text shipped before takes the seed's.
+        const before = fromSeed && earlier && Object.hasOwn(earlier, id) ? earlier[id] : [];
+        const made = !fromSeed ? note : {
+          ...note,
+          ...(before.some((t) => same(t.title, note.title)) ? { title: fromSeed.title } : {}),
+          ...(before.some((t) => same(t.blocks, note.blocks)) ? { blocks: fromSeed.blocks } : {}),
+        };
+        const fields = changedKeys(made, fromSeed ?? ({} as Note), ['id', 'updatedAt']);
+        add(id, ...root, ...(fields.length || !fromSeed ? [{ id, base: known ? this.pageClock(id) : {}, fields, note: made }] : []));
       }
     }
     // A move, trash or restore of a page in a cut loop builds on the tree as shown: the page shown at the

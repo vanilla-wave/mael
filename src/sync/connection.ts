@@ -67,8 +67,11 @@ export type CloudSync = {
    * disconnected, and calling it again signs out again. Any other rejection leaves everything as it was:
    * connected and syncing if the binding was written, otherwise not connected; view() says which. The
    * screen shows the error and offers to try again.
+   * `only`: the account the person meant. When storage shows the notebook bound to another one by then,
+   * it removes nothing, ends this tab's own attempt and rejects with AlreadyConnected; view() then shows
+   * that connection. Without it, whatever binding there is goes.
    */
-  disconnect(): Promise<void>;
+  disconnect(only?: string): Promise<void>;
   /**
    * Exchanges now, through whichever tab of this notebook exchanges. During a connect, or in a tab
    * without the lock, it resolves before that exchange is over: it is no sign of "synced"; view() is.
@@ -164,8 +167,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    */
   let making: {
     stop(): void;
-    /** Stops the attempt as engine.disconnect() does: records go, the tab lock stays until they are gone. True when its engine did so. */
-    disconnect(): Promise<boolean>;
+    /**
+     * Stops the attempt as engine.disconnect() does: records go, the tab lock stays until they are gone.
+     * True when its engine did so; false also when `only` is given and storage shows another account.
+     */
+    disconnect(only?: string): Promise<boolean>;
     settled: Promise<unknown>;
   } | null = null;
   /** The engine of `making` while it joins: storage is not followed meanwhile, and announcements wait for its end. */
@@ -496,6 +502,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     let cancelled = false;
     /** The engine's own disconnect() that disconnect() started while this joined: it keeps the lock. */
     let disconnecting: Promise<void> | null = null;
+    /** Its records went in that disconnect. */
     let disconnected = false;
     let connected: Promise<void> | null = null;
     const open = {
@@ -583,11 +590,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         const run = operation(connecting);
         const mine = {
           stop: stopAttempt,
-          disconnect: () => {
+          disconnect: (only?: string) => {
             cancelled = true;
             if (joining !== made) return Promise.resolve(false);
-            disconnecting ??= made.disconnect();
-            return disconnecting.then(() => (disconnected = true));
+            disconnecting ??= made.disconnect(only).then((done) => void (disconnected = done));
+            return disconnecting.then(() => disconnected);
           },
           settled: run.catch(() => {}),
         };
@@ -634,7 +641,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       await options.prepare?.();
     },
     preview,
-    async disconnect() {
+    async disconnect(only) {
       if (!available) throw unavailable();
       offered?.drop();
       counting?.stop();
@@ -646,7 +653,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       let failed: { error: unknown } | null = null;
       let removed = false;
       if (made) {
-        const stopping = made.disconnect().then((done) => void (removed = done), (error: unknown) => void (failed = { error }));
+        const stopping = made.disconnect(only).then((done) => void (removed = done), (error: unknown) => void (failed = { error }));
         await made.settled;
         await stopping;
       }
@@ -666,16 +673,27 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
             if (engine) use(null);
             else changed();
           }
+          // Bound to another account than the one meant: nothing goes, and the view shows that one.
+          const elsewhere = () => new AlreadyConnected('The notebook is connected to another account');
+          if (only !== undefined && bound !== null && bound !== only) throw elsewhere();
           const current = engine;
           if (current) {
+            let gone;
             try {
-              await current.disconnect();
+              gone = await current.disconnect(only);
             } catch (e) {
               // Everything as it was: connected, and syncing again. The engine kept the tab lock all along.
               if (engine === current) current.start();
               throw e;
             }
-            use(null);
+            if (!gone) {
+              // Another tab bound another account just before the removal: nothing went. Follow storage;
+              // an engine still the notebook's syncs on, as after a failed disconnect. Not connected any
+              // more: the disconnect ends as asked.
+              await follow();
+              if (engine === current) current.start();
+              if (bound !== null) throw bound !== only ? elsewhere() : new Error('The connection changed during the disconnect');
+            } else use(null);
           }
           keep(null);
         });
