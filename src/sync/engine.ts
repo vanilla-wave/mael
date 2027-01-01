@@ -1405,12 +1405,13 @@ export class SyncEngine {
     const [replica, recs] = [this.replica!, { ...state.recs }];
     const clock = replica.applied();
     const applied = Object.fromEntries(Object.entries(state.debt).map(([d, s]) => [d, Math.min(s, clock[d] ?? 0)]));
-    // One of its own that it wrote now, whose answer was lost: its clock is this device's.
+    // Every unread recovery snapshot was tried in this exchange: one that failed covers nothing. But one named
+    // as this device would write it now is its own whose answer was lost: nothing is written again until
+    // that one reads, or reads as gone.
     const name = `r.${total(clock)}.${replica.device}.json`;
-    for (const id of Object.keys(recs)) if (!recs[id].clock && recs[id].name === name) recs[id] = { name, clock };
-    // Every unread recovery snapshot was tried in this exchange: one that failed covers nothing.
+    const mine = Object.values(recs).some((r) => !r.clock && !r.broken && r.name === name);
     if (!covers(paid(recs), state.debt) && outKeys(read).some((key) => !this.sent.has(key))) return true;
-    if (!covers(paid(recs), applied)) {
+    if (!covers(paid(recs), applied) && !mine) {
       const file = await this.cloud.create(name, new TextEncoder().encode(encodeSnapshot(replica.snapshot())), signal).catch((e: unknown) => {
         if (signal.aborted || ofConnection(e)) throw e;
         this.recoveryAt = this.now() + HOUR;
