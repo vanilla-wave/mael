@@ -219,6 +219,11 @@ const MAX_RELIST = 4 * 3600_000;
 const HOUR = 3600_000;
 /** A debt waits for the first removal behind it this long at most. */
 const MAX_QUIET = 10 * 60_000;
+/**
+ * Stale commits after which a commit's work from the read to the write goes without a pause, as on main: a save
+ * at every pause would otherwise make every attempt stale. One longer block beats a commit that never lands.
+ */
+const RESTLESS = 2;
 /** Packets read from storage at a time to upload them. */
 const UPLOAD_READ = 4;
 
@@ -983,6 +988,7 @@ export class SyncEngine {
       const left = new Set<string>();
       const records = new Set<string>();
       for (let attempt = 1; ; attempt++) {
+        const calm = attempt > RESTLESS;
         const read = await this.load(signal, 'all', { records: [STATE], keys: ['*'] });
         this.alive(signal);
         if (readState(read)) return (this.start(), false);
@@ -996,10 +1002,10 @@ export class SyncEngine {
             changes[id] = parseRaw(raw);
             yield;
           }
-        })(), signal);
+        })(), signal, calm);
         for (const id of read.pending) if (!raws.has(id) && (!sent.has(id) || sent.get(id) !== undefined)) changes[id] = null;
         const rejected = new Set<string>();
-        for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)) {
+        for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal, [], calm)) {
           if (r.packet) made.push({ packet: r.packet, bytes: r.bytes! });
           for (const id of r.delta.records) records.add(id);
           for (const id of r.rejected) rejected.add(id);
@@ -1043,7 +1049,7 @@ export class SyncEngine {
               if (versions) putRecords.push([PAGE + id, JSON.stringify(versions.map(wireVersion))]);
               yield;
             }
-          })(), signal);
+          })(), signal, calm);
           for (const p of made) putRecords.push([outKey(p.packet), p.bytes]);
           for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
           putRecords.push([STATE, JSON.stringify(state)]);
@@ -1194,11 +1200,11 @@ export class SyncEngine {
   }
 
   /** Takes the steps a slice of a few milliseconds at a time, letting the app run between slices. */
-  private async slices<T>(steps: Generator<unknown, T>, signal: AbortSignal): Promise<T> {
+  private async slices<T>(steps: Generator<unknown, T>, signal: AbortSignal, calm = false): Promise<T> {
     for (let until = clock() + SLICE; ;) {
       const step = steps.next();
       if (step.done) return step.value;
-      if (clock() < until || hidden()) continue;
+      if (clock() < until || hidden() || calm) continue;
       await this.pause();
       this.alive(signal);
       until = clock() + SLICE;
@@ -1490,7 +1496,7 @@ export class SyncEngine {
    * with their parents among the changes, go together in the first packet whatever their size. A pause after
    * each packet; each is encoded as it is made. Nothing is stored here.
    */
-  private async packaged(replica: Replica, changes: Record<string, unknown>, sizeOf: (id: string) => number, signal: AbortSignal, first: readonly string[] = []) {
+  private async packaged(replica: Replica, changes: Record<string, unknown>, sizeOf: (id: string) => number, signal: AbortSignal, first: readonly string[] = [], calm = false) {
     const parentOf = (id: string) => {
       const n = changes[id] as { parentId?: unknown } | null;
       return n && typeof n === 'object' && typeof n.parentId === 'string' ? n.parentId : null;
@@ -1507,7 +1513,7 @@ export class SyncEngine {
     }
     const results: Array<ReturnType<Replica['commit']> & { bytes?: string }> = [];
     for (const ids of portions.filter((p) => p.length)) {
-      if (results.length) {
+      if (results.length && !calm) {
         if (!hidden()) await this.pause();
         this.alive(signal);
       }
@@ -1551,7 +1557,7 @@ export class SyncEngine {
         const changes: Record<string, unknown> = {};
         for (const id of read.pending) changes[id] = notes.has(id) ? parseRaw(notes.get(id)) : null;
         // Pages the replica holds go together in the first packet: a move is never cut in two.
-        const mine = await this.packaged(replica, changes, (id) => size(notes.get(id)), signal, read.pending.filter((id) => replica.record(id)));
+        const mine = await this.packaged(replica, changes, (id) => size(notes.get(id)), signal, read.pending.filter((id) => replica.record(id)), attempt > RESTLESS);
         // Own edits first, then the snapshots, as if their packets arrived together with the pulled ones.
         const took = [];
         for (const t of pulled.takes) if (!covers(replica.applied(), t.clock)) took.push(replica.takeIn(t));
@@ -1576,7 +1582,7 @@ export class SyncEngine {
             putRecords.push([PAGE + id, JSON.stringify(replica.record(id)!.map(wireVersion))]);
             yield;
           }
-        })(), signal);
+        })(), signal, attempt > RESTLESS);
         for (const r of results) if (r.packet) putRecords.push([outKey(r.packet), ('bytes' in r && typeof r.bytes === 'string' ? r.bytes : null) ?? encodePacket(r.packet)]);
         // Only a confirmed upload counts as arrived.
         const stored = outKeys(read);

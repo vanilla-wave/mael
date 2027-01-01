@@ -787,3 +787,65 @@ test('a save while the packets are made, joining from a snapshot or not, ends as
     assert.equal(ends[1], ends[0], snapshot ? 'from a snapshot' : 'from packets');
   }
 });
+
+test('a save at every pause, also in the work after the packets, more pauses than attempts: a join and an import still land', async () => {
+  const many = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => note(prefix + String(i).padStart(5, '0'), prefix + i, null, 'т'.repeat(200)));
+  // A join: one packet (no pause between packets), so every pause is one of the slices after the packing.
+  let pauses = 0;
+  let typing = true;
+  const provider = memoryProvider();
+  const y = device(provider, many('j', 6000), 1e9, undefined, async () => {
+    pauses++;
+    if (typing) await write(y, [note('j00001', 'Typed ' + pauses)]);
+  });
+  let stale = 0;
+  const commit = y.backend.commitSync;
+  y.backend.commitSync = async (c: SyncCommit) => {
+    try {
+      return await commit(c);
+    } catch (e) {
+      stale++;
+      throw e;
+    }
+  };
+  await y.engine.connect();
+  assert.ok(stale >= 1 && stale <= 2, `joined after ${stale} stale commits, ${pauses} pauses`);
+  assert.equal(JSON.parse(y.backend.data.notes.get('j00001') as string).title, 'Typed ' + pauses);
+  // An import of as many pages while connected, in packets of about 50 KB, the same typing.
+  const p2 = memoryProvider();
+  let pauses2 = 0;
+  let typing2 = false;
+  const x = device(p2, [note('k', 'K')], 50_000, undefined, async () => {
+    pauses2++;
+    if (typing2) await write(x, [note('k', 'Typed ' + pauses2)]);
+  });
+  await x.engine.connect();
+  let stale2 = 0;
+  const commit2 = x.backend.commitSync;
+  x.backend.commitSync = async (c: SyncCommit) => {
+    try {
+      return await commit2(c);
+    } catch (e) {
+      stale2++;
+      throw e;
+    }
+  };
+  await write(x, many('i', 6000));
+  typing2 = true;
+  await x.engine.sync();
+  typing2 = false;
+  assert.ok(stale2 >= 1 && stale2 <= 2, `imported after ${stale2} stale commits, ${pauses2} pauses`);
+  typing = false;
+  await settle(provider, [y]);
+  await settle(p2, [x]);
+  const z2 = device(p2, []);
+  await z2.engine.connect();
+  await settle(p2, [x, z2]);
+  assert.equal(Object.keys(shown(z2)).length, 6001);
+  assert.equal(shown(z2).k.title, JSON.parse(x.backend.data.notes.get('k') as string).title);
+  const z = device(provider, []);
+  await z.engine.connect();
+  await settle(provider, [y, z]);
+  assert.equal(Object.keys(shown(z)).length, 6000);
+  assert.equal(shown(z).j00001.title, JSON.parse(y.backend.data.notes.get('j00001') as string).title);
+});
