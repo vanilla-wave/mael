@@ -138,7 +138,21 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   const clearTimer = engineOptions.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
   const settle = options.settle ?? 1000;
   const limits = { ...DEFAULT_LIMITS, ...options.limits };
-  const makeProvider = options.provider ?? ((fetch) => googleDriveProvider({ fetch }));
+  /** A pause on the engine's timers, ended by `signal`. */
+  const wait = (ms: number, signal?: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) return reject(abortError());
+      const stop = () => {
+        clearTimer(timer);
+        reject(abortError());
+      };
+      const timer = setTimer(() => {
+        signal?.removeEventListener('abort', stop);
+        resolve();
+      }, ms);
+      signal?.addEventListener('abort', stop, { once: true });
+    });
+  const makeProvider = options.provider ?? ((fetch) => googleDriveProvider({ fetch, wait }));
 
   /** The account storage showed last, and its engine; both null while not connected. */
   let bound: string | null = null;
