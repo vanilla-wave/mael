@@ -4,7 +4,7 @@ import { openStoreWith, type StoreOptions } from './store';
 import { createBackend } from './storage';
 
 export type { Block, BlockType, Note, NotePatch, SaveStatus, Snapshot, Store } from './types';
-export type { Backend, Loaded, SyncBackend, SyncCommit, SyncQuery, SyncRead, WriteBatch, Written } from './backend';
+export type { Backend, Loaded, LoadedNotes, NotesChange, SyncBackend, SyncCommit, SyncQuery, SyncRead, WriteBatch, Written } from './backend';
 export { StaleWrite } from './backend';
 export type { StoreOptions } from './store';
 export { memoryBackend } from './backend';
