@@ -510,7 +510,7 @@ test('only Drive v3 on www.googleapis.com is reachable, checked before any netwo
     assert.equal(app.calls.length, before + allowed.length);
   }));
 
-test('a file above 5 MB goes through the bridge in a resumable session, and a 401 on the bytes is renewed once', () =>
+test('a file above 5 MB goes through the bridge in a resumable session; a 401 on the bytes is renewed, and a new session carries them', () =>
   withApp(async (app) => {
     await app.signIn.signIn();
     const provider = googleDriveProvider({ fetch: app.signIn.fetch });
@@ -519,10 +519,11 @@ test('a file above 5 MB goes through the bridge in a resumable session, and a 40
     assert.ok(Buffer.from(await provider.read(file.id)).equals(Buffer.from(data)));
     const puts = () => app.calls.filter((c) => c.url.includes('upload_id=')).length;
     assert.equal(puts(), 1);
-    // Google revokes the token once the session has started: the main process renews and sends again.
+    // Google revokes the token once the session has started: the main process renews and sends again,
+    // the session is spent after the 4xx (404), and the provider starts a new one.
     app.drive.after((r) => r.query.get('uploadType') === 'resumable' && r.method === 'POST', () => (app.drive.token = 'revoked-by-google'));
     await provider.create('snapshot', data);
-    assert.equal(puts(), 3);
+    assert.equal(puts(), 4);
     assert.equal(app.oauth.refreshes(), 1);
     assert.equal(app.drive.tagged('sync-file').length, 2);
   }));
@@ -545,6 +546,15 @@ test('PUT goes only to an upload session, and Location comes back only from its 
       app.drive.fail(() => true, { status: 200, headers: { Location: at } });
       const answer = await app.signIn.fetch(url, { method, body: method === 'GET' ? undefined : 'x' });
       assert.equal(answer.headers.get('location'), null, url);
+    }
+    // Content-Range goes only with a PUT to the session, and Range comes back only from its 308.
+    const before2 = app.calls.length;
+    await assert.rejects(app.signIn.fetch(`${UPLOAD}?uploadType=resumable`, { method: 'POST', body: '{}', headers: { 'Content-Range': 'bytes */9' } }), isKind('other'));
+    assert.equal(app.calls.length, before2, 'nothing was sent');
+    for (const [url, method, status] of [[at, 'PUT', 308], [at, 'PUT', 200], [`${DRIVE}/files`, 'GET', 308]] as const) {
+      app.drive.fail(() => true, { status, headers: { Range: 'bytes=0-4' } });
+      const answer = await app.signIn.fetch(url, { method, headers: method === 'PUT' ? { 'Content-Range': 'bytes */9' } : {} });
+      assert.equal(answer.headers.get('range'), method === 'PUT' && status === 308 ? 'bytes=0-4' : null, `${method} ${status}`);
     }
   }));
 

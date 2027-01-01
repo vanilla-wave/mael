@@ -47,6 +47,8 @@ const FILE_FIELDS = 'id,name,size,trashed';
  */
 export const MULTIPART_MAX = 5_000_000;
 const SESSION_PATH = '/upload/drive/v3/files';
+/** Answers to the bytes after which the guide asks to resume the session. */
+const SERVER = [500, 502, 503, 504];
 const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,size,ownedByMe,appProperties))';
 
 type DriveFile = {
@@ -120,11 +122,21 @@ function sessionAddress(location: string | null): string {
     url.password ||
     url.pathname !== SESSION_PATH ||
     url.hash ||
+    url.searchParams.get('uploadType') !== 'resumable' ||
     !url.searchParams.get('upload_id')
   ) {
     throw new CloudError('other', 'Google Drive returned no usable upload address');
   }
   return url.href;
+}
+
+/** The bytes a session holds, from the Range of its 308: `bytes=0-<last>`, or none without one. */
+function received(range: string | null, total: number): number {
+  if (range === null) return 0;
+  const m = /^bytes=0-(\d+)$/.exec(range.trim());
+  const held = m ? Number(m[1]) + 1 : NaN;
+  if (!(held <= total)) throw new CloudError('other', 'Google Drive reported an unusable upload state');
+  return held;
 }
 
 function cloudFile(file: DriveFile, fallback: { name: string; size: number }): CloudFile {
@@ -260,20 +272,60 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
       },
       signal,
     );
-    const session = sessionAddress(started.headers.get('location'));
-    // All bytes in one request, which the guide calls best; pieces are for a fixed time limit per
-    // request, and the app's limit grows with the body. An upload cut off is not resumed: the provider
-    // keeps no session, so the next attempt starts a new one. The file exists only once every byte arrived.
-    // The bytes go as they are, without a copy; every caller's array sits on a plain ArrayBuffer.
-    const sent = await send(session, { method: 'PUT', body: data as Uint8Array<ArrayBuffer> }, signal, { accept: [308, 404, 410] });
-    // 404 and 410: the session is gone; the guide says to start a new one.
-    if (sent.status === 404 || sent.status === 410) return 'ended';
-    if (sent.status === 308) throw new CloudError('offline', 'Google Drive received only part of the file');
-    const file = await parse<DriveFile>(sent, signal);
-    // Whether the start's fields reach the last answer is not documented; ask when they did not.
-    if (file.id && (file.size === undefined || file.trashed === undefined)) {
-      return get<DriveFile>(`${API}/files/${encodeURIComponent(file.id)}${query({ fields: FILE_FIELDS })}`, signal);
+    return transfer(sessionAddress(started.headers.get('location')), data, signal);
+  }
+
+  /**
+   * The bytes, into a session. All of them in one request, which the guide calls best. A request that
+   * ends before Drive answered (cut off, late, the transport's own limit, or a 5xx) is not the end of
+   * the session: as the guide says, ask how many bytes arrived and send the rest, while that makes
+   * progress. So a lost answer to a whole file is found complete, not sent again, and a line that
+   * breaks now and then still gets every byte through. Nothing of the session outlives this call.
+   * The file exists only once every declared byte arrived.
+   * https://developers.google.com/workspace/drive/api/guides/manage-uploads#resume-upload
+   */
+  async function transfer(session: string, data: Uint8Array, signal?: AbortSignal): Promise<DriveFile | 'ended'> {
+    const total = data.length;
+    let from = 0;
+    let idle = 0;
+    for (;;) {
+      let failure: CloudError | null = null;
+      try {
+        // Android's networking refuses a binary body without a Content-Type.
+        const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' };
+        if (from) headers['Content-Range'] = `bytes ${from}-${total - 1}/${total}`;
+        // The bytes go as they are, without a copy; every caller's array sits on a plain ArrayBuffer.
+        const body = (from ? data.subarray(from) : data) as Uint8Array<ArrayBuffer>;
+        const sent = await send(session, { method: 'PUT', headers, body }, signal, { accept: [308, 404, 410, ...SERVER] });
+        // 404 and 410: the session is gone; the guide says to start a new one.
+        if (sent.status === 404 || sent.status === 410) return 'ended';
+        if (sent.ok) return parse<DriveFile>(sent, signal);
+        if (sent.status !== 308) failure = await untilAborted(driveError(sent), signal);
+      } catch (error) {
+        if (!(error instanceof CloudError && error.kind === 'offline')) throw error;
+        failure = error;
+      }
+      throwIfAborted(signal);
+      // How far it got: 308 with the bytes held, or the file, or a dead session.
+      const state = await send(session, { method: 'PUT', headers: { 'Content-Range': `bytes */${total}` } }, signal, { accept: [308, 404, 410] });
+      if (state.status === 404 || state.status === 410) return 'ended';
+      if (state.ok) return parse<DriveFile>(state, signal);
+      const held = received(state.headers.get('range'), total);
+      // Two tries in a row without a byte more: the line or Drive is not getting anywhere now.
+      if (held > from) idle = 0;
+      else if (++idle >= 2) throw failure ?? new CloudError('offline', 'Google Drive received only part of the file');
+      from = held;
     }
+  }
+
+  /** A new file's size and trash state, asked twice at most. */
+  async function described(id: string, signal?: AbortSignal): Promise<DriveFile> {
+    const url = `${API}/files/${encodeURIComponent(id)}${query({ fields: FILE_FIELDS })}`;
+    const file = await get<DriveFile>(url, signal).catch((error: unknown) => {
+      if (!(error instanceof CloudError)) throw error;
+      return get<DriveFile>(url, signal);
+    });
+    if (file.size === undefined || file.trashed === undefined) throw new CloudError('other', 'Google Drive did not describe the new file');
     return file;
   }
 
@@ -364,10 +416,13 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
           throw new CloudError('other', 'Google Drive ended every upload session');
         }
         if (!file.id) throw new CloudError('other', 'Google Drive returned no file id');
+        // Whether the start's fields reach the last answer of a session is not documented: ask when
+        // they did not. The file is up by now; a failure here says nothing about the folder and sends
+        // nothing again here. It leaves the file behind as a duplicate, which readers ignore.
+        if (file.size === undefined || file.trashed === undefined) file = await described(file.id, signal);
         // Never half a file that reads as whole: a file of another size is taken back.
-        if (file.size !== undefined && Number(file.size) !== data.length) {
-          await send(`${API}/files/${encodeURIComponent(file.id)}`, { method: 'DELETE' }, signal, { accept: [404] }).catch(() => {});
-          throwIfAborted(signal);
+        if (Number(file.size) !== data.length) {
+          await send(`${API}/files/${encodeURIComponent(file.id!)}`, { method: 'DELETE' }, signal, { accept: [404] });
           throw new CloudError('other', 'Google Drive stored a file of another size');
         }
         // In a trashed folder the file is trashed too, and Drive would delete it with the folder.

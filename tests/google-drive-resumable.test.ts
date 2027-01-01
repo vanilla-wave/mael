@@ -15,6 +15,8 @@ const same = (a: Uint8Array, b: Uint8Array, what = 'bytes') => assert.ok(Buffer.
 const isAbort = (e: unknown) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError);
 const start = (r: Seen) => r.method === 'POST' && r.path === '/upload/drive/v3/files' && r.query.get('uploadType') === 'resumable';
 const put = (r: Seen) => r.method === 'PUT';
+/** A PUT that carries bytes, not the question how many arrived. */
+const bytes = (r: Seen & { length?: number }) => r.method === 'PUT' && !!r.length;
 const kinds = (drive: FakeDrive) => drive.requests.map((r) => `${r.method} ${r.path}${r.query.has('uploadType') ? ' ' + r.query.get('uploadType') : ''}`);
 
 /** Bytes that differ along the whole file, so a shifted or cut copy never compares equal. */
@@ -76,45 +78,73 @@ test('when the start\'s fields reach the last answer, nothing more is asked', ()
     assert.ok(!drive.requests.some((r) => r.method === 'GET' && r.path.startsWith('/drive/v3/files/')));
   }));
 
-test('an upload cut off in the middle leaves no file, and the next attempt starts a new session', () =>
+/** The PUTs of one session: `bytes` with a body, `state` the question how many arrived. */
+const puts = (drive: FakeDrive) => drive.puts.map((r) => (r.range?.startsWith('bytes */') ? 'state' : r.range ? `rest ${r.range}` : 'bytes'));
+
+test('an upload cut off in the middle goes on where Drive says it got to, in the same session', () =>
   withDrive(async (drive, p) => {
     const data = large();
     drive.cut(put, Math.floor(data.length / 2));
-    await assert.rejects(p.create('big', data), isKind('offline'));
-    assert.equal(drive.tagged('sync-file').length, 0, 'half the bytes are not a file');
-    assert.deepEqual(await listed(p), []);
     const file = await p.create('big', data);
-    assert.equal(drive.sessions.size, 2);
+    assert.equal(drive.sessions.size, 1);
+    // The fake keeps whole 256 KB pieces of a cut body; the rest starts where its Range said.
+    const held = Math.floor(data.length / 2 / (256 * 1024)) * 256 * 1024;
+    assert.deepEqual(puts(drive), ['bytes', 'state', `rest bytes ${held}-${data.length - 1}/${data.length}`]);
     assert.deepEqual((await listed(p)).map((f) => f.id), [file.id]);
     same(await p.read(file.id), data);
   }));
 
-test('a session that received part of the file answers 308; that is a cut, not a file', async () => {
-  const drive = await new FakeDrive().start();
-  try {
-    // A fetch that declares the whole body but sends half: the state Drive keeps after a cut.
-    const half: AuthorizedFetch = (url, init) =>
-      drive.fetch(url, init?.method === 'PUT' ? { ...init, body: (init.body as Uint8Array<ArrayBuffer>).subarray(0, 1000) } : init);
-    const p = googleDriveProvider({ fetch: half });
+test('a line that breaks every megabyte still gets the file through; half a file is never one', () =>
+  withDrive(async (drive, p) => {
+    const data = large(5_500_000);
+    let seen = 0;
+    for (let i = 0; i < 5; i++) drive.cut(bytes, 1_000_000);
+    drive.afterEach = () => {
+      if (drive.tagged('sync-file').length === 0) seen++;
+    };
+    const file = await p.create('big', data);
+    assert.ok(seen > 5, 'every cut left no file');
+    assert.equal(drive.sessions.size, 1);
+    assert.equal(puts(drive).filter((k) => k === 'state').length, 5);
+    same(await p.read(file.id), data);
+  }));
+
+test('two tries in a row without a byte more end as offline, with no file', () =>
+  withDrive(async (drive) => {
+    // A line on which no byte of a body gets through.
+    const p = googleDriveProvider({
+      fetch: (url, init) => (init?.method === 'PUT' && init.body ? Promise.reject(new TypeError('fetch failed')) : drive.fetch(url, init)),
+    });
     await assert.rejects(p.create('big', large()), isKind('offline'));
     assert.equal(drive.tagged('sync-file').length, 0);
-  } finally {
-    await drive.stop();
-  }
-});
+    assert.deepEqual(puts(drive), ['state', 'state']);
+  }));
 
-test('a lost answer at either step: the repeat may leave a duplicate, each whole', () =>
+test('a lost answer to the start is offline; to the bytes, the file is found whole and not sent again', () =>
   withDrive(async (drive, p) => {
     const data = large();
     drive.lose(start);
     await assert.rejects(p.create('big', data), isKind('offline'));
     assert.equal(drive.tagged('sync-file').length, 0, 'a session alone is no file');
+    drive.puts = [];
     drive.lose(put);
-    await assert.rejects(p.create('big', data), isKind('offline'));
-    assert.equal(drive.tagged('sync-file').length, 1, 'the lost upload did reach Drive');
-    await p.create('big', data);
-    assert.equal(drive.tagged('sync-file').length, 2);
-    for (const f of drive.tagged('sync-file')) same(await p.read(f.id), data);
+    const file = await p.create('big', data);
+    assert.deepEqual(puts(drive), ['bytes', 'state']);
+    assert.deepEqual(drive.tagged('sync-file').map((f) => f.id), [file.id]);
+    same(await p.read(file.id), data);
+  }));
+
+test('a 5xx on the bytes is resumed; a 5xx that stays ends as rate with its Retry-After', () =>
+  withDrive(async (drive, p) => {
+    const data = large();
+    drive.fail(put, { status: 503, body: {} });
+    const file = await p.create('big', data);
+    assert.deepEqual(puts(drive), ['bytes', 'state', 'bytes']);
+    same(await p.read(file.id), data);
+    for (let i = 0; i < 2; i++) drive.fail(put, { status: 500, body: {}, headers: { 'Retry-After': '9' } });
+    const error = await p.create('big', data).catch((e) => e);
+    assert.ok(isKind('rate')(error) && error.retryAfter === 9, String(error));
+    assert.equal(drive.tagged('sync-file').length, 1);
   }));
 
 for (const status of [404, 410] as const) {
@@ -194,6 +224,8 @@ test('a session address that is not Drive\'s upload path gets nothing, and stays
       'https://www.googleapis.com/drive/v3/files?uploadType=resumable&upload_id=SECRET',
       'https://www.googleapis.com/upload/drive/v3/files/x?uploadType=resumable&upload_id=SECRET',
       'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable',
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&upload_id=SECRET',
+      'https://www.googleapis.com/upload/drive/v3/files?upload_id=SECRET',
       'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=SECRET#x',
     ];
     for (const location of bad) {
@@ -233,9 +265,13 @@ test('the session address and the contents reach no error and no log', () =>
       };
       drive.after(start, () => drive.fail(put, { status: 400, body: echo() }));
       await p.create('big', data).catch((e) => errors.push(e));
-      drive.after(start, () => drive.fail(put, { status: 503, body: echo() }));
+      drive.after(start, () => {
+        for (let i = 0; i < 2; i++) drive.fail(put, { status: 503, body: echo() });
+      });
       await p.create('big', data).catch((e) => errors.push(e));
+      // Cut off, and the question how far it got fails too.
       drive.cut(put, 100);
+      drive.after(start, () => drive.fail(put, { status: 503, body: echo() }));
       await p.create('big', data).catch((e) => errors.push(e));
       assert.equal(errors.length, 3);
       for (const e of errors) {
@@ -262,7 +298,8 @@ test('answers to the bytes map to the same kinds as any request', () =>
       [400, body(400, 'badRequest'), {}, 'other', undefined],
     ];
     for (const [status, reply, headers, kind, retryAfter] of cases) {
-      drive.fail(put, { status, body: reply, headers });
+      // A 5xx is resumed: the question how far it got answers the same.
+      for (let i = 0; i < (status >= 500 ? 2 : 1); i++) drive.fail(put, { status, body: reply, headers });
       const error = await p.create('big', large()).catch((e) => e);
       assert.ok(isKind(kind)(error), `${status} gave ${error}`);
       assert.equal(error.retryAfter, retryAfter, String(status));
@@ -279,7 +316,7 @@ test('a file Drive stored at another size is taken back and never returned', () 
     assert.ok(!drive.files.has(decoy.id));
   }));
 
-test('a 401 on either step, renewed and repeated once by the sign-in, uploads one whole file', () =>
+test('a 401 on either step is renewed by the sign-in; the session it spent gives 404, and a new one carries the file', () =>
   withDrive(async (drive) => {
     // As every sign-in but the web's does: a 401 renews the token and repeats the request once.
     const renewing: AuthorizedFetch = async (url, init) => {
@@ -296,9 +333,35 @@ test('a 401 on either step, renewed and repeated once by the sign-in, uploads on
     const one = await p.create('big', data);
     drive.after(start, () => (drive.token = 'token-3'));
     const two = await p.create('big', data);
-    assert.deepEqual(drive.requests.filter(put).length, 3, 'the refused PUT was sent again');
+    // The guide: after a 4xx during an upload, start a new session. The fake ends the old one.
+    assert.deepEqual(puts(drive), ['bytes', 'bytes', 'bytes', 'bytes'], 'sent, refused, spent, new');
+    assert.equal(drive.requests.filter(start).length, 4);
     for (const file of [one, two]) same(await p.read(file.id), data);
     assert.equal(drive.tagged('sync-file').length, 3);
+  }));
+
+test('the file is up before its size is asked: a failure there neither drops the folder nor sends it again', () =>
+  withDrive(async (drive, p) => {
+    await p.create('a', large(1));
+    const described = (r: Seen) => r.method === 'GET' && /^\/drive\/v3\/files\/[^/]+$/.test(r.path);
+    drive.fail(described, { status: 404, body: {} });
+    const file = await p.create('big', large());
+    assert.equal(drive.files.get(file.id)?.parents[0], drive.tagged('sync-folder')[0].id);
+    for (let i = 0; i < 2; i++) drive.fail(described, { status: 503, body: {} });
+    await assert.rejects(p.create('big', large()), isKind('rate'));
+    assert.equal(drive.tagged('sync-folder').length, 1);
+    assert.equal(drive.requests.filter(start).length, 2, 'nothing was sent again');
+    assert.equal(drive.tagged('sync-file').length, 3, 'the one not described stays as a duplicate');
+  }));
+
+test('a Drive that took the bytes but would not take back a file of another size says why', () =>
+  withDrive(async (drive, p) => {
+    await p.create('a', large(1));
+    const decoy = drive.add({ name: 'big', appProperties: { mael: 'sync-file' }, data: large(10) });
+    drive.fail(put, { status: 200, body: { id: decoy.id, name: 'big', size: '10', trashed: false } });
+    drive.fail((r) => r.method === 'DELETE', { status: 429, body: {}, headers: { 'Retry-After': '4' } });
+    const error = await p.create('big', large()).catch((e) => e);
+    assert.ok(isKind('rate')(error) && error.retryAfter === 4, String(error));
   }));
 
 test('abort at every step is AbortError and leaves no file', () =>
