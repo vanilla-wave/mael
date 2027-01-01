@@ -518,6 +518,12 @@ export class SyncEngine {
   private on = false;
   private lock: AbortController | null = null;
   private held = false;
+  /**
+   * The binding (its device id) the lock, its place in line and a sign-in halt belong to. A binding new to
+   * this tab (another connect, or a copy that took a new id) starts over: the lock is asked for again,
+   * behind the tab that connected, and a sign-in halt goes.
+   */
+  private binding: string | null = null;
   /** Settles once this tab knows whether it holds the lock. */
   private ready: Promise<void> = Promise.resolve();
   /** No exchange before this, after a failure; the cloud's own deadline is kept by paced(). */
@@ -760,6 +766,12 @@ export class SyncEngine {
         if (state) this.halt = 'account';
         else this.reset();
       } else if (this.on && this.halt === 'account') this.halt = null;
+      if (this.on && state && state.account === this.account && state.device !== this.binding) {
+        // A lock asked for under another binding would let this tab exchange before the one that connected.
+        this.release();
+        if (this.halt === 'auth') this.halt = null;
+        this.binding = state.device;
+      }
       this.observe(read);
       // Waiting for a sign-in or an app update: the facts only, never the lock.
       if (!this.on || !state || state.account !== this.account || this.halt) return;
@@ -894,6 +906,7 @@ export class SyncEngine {
 
   private reset() {
     this.replica = null;
+    this.binding = null;
     this.gen = '';
     this.sent = new Set();
     this.failures = 0;
@@ -1064,6 +1077,7 @@ export class SyncEngine {
           // In the tab lock, or next in its line, before the binding can be seen: a tab that follows the binding
           // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
           this.ask();
+          this.binding = device;
           await this.ready;
           this.alive(signal);
           try {

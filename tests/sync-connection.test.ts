@@ -1732,19 +1732,67 @@ test('a tab without a token of its own that follows a connection before the conn
   accounts();
   const p = profile();
   // On the web each tab has its own token: B has none.
-  const [a, b] = [await p.tab(), await p.tab()];
+  const a = await p.tab();
+  let asked = false;
+  const locks = { request: (...args: Parameters<LockManager['request']>) => ((asked = true), navigator.locks.request(...args)) };
+  const b = await p.tab(p.web(), { engine: { editDelay: 30, interval: 1e9, lockName: p.name, random: () => 0.5, locks: locks as LockManager } });
   const commitSync = a.backend.commitSync;
   a.backend.commitSync = async (commit) => {
     await commitSync(commit);
-    // A's join wrote the binding: B follows it, and asks for the tab lock, before A does.
-    if (commit.putRecords?.some(([key]) => key === 'state') && state(b) === 'off') await until('b follows', () => state(b) !== 'off');
+    // A's join wrote the binding: B follows it, and asks for the tab lock, before A would have.
+    if (writesBinding(commit) && !asked) await until('b asks for the lock', () => asked);
   };
   await connect(a, alice);
   a.backend.commitSync = commitSync;
   // Syncing through A: B's save reaches the cloud.
   await edit(b, 'weekly', 'Из B');
-  await until('sent by a', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('Из B')));
-  await until('b says so', () => state(b) !== 'signin', 2000);
+  await until('sent by a', () => sentBy(alice, 'Из B'));
+  await until('b says so', () => state(b) === 'synced', 2000);
+});
+
+test('a tab in line for the lock when the notebook is connected again does not exchange first on the new connection', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  await connect(a, alice);
+  await until('b synced', () => state(b) === 'synced');
+  await until('b in line', async () => !!(await navigator.locks.query()).pending?.some((l) => l.name === p.name));
+  // B's reads wait: the lock A lets go at its disconnect reaches B before B reads that the notebook is off.
+  let go!: () => void;
+  const gate = new Promise<void>((resolve) => (go = resolve));
+  const readSync = b.backend.readSync;
+  b.backend.readSync = async (ids, query) => (await gate, readSync(ids, query));
+  await a.sync.disconnect();
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  assert.equal(await outcome(offer.connect()), 'resolved');
+  go();
+  b.backend.readSync = readSync;
+  await until('a synced again', () => state(a) === 'synced');
+  await edit(b, 'weekly', 'После нового подключения');
+  await until('sent by a', () => sentBy(alice, 'После нового подключения'));
+  await until('b says so', () => state(b) === 'synced', 2000);
+});
+
+test('a tab that asks for a sign-in follows a new connection made while its read of storage failed', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  await connect(a, alice);
+  await until('b synced', () => state(b) === 'synced');
+  // B takes over without a token: rightly asks for a sign-in.
+  a.close();
+  await until('b asks for a sign-in', () => state(b) === 'signin');
+  const c = await p.tab();
+  let failed = false;
+  const readSync = b.backend.readSync;
+  b.backend.readSync = (ids, query) => (failed ? readSync(ids, query) : ((failed = true), Promise.reject(new Error('storage'))));
+  await c.sync.disconnect();
+  await until('b read failed', () => failed);
+  await connect(c, alice);
+  await edit(b, 'weekly', 'После сбоя чтения');
+  await until('sent by c', () => sentBy(alice, 'После сбоя чтения'));
+  await until('b says so', () => state(b) === 'synced', 4000);
 });
 
 /** A commit that writes the state record: the first one of a connect stores the binding. */
