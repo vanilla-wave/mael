@@ -358,7 +358,7 @@ function OverlayView({ overlay }: { overlay: Overlay }) {
     case 'versions':
       return <Versions id={overlay.id} />;
     case 'settings':
-      return <WorkspaceSettings />;
+      return <WorkspaceSettings section={overlay.section} />;
     case 'archive':
       return <Archive />;
     case 'move':

@@ -1352,6 +1352,39 @@ test('coming back to the window ends a read that hangs longer than usual', async
   await until('arrived', () => title(tab, 'weekly') === 'Где-то в пути', 1000);
 });
 
+test('after a long read was cut, the status is no longer offline while the same file loads again', async () => {
+  accounts();
+  const other = await profile().tab();
+  await connect(other, alice);
+  const platform = desktop();
+  let mode: 'hang' | 'slow' | null = null;
+  let reading = false;
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
+    if (mode === 'hang' && /alt=media/.test(url)) await new Promise(() => {});
+    if (mode === 'slow' && /alt=media/.test(url)) {
+      reading = true;
+      await pause(600);
+      reading = false;
+    }
+    return fetch(url, init);
+  };
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 5000, cutAfter: 50 } });
+  await connect(tab, alice);
+  mode = 'hang';
+  await edit(other, 'weekly', 'Долгая дорога');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  void tab.sync.sync();
+  await pause(120);
+  // The read is cut: offline for a moment, and the same file is read again, slowly this time.
+  mode = 'slow';
+  tab.sync.wake();
+  await until('reading again', () => reading);
+  assert.equal(state(tab), 'working');
+  await until('arrived', () => title(tab, 'weekly') === 'Долгая дорога', 3000);
+  await until('synced', () => state(tab) === 'synced');
+});
+
 test('a clock set back during a file read leaves the next reads their time', async () => {
   accounts();
   const other = await profile().tab();

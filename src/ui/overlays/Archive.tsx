@@ -7,6 +7,7 @@ import { Button } from '../primitives';
 import { desktop, font, isWeb, themed, useTheme } from '../theme';
 import { plural } from '../tree';
 import { useOffline } from '../useOffline';
+import { useSyncConnected } from '../useSync';
 import { Dialog } from './Dialog';
 
 export default function Archive() {
@@ -19,6 +20,7 @@ export default function Archive() {
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<{ json: string; count: number; trashed: number } | null>(null);
   const location = !isWeb || desktop ? 'в этом приложении' : 'в этом браузере по текущему адресу';
+  const connected = useSyncConnected();
   const count = useSnapshot(s => Object.keys(s.notes).length);
   const exportFile = async (allowPartial = partial) => {
     setError('');
@@ -79,7 +81,9 @@ export default function Archive() {
           <Button label="Добавить записи" kind="primary" onPress={restore} style={styles.button} />
           <Button label="Отмена" kind="ghost" onPress={() => setPreview(null)} style={styles.button} />
         </> : <>
-          <Text style={text.body}>Заметки хранятся только {location}. Автоматической синхронизации между устройствами нет.</Text>
+          <Text style={text.body}>{connected
+            ? 'Заметки хранятся ' + location + ' и синхронизируются через ваш Google Drive. Архив — отдельная копия, которая не зависит от облака.'
+            : 'Заметки хранятся только ' + location + '. Автоматической синхронизации между устройствами нет.'}</Text>
           {isWeb && !desktop && <Text style={offline === 'ready' ? styles.hint : styles.error}>
             {offline === 'ready' ? 'Приложение готово к запуску без сети.'
               : offline === 'pending' ? 'Подготовка к запуску без сети…'

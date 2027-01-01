@@ -8,6 +8,7 @@ export { default as ChevronDown } from 'lucide-react-native/icons/chevron-down';
 export { default as ChevronLeft } from 'lucide-react-native/icons/chevron-left';
 export { default as ChevronRight } from 'lucide-react-native/icons/chevron-right';
 export { default as ChevronsLeft } from 'lucide-react-native/icons/chevrons-left';
+export { default as CloudAlert } from 'lucide-react-native/icons/cloud-alert';
 export { default as CloudOff } from 'lucide-react-native/icons/cloud-off';
 export { default as Copy } from 'lucide-react-native/icons/copy';
 export { default as CornerDownRight } from 'lucide-react-native/icons/corner-down-right';

@@ -6,6 +6,7 @@ import { useSnapshot, useUi } from './context';
 import { Button, IconButton } from './primitives';
 import { Dialog } from './overlays/Dialog';
 import { desktop, font, isWeb, themed, useTheme } from './theme';
+import { useSyncConnected } from './useSync';
 
 export function PageNotice() {
   const ui = useUi();
@@ -14,13 +15,15 @@ export function PageNotice() {
   const [example, setExample] = useState(() => ui.store.isFirstLaunch() ? ui.store.getSnapshot().selectedId : null);
   const id = useSnapshot(s => s.selectedId);
   const conflict = useSnapshot(s => s.selectedId ? s.notes[s.selectedId]?.conflictOf : null);
+  // Connected, the notes do not stay in this browser only.
+  const connected = useSyncConnected();
   if (conflict && id) return (
     <View style={styles.notice} accessibilityRole="alert">
       <Text style={styles.label}>Есть две версии. Вы редактируете отдельную копию.</Text>
       <Button label="Сравнить" onPress={() => ui.open({ type: 'versions', id })} />
     </View>
   );
-  if (!example || example !== id) return null;
+  if (!example || example !== id || connected) return null;
   return (
     <View style={styles.notice}>
       <Text style={styles.label}>Это пример. Ваши записи останутся только {isWeb && !desktop ? 'в этом браузере' : 'на этом устройстве'}.</Text>

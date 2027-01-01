@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import config from '../../../app.json';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import Moon from 'lucide-react-native/icons/moon';
@@ -9,6 +9,8 @@ import { useUi } from '../context';
 import { Button, Tap } from '../primitives';
 import { font, isWeb, modKey, themed, useTheme, web } from '../theme';
 import { Dialog } from './Dialog';
+import { SyncSection } from './SyncSettings';
+import { useCloudSync } from '../useSync';
 
 const options = [
   { id: 'light', label: 'Светлая', Icon: Sun },
@@ -16,7 +18,7 @@ const options = [
   { id: 'system', label: 'Системная', Icon: Monitor },
 ] as const;
 
-export default function WorkspaceSettings() {
+export default function WorkspaceSettings({ section }: { section?: 'sync' }) {
   const { workspaceName, scheme, setScheme, rename } = usePreferences();
   const { color, dark, text } = useTheme();
   const styles = useStyles();
@@ -25,6 +27,11 @@ export default function WorkspaceSettings() {
   const name = draft?.name ?? workspaceName;
   const [error, setError] = useState('');
   const [focused, setFocused] = useState(false);
+  const sync = useCloudSync();
+  const scroll = useRef<ScrollView>(null);
+  // Where the sync section begins; opened from the sign, it is scrolled to once, not on every change.
+  const syncAt = useRef<{ y: number; shown: boolean }>({ y: 0, shown: section !== 'sync' });
+  const reveal = () => scroll.current?.scrollTo({ y: syncAt.current.y, animated: true });
   const submit = () => {
     if (!name.trim()) return setError('Введите название пространства.');
     if (draft && draft.base !== workspaceName && name.trim() !== workspaceName) {
@@ -36,7 +43,7 @@ export default function WorkspaceSettings() {
   };
   return (
     <Dialog title="Рабочее пространство" width={450}>
-      <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+      <ScrollView ref={scroll} contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
         <View style={styles.field}>
           <Text style={text.label}>Название</Text>
           <TextInput
@@ -67,6 +74,17 @@ export default function WorkspaceSettings() {
             {isWeb && !ui.compact && <Text style={text.small}>Сменить тему · {modKey} + Shift + L</Text>}
           </View>
         </View>
+        {sync && (
+          <View style={styles.field} onLayout={(e) => {
+            syncAt.current.y = e.nativeEvent.layout.y;
+            if (syncAt.current.shown) return;
+            syncAt.current.shown = true;
+            scroll.current?.scrollTo({ y: syncAt.current.y, animated: false });
+          }}>
+            <Text style={text.label} accessibilityRole="header">Синхронизация</Text>
+            <SyncSection sync={sync} reveal={reveal} />
+          </View>
+        )}
         {!!error && <Text accessibilityRole="alert" style={[text.body, { color: color.dangerText }]}>{error}</Text>}
         <Button label="Готово" kind="primary" onPress={submit} style={{ minHeight: 42 }} />
       </ScrollView>

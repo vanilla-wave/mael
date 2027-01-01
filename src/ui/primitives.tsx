@@ -71,19 +71,24 @@ type ButtonProps = {
   kind?: 'primary' | 'secondary' | 'danger' | 'ghost';
   icon?: ReactNode;
   style?: StyleProp<ViewStyle>;
+  /** Shown dimmed and ignores presses, for example while its action runs. */
+  disabled?: boolean;
 };
 
-export function Button({ label, onPress, kind = 'secondary', icon, style }: ButtonProps) {
+export function Button({ label, onPress, kind = 'secondary', icon, style, disabled }: ButtonProps) {
   const styles = useStyles();
   const tone = useTones()[kind];
   return (
     <Tap
       accessibilityRole="button"
+      accessibilityState={disabled ? { disabled } : undefined}
+      disabled={disabled}
       onPress={onPress}
       style={({ pressed, hovered }) => [
         styles.button,
         { backgroundColor: tone.bg, borderColor: tone.border },
-        (hovered || pressed) && { backgroundColor: tone.hover },
+        (hovered || pressed) && !disabled && { backgroundColor: tone.hover },
+        disabled && { opacity: 0.5 },
         style,
       ]}
     >
