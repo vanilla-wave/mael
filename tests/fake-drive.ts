@@ -23,9 +23,34 @@ export type FakeFile = {
   created: number;
 };
 
-type Request = { method: string; path: string; query: URLSearchParams };
+type Request = { method: string; path: string; query: URLSearchParams; /** Bytes of its body. */ length: number };
 type Reply = { status: number; body?: unknown; headers?: Record<string, string> };
-type Rule = { match: (r: Request) => boolean; action: 'fail' | 'lose' | 'stall' | 'after'; reply?: Reply; run?: () => void };
+type Rule = {
+  match: (r: Request) => boolean;
+  action: 'fail' | 'lose' | 'stall' | 'after' | 'cut';
+  reply?: Reply;
+  run?: () => void;
+  keep?: number;
+};
+
+/**
+ * A resumable upload session, as the upload guide describes it:
+ * https://developers.google.com/workspace/drive/api/guides/manage-uploads#resumable
+ */
+type Session = {
+  metadata: Record<string, unknown>;
+  /** X-Upload-Content-Length of the start, if it was sent. */
+  total: number | null;
+  /** The fields of the start: kept only if `keepSessionFields`, see there. */
+  fields: string | null;
+  received: Uint8Array;
+  /** The file, once every byte arrived. */
+  file: string | null;
+  /** Expired or ended: every later request gets this status. */
+  ended: 404 | 410 | null;
+};
+
+const CHUNK = 256 * 1024;
 
 function error(status: number, reason: string, message: string, extra: Record<string, string> = {}): Reply {
   // The documented error body: error.errors[] with domain, reason and message, plus code and message.
@@ -88,6 +113,17 @@ export class FakeDrive {
   /** The account about.get reports. */
   user = { permissionId: '04812345678901234567', emailAddress: 'reader@example.com' };
   private server: Server | null = null;
+  /** Upload sessions by upload_id. */
+  sessions = new Map<string, Session>();
+  /**
+   * Whether the query of a session's start (fields) applies to its last answer. Not documented: by
+   * default the fake drops it, and the last answer has only the default fields.
+   */
+  keepSessionFields = false;
+  /** The PUTs to sessions, with their Content-Range. */
+  puts: Array<{ range?: string }> = [];
+  /** Runs after every request, answered or not. */
+  afterEach: (() => void) | null = null;
   /** Where the server listens, standing in for https://www.googleapis.com. */
   origin = '';
 
@@ -129,6 +165,17 @@ export class FakeDrive {
   /** The next matching request never gets an answer. */
   stall(match: (r: Request) => boolean) {
     this.rules.push({ match, action: 'stall' });
+  }
+  /**
+   * The next matching request's connection breaks after `keep` bytes of its body: the server acts on
+   * those, as on a body that ended there, and no answer arrives.
+   */
+  cut(match: (r: Request) => boolean, keep: number) {
+    this.rules.push({ match, action: 'cut', keep });
+  }
+  /** Ends every open session: 404 as after a week without use (documented), or 410. */
+  endSessions(status: 404 | 410 = 404) {
+    for (const session of this.sessions.values()) if (!session.file) session.ended = status;
   }
   /** Runs `run` right after the next matching request was answered. */
   after(match: (r: Request) => boolean, run: () => void) {
@@ -235,18 +282,37 @@ export class FakeDrive {
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const body = Buffer.concat(chunks);
     const url = new URL(req.url ?? '/', 'http://fake');
-    const request: Request = { method: req.method ?? 'GET', path: url.pathname, query: url.searchParams };
+    const request: Request = { method: req.method ?? 'GET', path: url.pathname, query: url.searchParams, length: body.length };
     this.requests.push(request);
+    if (request.method === 'PUT') this.puts.push({ range: req.headers['content-range'] });
+    try {
+      await this.respond(req, res, request, body);
+    } finally {
+      this.afterEach?.();
+    }
+  }
+
+  private async respond(req: IncomingMessage, res: ServerResponse, request: Request, received: Buffer) {
+    let body = received;
+    const url = new URL(req.url ?? '/', 'http://fake');
 
     const index = this.rules.findIndex((r) => r.match(request));
     const rule = index >= 0 ? this.rules.splice(index, 1)[0] : null;
     if (rule?.action === 'stall') return;
+    // Cut short: the connection broke before the whole body arrived. A cut after it is a lost answer.
+    const short = rule?.action === 'cut' && rule.keep! < body.length;
+    if (short) body = body.subarray(0, rule.keep);
     let reply: Reply;
     if (rule?.action === 'fail') reply = rule.reply!;
     else if (req.headers.authorization !== 'Bearer ' + this.token) {
       reply = error(401, 'authError', 'Invalid Credentials', { locationType: 'header', location: 'Authorization' });
-    } else reply = this.route(request, req.headers['content-type'] ?? '', body);
-    if (rule?.action === 'lose') {
+    } else reply = this.route(request, req.headers, body, short);
+    // The guide asks to start a new session after any 4xx during an upload; the fake ends it there.
+    if (request.method === 'PUT' && reply.status >= 400 && reply.status < 500) {
+      const session = this.sessions.get(url.searchParams.get('upload_id') ?? '');
+      if (session && !session.file && !session.ended) session.ended = 404;
+    }
+    if (rule?.action === 'lose' || rule?.action === 'cut') {
       res.socket?.destroy();
       return;
     }
@@ -264,8 +330,11 @@ export class FakeDrive {
     if (rule?.action === 'after') rule.run!();
   }
 
-  private route(r: Request, contentType: string, body: Buffer): Reply {
+  private route(r: Request, headers: IncomingMessage['headers'], body: Buffer, cut = false): Reply {
     const { method, path, query } = r;
+    const contentType = headers['content-type'] ?? '';
+    // Android's networking refuses to send a body without a type; the fake refuses to take one.
+    if (body.length && !contentType) return error(400, 'badRequest', 'A body without Content-Type');
     const fields = query.get('fields');
     const one = (file: FakeFile) => ({ status: 200, body: project(this.resource(file), parseFields(fields ?? DEFAULT_FILE)) });
     let m: RegExpMatchArray | null;
@@ -285,10 +354,18 @@ export class FakeDrive {
       if (!contentType.startsWith('application/json')) return error(400, 'badRequest', 'Bad Request');
       return this.create(JSON.parse(body.toString('utf8')), new Uint8Array(), one);
     }
+    if (method === 'POST' && path === '/upload/drive/v3/files' && query.get('uploadType') === 'resumable') {
+      return this.startSession(query, headers, contentType, body);
+    }
+    if (method === 'PUT' && path === '/upload/drive/v3/files' && query.get('uploadType') === 'resumable') {
+      return this.continueSession(query, headers, body, fields, cut);
+    }
     if (method === 'POST' && path === '/upload/drive/v3/files') {
       if (query.get('uploadType') !== 'multipart') return error(400, 'badRequest', 'Bad Request');
       const parts = this.multipart(contentType, body);
       if (!parts) return error(400, 'badRequest', 'Malformed multipart body');
+      // The guide names multipart for "5 MB or less"; the fake takes the smaller reading.
+      if (parts.data.length > 5_000_000) return error(413, 'uploadTooLarge', 'Use a resumable upload');
       return this.create(parts.metadata, parts.data, one);
     }
     if ((m = path.match(/^\/drive\/v3\/files\/([^/]+)$/))) {
@@ -332,7 +409,8 @@ export class FakeDrive {
     return { metadata: JSON.parse(meta.content.toString('utf8')), data: new Uint8Array(media.content) };
   }
 
-  private create(metadata: Record<string, unknown>, data: Uint8Array, one: (f: FakeFile) => Reply): Reply {
+  /** Why metadata for a new file is refused, or null. */
+  private refuse(metadata: Record<string, unknown>): Reply | null {
     // The provider lets Drive assign ids; one it chose itself would be a mistake here.
     if (metadata.id !== undefined) return error(400, 'invalid', 'The provided file ID is not usable.');
     const parents = (metadata.parents as string[] | undefined) ?? [];
@@ -341,11 +419,106 @@ export class FakeDrive {
       const p = this.files.get(parent);
       if (!this.visible(p) || p.mimeType !== FOLDER_MIME) return notFound(parent);
     }
+    return null;
+  }
+
+  /** The start: metadata only; 200, an empty body and the session address in Location. */
+  private startSession(query: URLSearchParams, headers: IncomingMessage['headers'], contentType: string, body: Buffer): Reply {
+    if (!contentType.startsWith('application/json')) return error(400, 'badRequest', 'Bad Request');
+    let metadata: Record<string, unknown>;
+    try {
+      metadata = JSON.parse(body.toString('utf8')) as Record<string, unknown>;
+    } catch {
+      return error(400, 'badRequest', 'Bad Request');
+    }
+    const refused = this.refuse(metadata);
+    if (refused) return refused;
+    const declared = headers['x-upload-content-length'];
+    if (declared !== undefined && !/^\d+$/.test(String(declared))) return error(400, 'badRequest', 'Bad Request');
+    const id = this.newId();
+    this.sessions.set(id, {
+      metadata,
+      total: declared === undefined ? null : Number(declared),
+      fields: query.get('fields'),
+      received: new Uint8Array(),
+      file: null,
+      ended: null,
+    });
+    return { status: 200, headers: { Location: `${ORIGIN}/upload/drive/v3/files?uploadType=resumable&upload_id=${id}` } };
+  }
+
+  /**
+   * A PUT to the session: the whole file without Content-Range, a piece with `bytes a-b/total`, or the
+   * state with `bytes *\/total` and no body. 308 while bytes are missing, with Range once some arrived.
+   * Where the guide is silent the fake refuses (400): a body without Content-Range after bytes arrived,
+   * a piece that does not start where the last ended, a declared total that changes.
+   */
+  private continueSession(query: URLSearchParams, headers: IncomingMessage['headers'], sent: Buffer, fields: string | null, cut: boolean): Reply {
+    // A body cut off: Drive keeps what arrived, here only whole 256 KB pieces of it, and the client
+    // learns how much from the Range of the next 308.
+    const keep = (from: number) => (cut ? Math.max(0, Math.floor((from + sent.length) / CHUNK) * CHUNK - from) : sent.length);
+    let body = sent;
+    const session = this.sessions.get(query.get('upload_id') ?? '');
+    if (!session) return error(404, 'notFound', 'Not Found');
+    if (session.ended) return error(session.ended, session.ended === 404 ? 'notFound' : 'gone', 'Upload session ended');
+    const answer = (file: FakeFile) => ({
+      status: 200,
+      body: project(this.resource(file), parseFields((this.keepSessionFields ? session.fields : null) ?? fields ?? DEFAULT_FILE)),
+    });
+    if (session.file) {
+      const file = this.files.get(session.file);
+      return file ? answer(file) : notFound(session.file);
+    }
+    const incomplete = (): Reply => ({
+      status: 308,
+      headers: session.received.length ? { Range: `bytes=0-${session.received.length - 1}` } : {},
+    });
+    const range = headers['content-range'];
+    let total = session.total;
+    let from = 0;
+    if (range === undefined) {
+      if (session.received.length) return error(400, 'badRequest', 'Bad Request');
+    } else {
+      const status = /^bytes \*\/(\d+|\*)$/.exec(range);
+      const piece = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(range);
+      const declared = (status ?? piece)?.at(-1);
+      if (!declared) return error(400, 'badRequest', 'Bad Request');
+      if (declared !== '*') {
+        if (total !== null && total !== Number(declared)) return error(400, 'badRequest', 'Bad Request');
+        total = Number(declared);
+      }
+      if (status) return body.length ? error(400, 'badRequest', 'Bad Request') : incomplete();
+      from = Number(piece![1]);
+      const to = Number(piece![2]);
+      if (from !== session.received.length || (!cut && to - from + 1 !== body.length)) return error(400, 'badRequest', 'Bad Request');
+      // Pieces are multiples of 256 KB, except the one that completes the upload.
+      if (!cut && (total === null || to + 1 !== total) && body.length % CHUNK !== 0) return error(400, 'badRequest', 'Bad Request');
+    }
+    body = body.subarray(0, keep(from));
+    const received = new Uint8Array(from + body.length);
+    received.set(session.received.subarray(0, from), 0);
+    received.set(body, from);
+    // Without a declared total, a body without Content-Range is the whole file.
+    const whole = total ?? (range === undefined ? received.length : null);
+    if (whole !== null && received.length > whole) return error(400, 'badRequest', 'Bad Request');
+    session.received = received;
+    session.total = total;
+    if (whole === null || received.length < whole) return incomplete();
+    // The file is made only now: a folder deleted since the start refuses it.
+    return this.create(session.metadata, received, (file) => {
+      session.file = file.id;
+      return answer(file);
+    });
+  }
+
+  private create(metadata: Record<string, unknown>, data: Uint8Array, one: (f: FakeFile) => Reply): Reply {
+    const refused = this.refuse(metadata);
+    if (refused) return refused;
     const file = this.add({
       id: this.newId(),
       name: (metadata.name as string | undefined) ?? 'Untitled',
       mimeType: (metadata.mimeType as string | undefined) ?? 'application/octet-stream',
-      parents,
+      parents: (metadata.parents as string[] | undefined) ?? [],
       appProperties: (metadata.appProperties as Record<string, string> | undefined) ?? {},
       data,
     });
