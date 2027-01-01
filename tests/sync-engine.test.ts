@@ -5362,5 +5362,50 @@ test('a preview counts what it can read: one snapshot that times out does not re
   const read = c.provider.read;
   c.provider.read = (id, signal) => (id === s.id ? Promise.reject(new CloudError('offline', 'Timeout')) : read(id, signal));
   const d = await device(c, {}, {});
-  assert.equal((await d.engine.preview()).cloud, 2);
+  assert.deepEqual(await d.engine.preview(), { here: 0, cloud: 2, partial: true });
 });
+
+// ---- Round 6b of review, Opus: a bad line for a while on a device that joins, then a good one ----
+
+for (const minutes of [1, 5, 20]) {
+  test(`a device that joins on a bad line for ${minutes} min, closed 8 h, then open on a good one gets every note`, async () => {
+    live.clear();
+    const c = cloud();
+    const x = Replica.create('X');
+    for (const i of [1, 2, 3]) await putPacket(c, made(x, 'x' + i));
+    const y = Replica.create('Y');
+    const y1 = made(y, 'y1');
+    await putPacket(c, y1);
+    x.receive([y1]);
+    await putSnapshot(c, x, 's');
+    const d = await device(c, { quiet: 60_000 }, { d: plain('d') });
+    const read = c.provider.read;
+    let down = true;
+    c.provider.read = (id, signal) => {
+      if (!down) return read(id, signal);
+      clock.now += 1000;
+      return Promise.reject(new CloudError('offline', 'Timed out'));
+    };
+    await d.engine.connect().catch(() => {});
+    for (const end = clock.now + minutes * 60_000; clock.now < end;) {
+      clock.now += 1000;
+      fire();
+      await spin(8);
+    }
+    d.engine.stop();
+    await spin();
+    live.clear();
+    down = false;
+    clock.now += 8 * 3600_000;
+    d.engine = engineFor(d.backend, c.provider, { quiet: 60_000 });
+    d.engine.start();
+    await spin();
+    for (const end = clock.now + 48 * 3600_000; clock.now < end;) {
+      clock.now += 30_000;
+      fire();
+      await spin(4);
+    }
+    assert.deepEqual(namesOf(d), ['d', 'x1', 'x2', 'x3', 'y1']);
+    assert.equal(d.engine.status().state, 'synced');
+  });
+}
