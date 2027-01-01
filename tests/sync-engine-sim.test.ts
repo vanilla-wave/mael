@@ -86,12 +86,22 @@ async function simulate(seed: number, steps: number, slow: boolean) {
   const ids = random(seed ^ 0x5bd1e995);
   const hex = () => Math.floor(ids() * 2 ** 32).toString(16).padStart(8, '0');
   const uuid = () => `${hex()}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex()}${hex().slice(0, 4)}`;
-  const original = globalThis.crypto.randomUUID;
-  Object.defineProperty(globalThis.crypto, 'randomUUID', { value: uuid, configurable: true, writable: true });
+  // The engine cuts long work into slices of a few ms of the real clock: a machine's speed and load would
+  // choose where it pauses, and so the run. Here each look at the clock is 0-20 ms later, drawn from the
+  // seed: the pauses fall anywhere, and the same seed puts them in the same places.
+  const step = random(seed ^ 0x2545f491);
+  let ms = 0;
+  const patches = [[globalThis.crypto, 'randomUUID', uuid], [globalThis.performance, 'now', () => (ms += Math.floor(step() * 21))]] as const;
+  const saved = patches.map(([target, key]) => Object.getOwnPropertyDescriptor(target, key));
   try {
+    for (const [target, key, value] of patches) Object.defineProperty(target, key, { value, configurable: true, writable: true });
     await run(seed, steps, rnd, slow);
   } finally {
-    Object.defineProperty(globalThis.crypto, 'randomUUID', { value: original, configurable: true, writable: true });
+    patches.forEach(([target, key], i) => {
+      const was = saved[i];
+      if (was) Object.defineProperty(target, key, was);
+      else delete (target as unknown as Record<string, unknown>)[key];
+    });
   }
 }
 
@@ -495,7 +505,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         what = 'another account';
         const other = new SyncEngine({
           backend: d.backend, provider: memoryProvider(), account: 'google:2', locks: null, now: () => clock.now,
-          setTimer: () => ({}), clearTimer: () => {},
+          setTimer: () => ({}), clearTimer: () => {}, pause: () => new Promise<void>((resolve) => setImmediate(resolve)),
         });
         await Promise.race([other.connect().catch(() => {}), ticks(100)]);
         other.stop();

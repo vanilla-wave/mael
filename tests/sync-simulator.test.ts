@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
-import { mock, test } from 'node:test';
+import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Block, type Note, type Snapshot, type Store } from '../src/core';
 import {
   Replica, canonical, encodePacket, encodeSnapshot, parsePacket, parseSnapshot, same,
@@ -306,7 +306,9 @@ async function run(seed: number) {
   let ids = 0;
   let time = 1_000_000;
   const now = () => (time += 1 + rnd.int(3));
-  const uuid = mock.method(globalThis.crypto, 'randomUUID', () => `p${seed}x${++ids}` as `${string}-${string}-${string}-${string}-${string}`);
+  // Not mock.method: the tracker keeps every call of every run, about 2.5 MB a run, until the test ends.
+  const randomUUID = Object.getOwnPropertyDescriptor(globalThis.crypto, 'randomUUID');
+  globalThis.crypto.randomUUID = () => `p${seed}x${++ids}` as `${string}-${string}-${string}-${string}-${string}`;
   const cloud: Sent[] = [];
   try {
     const canonicalSeed = seedNotes(0);
@@ -483,7 +485,8 @@ async function run(seed: number) {
     const message = e instanceof Error ? e.message : String(e);
     throw new Error(`Simulation failed, replay with SIM_SEED=${seed}\n${message}\nLast steps:\n  ${history.slice(-(Number(process.env.SIM_TAIL) || 40)).join('\n  ')}`, { cause: e });
   } finally {
-    uuid.mock.restore();
+    if (randomUUID) Object.defineProperty(globalThis.crypto, 'randomUUID', randomUUID);
+    else delete (globalThis.crypto as { randomUUID?: unknown }).randomUUID;
   }
 }
 

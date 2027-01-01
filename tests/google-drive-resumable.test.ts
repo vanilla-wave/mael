@@ -6,6 +6,7 @@ import { CloudError, type AuthorizedFetch, type CloudFile, type CloudProvider } 
 import { MULTIPART_MAX, googleDriveProvider } from '../src/sync/google/drive';
 import { DEFAULT_LIMITS, requestLimits } from '../src/sync/limits';
 import { FakeDrive } from './fake-drive';
+import { settled, until } from './support/until';
 
 type Seen = { method: string; path: string; query: URLSearchParams };
 
@@ -513,12 +514,16 @@ test('abort at every step is AbortError and leaves no file', () =>
     await p.create('a', large(1));
     const steps = [start, put, (r: Seen) => r.method === 'GET' && r.path.startsWith('/drive/v3/files/')];
     for (const step of steps) {
-      drive.stall(step);
       const controller = new AbortController();
+      // The abort once that step reached Drive: a timer may come before it on a busy machine.
+      let reached = false;
+      void drive.stall(step).then(() => (reached = true));
       const pending = p.create('big', large(), controller.signal);
-      setTimeout(() => controller.abort(), 50);
-      const late = new Promise((_, reject) => setTimeout(() => reject(new Error('not aborted in time')), 3000).unref());
-      await assert.rejects(Promise.race([pending, late]), isAbort);
+      const ended = settled(pending);
+      await until('the step reaches Drive', () => reached, { gone: () => ended() && 'the upload ended first' });
+      controller.abort();
+      await until('the upload ends on the abort', ended, 3000);
+      await assert.rejects(pending, isAbort);
     }
     // An abort as the start answers: the bytes never go.
     const controller = new AbortController();
