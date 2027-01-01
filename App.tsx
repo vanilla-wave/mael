@@ -8,12 +8,14 @@ import { Inter_500Medium } from '@expo-google-fonts/inter/500Medium';
 import { Inter_600SemiBold } from '@expo-google-fonts/inter/600SemiBold';
 import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
 import { localBackend, openStoreWith, type Store } from './src/core';
+import type { CloudSync } from './src/sync/connection';
 import { seed } from './src/seed';
 import { startSync } from './src/startSync';
 import { BrandMark, Button } from './src/ui/primitives';
 import { themed, useTheme, font } from './src/ui/theme';
 import { PreferencesProvider } from './src/ui/Preferences';
 import { openNoteLink } from './src/ui/usePageHistory';
+import { SyncContext } from './src/ui/useSync';
 import Workspace from './src/ui/Workspace';
 
 type Boot = { status: 'loading' } | { status: 'ready'; store: Store } | { status: 'failed'; error: unknown };
@@ -27,6 +29,7 @@ function Application() {
   const { color, dark } = useTheme();
   const [fontsLoaded, fontError] = useFonts({ Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold });
   const [boot, setBoot] = useState<Boot>({ status: 'loading' });
+  const [sync, setSync] = useState<CloudSync | null>(null);
 
   const load = useCallback(() => {
     setBoot({ status: 'loading' });
@@ -43,7 +46,7 @@ function Application() {
           if (begun || store.storageState() === 'unavailable') return;
           begun = true;
           unsubscribe?.();
-          startSync(backend);
+          setSync(startSync(backend));
         };
         let unsubscribe: (() => void) | undefined;
         unsubscribe = store.subscribe(begin);
@@ -60,7 +63,7 @@ function Application() {
     <SafeAreaProvider style={styles.root}>
       <StatusBar style={dark ? "light" : "dark"} />
       {boot.status === 'ready' && fontsReady ? (
-        <Notebook store={boot.store} />
+        <Notebook store={boot.store} sync={sync} />
       ) : boot.status === 'failed' ? (
         <View style={styles.center}>
           <BrandMark size={40} />
@@ -80,10 +83,11 @@ function Application() {
   );
 }
 
-function Notebook({ store }: { store: Store }) {
+function Notebook({ store, sync }: { store: Store; sync: CloudSync | null }) {
   const styles = useStyles();
   const state = useSyncExternalStore(store.subscribe, store.storageState, store.storageState);
-  if (state !== 'unavailable') return <Workspace store={store} />;
+  // The screens show sync only when this build has a sign-in; before sync starts they show none.
+  if (state !== 'unavailable') return <SyncContext.Provider value={sync}><Workspace store={store} /></SyncContext.Provider>;
   return (
     <View style={styles.center} accessibilityRole="alert">
       <BrandMark size={40} />

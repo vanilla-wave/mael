@@ -25,6 +25,11 @@ export const Tap = forwardRef<View, TapProps>(function Tap({ style, children, ..
   );
 });
 
+/** Marks a control whose press cannot be undone: a dialog never gives it the first focus (see useDialogLayer). */
+export const DESTRUCTIVE = { dataSet: { destructive: 'true' } } as object;
+/** Where the focus goes when a dialog above closes and the control that opened it is gone (see useDialogLayer). */
+export const FOCUS_RETURN = { dataSet: { focusReturn: 'true' } } as object;
+
 type IconButtonProps = Omit<PressableProps, 'style' | 'children'> & {
   label: string;
   size?: number;
@@ -71,19 +76,26 @@ type ButtonProps = {
   kind?: 'primary' | 'secondary' | 'danger' | 'ghost';
   icon?: ReactNode;
   style?: StyleProp<ViewStyle>;
+  /** Shown dimmed and ignores presses, for example while its action runs. */
+  disabled?: boolean;
 };
 
-export function Button({ label, onPress, kind = 'secondary', icon, style }: ButtonProps) {
+export const Button = forwardRef<View, ButtonProps>(function Button({ label, onPress, kind = 'secondary', icon, style, disabled }, ref) {
   const styles = useStyles();
   const tone = useTones()[kind];
   return (
     <Tap
+      ref={ref}
+      {...(kind === 'danger' ? DESTRUCTIVE : null)}
       accessibilityRole="button"
+      accessibilityState={disabled ? { disabled } : undefined}
+      disabled={disabled}
       onPress={onPress}
       style={({ pressed, hovered }) => [
         styles.button,
         { backgroundColor: tone.bg, borderColor: tone.border },
-        (hovered || pressed) && { backgroundColor: tone.hover },
+        (hovered || pressed) && !disabled && { backgroundColor: tone.hover },
+        disabled && { opacity: 0.5 },
         style,
       ]}
     >
@@ -91,7 +103,7 @@ export function Button({ label, onPress, kind = 'secondary', icon, style }: Butt
       <Text style={[styles.buttonText, { color: tone.fg }]}>{label}</Text>
     </Tap>
   );
-}
+});
 
 const useTones = themed(({ color }) => ({
   primary: { bg: color.primary, hover: color.primaryHover, border: color.primary, fg: color.onPrimary },
