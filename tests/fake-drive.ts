@@ -299,12 +299,14 @@ export class FakeDrive {
     const index = this.rules.findIndex((r) => r.match(request));
     const rule = index >= 0 ? this.rules.splice(index, 1)[0] : null;
     if (rule?.action === 'stall') return;
-    if (rule?.action === 'cut') body = body.subarray(0, rule.keep);
+    // Cut short: the connection broke before the whole body arrived. A cut after it is a lost answer.
+    const short = rule?.action === 'cut' && rule.keep! < body.length;
+    if (short) body = body.subarray(0, rule.keep);
     let reply: Reply;
     if (rule?.action === 'fail') reply = rule.reply!;
     else if (req.headers.authorization !== 'Bearer ' + this.token) {
       reply = error(401, 'authError', 'Invalid Credentials', { locationType: 'header', location: 'Authorization' });
-    } else reply = this.route(request, req.headers, body, rule?.action === 'cut');
+    } else reply = this.route(request, req.headers, body, short);
     // The guide asks to start a new session after any 4xx during an upload; the fake ends it there.
     if (request.method === 'PUT' && reply.status >= 400 && reply.status < 500) {
       const session = this.sessions.get(url.searchParams.get('upload_id') ?? '');

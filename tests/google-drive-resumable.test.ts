@@ -173,13 +173,49 @@ test('a Range past the total is an unusable state, not a piece', () =>
     assert.equal(seen.length, 1);
   }));
 
-test('no answer of Drive keeps create() in one session for more than a hundred requests', () =>
+test('a byte more each time is no progress: two such rounds end the call', () =>
   withDrive(async (drive) => {
     let held = 0;
-    // A byte more every time: always progress, never the end.
     const { p, seen } = scripted(drive, () => incomplete(`bytes=0-${held++}`));
     await assert.rejects(p.create('big', large()), isKind('offline'));
-    assert.equal(seen.length, 100);
+    assert.equal(seen.length, 2);
+  }));
+
+test('two small steps that make 256 KB together are progress', () =>
+  withDrive(async (drive) => {
+    const total = MULTIPART_MAX + 1;
+    const steps = [150_000, 300_000, 450_000, 600_000];
+    const { p, seen } = scripted(drive, (range) => {
+      if (range?.startsWith('bytes */')) return Promise.reject(new TypeError('cut'));
+      const held = steps.shift();
+      return held === undefined ? new Response(JSON.stringify({ id: 'f', name: 'big', size: String(total), trashed: false }), { status: 200 }) : incomplete(`bytes=0-${held - 1}`);
+    });
+    const file = await p.create('big', large());
+    assert.equal(file.id, 'f');
+    assert.equal(seen.length, 5);
+  }));
+
+test('a line that breaks every 300 KB still gets an 8 MB file through in one session', () =>
+  withDrive(async (drive, p) => {
+    const data = large(8_000_000);
+    for (let i = 0; i < 40; i++) drive.cut(bytes, 300_000);
+    const file = await p.create('big', data);
+    assert.equal(drive.sessions.size, 1);
+    same(await p.read(file.id), data);
+  }));
+
+test('a 5xx whose body was cut off on its way still brings its Retry-After', () =>
+  withDrive(async (drive) => {
+    const limits = requestLimits({ now: () => 0, setTimer: () => 0, clearTimer: () => {} });
+    const broken: AuthorizedFetch = async (url, init) => {
+      const response = await drive.fetch(url, init);
+      if (init?.method !== 'PUT') return response;
+      const body = new ReadableStream({ start: (c) => c.error(new TypeError('cut')) });
+      return new Response(body, { status: 503, headers: { 'Retry-After': '9' } });
+    };
+    const p = googleDriveProvider({ fetch: (url, init) => limits.send(url, init, broken), wait: instant });
+    const error = await p.create('big', large()).catch((e) => e);
+    assert.ok(isKind('rate')(error) && error.retryAfter === 9, String(error));
   }));
 
 test('a question how far it got that fails itself is asked again after a pause, and the file goes on', () =>

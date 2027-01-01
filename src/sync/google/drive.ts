@@ -50,8 +50,8 @@ export const MULTIPART_MAX = 5_000_000;
 const SESSION_PATH = '/upload/drive/v3/files';
 /** Answers to the bytes after which the guide asks to resume the session. */
 const SERVER = [500, 502, 503, 504];
-/** Requests to one session at most, bytes and questions together. */
-const ROUNDS = 100;
+/** Progress in a session: Drive holds at least this many bytes more than the best so far, or the whole file. */
+const STEP = 256 * 1024;
 /** The pause before asking a session its state again, in ms. */
 const PAUSE = 2000;
 const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,size,ownedByMe,appProperties))';
@@ -312,14 +312,19 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
     const accept = [308, 404, 410, ...SERVER];
     /** Where the bytes go on from: what Drive said it holds. */
     let from = 0;
-    /** The most Drive ever said it held; progress is only beyond it. */
+    /**
+     * Where the last progress left Drive. Progress is STEP bytes beyond it, or the whole file; two small
+     * steps together count, as `best` stays put until then. Two rounds in a row without progress end
+     * the call, so however Drive answers, the requests to one session are bounded by the file's size. A
+     * line that carries less than STEP in two rounds does not get a large file through: that is offline.
+     */
     let best = 0;
-    /** Rounds in a row without a byte beyond `best`. */
+    /** Rounds in a row without progress. */
     let idle = 0;
     let next: 'bytes' | 'state' = 'bytes';
-    let failure: CloudError = new CloudError('offline', 'Google Drive received only part of the file');
-    // However Drive answers, no create() stays in here for more than ROUNDS requests.
-    for (let round = 0; round < ROUNDS; round++) {
+    const incomplete = new CloudError('offline', 'Google Drive received only part of the file');
+    let failure = incomplete;
+    for (let round = 0; ; round++) {
       let answer: Response | null = null;
       try {
         if (next === 'bytes') {
@@ -335,6 +340,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
         }
         if (SERVER.includes(answer.status)) {
           const error = await untilAborted(driveError(answer), signal);
+          throwIfAborted(signal);
           // Told when to come back: the engine waits, as after any other request.
           if (error.retryAfter !== undefined) throw error;
           [failure, answer] = [error, null];
@@ -351,7 +357,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
       if (answer && !answer.ok) {
         // 308: how many bytes Drive holds. Never a piece that starts past the end.
         const held = received(answer.headers.get('range'), total);
-        if (held > best) [best, idle] = [held, 0];
+        if (held > best && (held - best >= STEP || held === total)) [best, idle, failure] = [held, 0, incomplete];
         else idle++;
         from = held;
         next = held < total ? 'bytes' : 'state';
@@ -361,12 +367,11 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
         if (asked) idle++;
         next = 'state';
       }
-      // Two rounds in a row without a byte more: the line or Drive is not getting anywhere now.
+      // Two rounds in a row without progress: the line or Drive is not getting anywhere now.
       if (idle >= 2) throw failure;
       // A question again after a question: a short pause first.
       if (asked && next === 'state') await wait(PAUSE, signal);
     }
-    throw failure;
   }
 
   /** A new file's size and trash state, asked twice at most. */
