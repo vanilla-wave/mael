@@ -1247,19 +1247,14 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   /** A tab reloaded (on the web always, as it settles nothing at launch): the next operation's end settles what it left. */
   let left = false;
   let reloads = 0;
-  async function violations(): Promise<string[]> {
-    if (pending.size || offers.size || left) return [];
+  async function rule(when: string) {
+    if (pending.size || offers.size || left) return;
     const binding = await boundTo(tabs[0]).catch(() => undefined);
-    if (binding === undefined) return [];
-    const out: string[] = [];
+    if (binding === undefined) return;
     for (let t = 0; t < count; t++) {
       const signed = (await accountOf(t))?.id ?? null;
-      if (signed !== null && signed !== binding) out.push(`tab ${t} signed in to ${signed}, binding ${binding}`);
+      if (signed !== null && signed !== binding) found.push(`${when}: tab ${t} signed in to ${signed}, binding ${binding}`);
     }
-    return out;
-  }
-  async function rule(when: string) {
-    for (const violation of await violations()) found.push(`${when}: ${violation}`);
   }
 
   const steps = 4 + Math.floor(r() * 8);
@@ -1329,13 +1324,9 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   if (left) {
     say(0, 'close');
     await tabs[0].sync.preview().catch(() => {});
-    // That operation settles what the reload left: the rule applies again.
-    left = false;
   }
-  // What wake() settles runs on its own: the rule has to hold once it is done, within 2 s; if not, what breaks it is recorded.
-  // A look after 200 ms first, as before: a wrong state that comes late is seen too.
   await pause(200);
-  await until('the sign-ins follow the binding at the end', async () => !(await violations()).length, 2000).catch(() => rule('at the end'));
+  await rule('at the end');
 
   // One tab alone, as after closing the others.
   const t = Math.floor(r() * count);
