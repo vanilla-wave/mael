@@ -725,13 +725,13 @@ export class SyncEngine {
    * be unconnected always has a next step: a job, a timer, or a wait for the lock. If it has none, a
    * look that exchanges: at once after an abort, after a look or the lock failed at a growing delay,
    * otherwise at the usual interval. A halted one whose look failed looks again too: the binding its
-   * halt rests on may be gone.
+   * halt rests on may be gone; and so does one in line for the lock, or its facts stay unknown.
    */
   private next() {
     if (this.jobs.busy) return;
     const [cut, stumbled] = [this.cut, this.stumbled];
     [this.cut, this.stumbled] = [false, false];
-    if (!this.on || (this.halt && !stumbled) || this.timer !== undefined || (this.lock && !this.held)) return;
+    if (!this.on || (this.halt && !stumbled) || this.timer !== undefined || (this.lock && !this.held && !stumbled)) return;
     if (this.facts && this.facts.bound !== 'this') return;
     const ms = cut ? 0 : stumbled ? this.delay() : this.interval;
     this.due = this.now() + ms;
@@ -858,7 +858,7 @@ export class SyncEngine {
   /**
    * Whether `state` is a binding of this account that is not this tab's: one another tab stored (a connect,
    * or a new id a copy took there), which this tab's lock or place in line was not asked for. Then they go,
-   * with a sign-in halt and an error met, and the binding is followed: a look asks again, behind the tab that stored it. The
+   * with all this tab knew of the old binding, and the binding is followed: a look asks again, behind the tab that stored it. The
    * only place that decides it. In an exchange (`running`), the look that follows takes the binding over, so
    * that a sign-in halt from an error met on the old binding goes too.
    * It runs between this tab's requests, never during one: an upload is awaited before the next storage read,
@@ -870,12 +870,16 @@ export class SyncEngine {
     if (!this.on || !state || state.account !== this.account) return false;
     const mine = state.device === this.binding || state.device === this.storing;
     this.storing = null;
-    // Without a lock manager no tab waits for another: nothing changes.
-    if (mine || !this.locks) return (this.binding = state.device), false;
+    if (mine) return (this.binding = state.device), false;
+    // What this tab knew and met of the old binding goes, as after a disconnect; an app update it waits for
+    // stays.
+    const update = this.halt === 'update';
+    this.reset();
+    if (update) this.halt = 'update';
+    // Without a lock manager no tab waits for another: the binding is followed, and an exchange goes on.
+    if (!this.locks) return (this.binding = state.device), false;
     this.release();
-    // What this tab met on the old binding is not what the tab that exchanges now meets.
-    if (this.halt === 'auth') this.halt = null;
-    this.error = null;
+    // In an exchange, the look that follows it takes the new binding over.
     if (running) void this.look();
     else this.binding = state.device;
     return true;
@@ -934,8 +938,13 @@ export class SyncEngine {
     for (const listener of [...this.listeners]) listener();
   }
 
+  /**
+   * Forgets all this tab knows of a binding: after a disconnect, and in foreign() for another tab's binding,
+   * which is "disconnected, then connected". Whatever else is learned of a binding belongs here.
+   */
   private reset() {
     this.replica = null;
+    this.behind.clear();
     [this.binding, this.storing] = [null, null];
     this.gen = '';
     this.sent = new Set();
@@ -991,8 +1000,11 @@ export class SyncEngine {
       this.error = kind === 'offline' || kind === 'full' ? kind : 'other';
       this.backoff();
     }
-    // A halted tab lets go of the lock, so another tab, an updated one say, can go on.
-    if (this.halt) this.release();
+    // A halted tab lets go of the lock, so another tab, an updated one say, can go on; an earlier error is old.
+    if (this.halt) {
+      this.release();
+      this.error = null;
+    }
     this.report();
   }
 
@@ -1107,6 +1119,8 @@ export class SyncEngine {
           // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
           this.ask();
           await this.ready;
+          // Refused by the lock manager: asked once more, so that the binding is not seen first.
+          if (!this.lock) this.ask(), await this.ready;
           this.alive(signal);
           try {
             await this.write({
@@ -1187,12 +1201,17 @@ export class SyncEngine {
     }
     // Aborted: nothing more. Otherwise one fresh read is what the status shows, however it ended.
     if (signal.aborted) return;
-    const read = await this.load(signal).catch(() => null);
+    const read = await this.load(signal).catch(() => {
+      // Storage did not answer: the next step reads again, later, also for a tab this exchange halts.
+      if (!signal.aborted) this.stumbled = true;
+      return null;
+    });
     if (signal.aborted) return;
-    this.observe(read);
     // Another tab's binding by now: the look that follows takes it over. Of what this exchange met, only an
-    // app update still counts.
-    if (read && this.foreign(readState(read), true)) return failure instanceof UpdateNeeded ? this.fail(failure) : undefined;
+    // app update still counts. Decided before the facts are shown, as the reset forgets them.
+    const followed = !!read && this.foreign(readState(read), true);
+    this.observe(read);
+    if (followed) return failure instanceof UpdateNeeded ? this.fail(failure) : undefined;
     if (stored && !failure) {
       try {
         moved = !(await this.finish(read, stored, signal));

@@ -5509,16 +5509,276 @@ for (const minutes of [1, 5, 20]) {
   });
 }
 
+test('a connect whose first request for the tab lock is refused asks again before it stores the binding', async () => {
+  const c = cloud();
+  const a = await device(c);
+  const locks = webLocks();
+  let refused = 0;
+  const once = { request: (...args: Parameters<LockManager['request']>) => (refused++ === 0
+    ? new Promise((_, reject) => setImmediate(() => reject(new Error('Lock refused'))))
+    : (locks.request as (...x: unknown[]) => Promise<unknown>)(...args)) } as unknown as LockManager;
+  // Another tab without a token follows every commit at once, the one that stores the binding before it returns.
+  const t = engineFor(a.backend, { ...c.provider, changes: () => Promise.reject(new CloudError('auth', 'No token')) }, { locks });
+  let first = true;
+  const d = engineFor({ ...a.backend, commitSync: async (commit) => {
+    await a.backend.commitSync(commit);
+    t.start();
+    if (first) {
+      first = false;
+      await advance(0);
+    }
+  } }, c.provider, { locks: once });
+  await d.connect();
+  await advance(INTERVAL);
+  await advance(INTERVAL);
+  assert.equal(d['held'], true);
+  assert.notEqual(t.status().state, 'signin');
+  d.stop();
+  t.stop();
+});
+
+test('a tab that follows another tab\'s new binding forgets what it saw of the old one: no "working" or old time for good', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const x = await device(c);
+  await x.engine.connect();
+  const a = await device(c);
+  let t!: SyncEngine;
+  let heard = true;
+  const d = engineFor({ ...a.backend, commitSync: async (commit) => {
+    await a.backend.commitSync(commit);
+    if (heard) t.start();
+  } }, c.provider, { locks });
+  // T stops in the read of a packet it listed.
+  let hold = false;
+  let entered = false;
+  let go = () => {};
+  t = engineFor(a.backend, { ...c.provider, read: async (id, signal) => {
+    if (hold) {
+      [hold, entered] = [false, true];
+      await new Promise<void>((resolve) => (go = resolve));
+    }
+    return c.provider.read(id, signal);
+  } }, { locks });
+  await d.connect();
+  t.start();
+  await spin();
+  await edit(x, (s) => s.update('travel', { title: 'Пропадёт' }));
+  await x.engine.sync();
+  hold = true;
+  d.stop();
+  for (let i = 0; i < 5 && !entered; i++) await advance(0);
+  assert.ok(entered, 'T reads the packet');
+  const full = t.status().synced;
+  // The folder is emptied, and D connects again, unheard; the packet T saw listed is gone for good.
+  for (const f of (await c.inner.changes(null)).files) await c.inner.remove(f.id);
+  heard = false;
+  await d.disconnect();
+  const connected = d.connect();
+  await spin();
+  heard = true;
+  go();
+  await connected;
+  for (let i = 0; i < 6; i++) await advance(EDIT * 4);
+  t.start();
+  await spin();
+  assert.equal(d.status().state, 'synced');
+  assert.equal(t.status().state, 'synced');
+  assert.notEqual(t.status().synced, full);
+  d.stop();
+  t.stop();
+  x.engine.stop();
+});
+
+test('an exchange that halts a tab on "sign in" and cannot read storage after it reads again later', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const a = await device(c);
+  let [signed, fail, hold, entered] = [true, false, false, false];
+  let go = () => {};
+  const t = engineFor({ ...a.backend, readSync: (ids, query) => {
+    if (!fail) return a.backend.readSync(ids, query);
+    fail = false;
+    return Promise.reject(new Error('Storage busy'));
+  } }, { ...c.provider, changes: async (cursor, signal) => {
+    if (hold) {
+      [hold, entered] = [false, true];
+      await new Promise<void>((resolve) => (go = resolve));
+    }
+    if (!signed) throw new CloudError('auth', 'No token');
+    return c.provider.changes(cursor, signal);
+  } }, { locks });
+  const d = engineFor(a.backend, c.provider, { locks });
+  await d.connect();
+  t.start();
+  await spin();
+  [signed, hold] = [false, true];
+  d.stop();
+  for (let i = 0; i < 5 && !entered; i++) await advance(0);
+  assert.ok(entered);
+  // Meanwhile the notebook is disconnected, unheard, and T's read after the exchange fails once.
+  await d.disconnect();
+  fail = true;
+  go();
+  await spin();
+  for (let i = 0; i < 4; i++) await advance(INTERVAL);
+  assert.equal(t.status().state, 'off');
+  t.stop();
+});
+
+for (const signed of [true, false]) for (const fails of [0, 1, 3]) {
+  test(`another tab connects again while this one${signed ? '' : ', without a token,'} is in an exchange, and ${fails} of its looks after it fail: it follows by itself`, async () => {
+    const c = cloud();
+    const locks = webLocks();
+    const a = await device(c);
+    // T stops in its pull; once it goes on, its reads after the first fail `fails` times. Nobody announces.
+    let [hold, entered, armed, reads, fail] = [false, false, false, 0, 0];
+    let go = () => {};
+    const t = engineFor({ ...a.backend, readSync: (ids, query) => {
+      if (armed && ++reads > 1 && fail-- > 0) return Promise.reject(new Error('Storage busy'));
+      return a.backend.readSync(ids, query);
+    } }, { ...c.provider, changes: async (cursor, signal) => {
+      if (hold) {
+        [hold, entered] = [false, true];
+        await new Promise<void>((resolve) => (go = resolve));
+        armed = true;
+      }
+      if (!signed) throw new CloudError('auth', 'No token');
+      return c.provider.changes(cursor, signal);
+    } }, { locks });
+    const d = engineFor(a.backend, c.provider, { locks });
+    await d.connect();
+    t.start();
+    await spin();
+    hold = true;
+    d.stop();
+    for (let i = 0; i < 5 && !entered; i++) await advance(EDIT);
+    assert.ok(entered, 'T is in its exchange');
+    await d.disconnect();
+    const connected = d.connect();
+    await spin();
+    fail = fails;
+    go();
+    for (let i = 0; i < 40; i++) await advance(5000);
+    await connected;
+    assert.equal(d['held'], true, 'D, which connected, holds the lock');
+    assert.equal(d.status().state, 'synced');
+    assert.equal(t['held'], false);
+    assert.ok(t['lock'] !== null, 'T has a place in line');
+    assert.notEqual(t.status().state, 'signin');
+    t.stop();
+    d.stop();
+  });
+}
+
+test('a sign-in error an exchange met on the old binding does not stay once another tab connected again', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const x = await device(c);
+  await x.engine.connect();
+  const a = await device(c);
+  // T's read of a packet waits, then its access has ended: the exchange meets the error and goes on.
+  let [hold, entered] = [false, false];
+  let go = () => {};
+  const t = engineFor(a.backend, { ...c.provider, read: async (id, signal) => {
+    if (hold) {
+      [hold, entered] = [false, true];
+      await new Promise<void>((resolve) => (go = resolve));
+      throw new CloudError('auth', 'Expired');
+    }
+    return c.provider.read(id, signal);
+  } }, { locks });
+  const d = engineFor(a.backend, c.provider, { locks });
+  await d.connect();
+  t.start();
+  await spin();
+  await edit(x, (s) => s.update('travel', { title: 'Новый пакет' }));
+  await x.engine.sync();
+  hold = true;
+  d.stop();
+  for (let i = 0; i < 5 && !entered; i++) await advance(0);
+  assert.ok(entered, 'T reads the packet');
+  // D connects again, unheard.
+  await d.disconnect();
+  const connected = d.connect();
+  await spin();
+  go();
+  for (let i = 0; i < 6; i++) await advance(EDIT * 4);
+  await connected;
+  assert.equal(d['held'], true);
+  assert.notEqual(t.status().state, 'signin');
+  assert.ok(t['lock'] !== null, 'T has a place in line');
+  t.stop();
+  d.stop();
+  x.engine.stop();
+});
+
+test('a tab that was offline and then halts on "sign in" does not say "offline" once another tab signs in', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const a = await device(c);
+  let mode: 'offline' | 'auth' | null = null;
+  const t = engineFor(a.backend, { ...c.provider, changes: (cursor, signal) => mode === 'offline'
+    ? Promise.reject(new CloudError('offline', 'Down')) : mode === 'auth' ? Promise.reject(new CloudError('auth', 'Expired')) : c.provider.changes(cursor, signal) }, { locks });
+  await t.connect();
+  mode = 'offline';
+  await t.sync();
+  assert.equal(t.status().state, 'offline');
+  mode = 'auth';
+  await t.sync();
+  assert.equal(t.status().state, 'signin');
+  // Another tab, signed in, takes over.
+  const d = engineFor(a.backend, c.provider, { locks });
+  d.start();
+  for (let i = 0; i < 3; i++) await advance(EDIT);
+  await edit(a, (s) => s.update('weekly', { title: 'Через D' }));
+  d.edited();
+  for (let i = 0; i < 3; i++) await advance(EDIT);
+  assert.ok(await inCloud(c, 'Через D'));
+  // The sign-in in another tab asks this one to sync: its halt goes, and D exchanges.
+  await t.sync();
+  assert.equal(t.status().state, 'synced');
+  t.stop();
+  d.stop();
+});
+
+test('a tab in line whose look fails reads again by itself: not "working" for good', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const a = await device(c);
+  let fail = false;
+  const t = engineFor({ ...a.backend, readSync: (ids, query) => {
+    if (!fail) return a.backend.readSync(ids, query);
+    fail = false;
+    return Promise.reject(new Error('Storage busy'));
+  } }, c.provider, { locks });
+  const d = engineFor(a.backend, c.provider, { locks });
+  await d.connect();
+  t.start();
+  await spin();
+  assert.equal(t.status().state, 'synced');
+  // D's next commit is announced; the look it brings fails, and nothing else happens.
+  fail = true;
+  t.start();
+  await spin();
+  for (let i = 0; i < 4; i++) await advance(INTERVAL);
+  assert.equal(t.status().state, 'synced');
+  t.stop();
+  d.stop();
+});
+
 // Another tab connects the notebook again while this one stands anywhere, woken by anything, with a token of
 // its own or without. At rest the tab that connected exchanges, alone; this one holds a place in line behind
-// it, asks for no sign-in, and its edit travels. Not in the table, as they cannot happen: a tab without a
-// token holding the lock idle (its first exchange halts it: "halted on sign-in"), in an upload or in finish
-// (no exchange without a token gets that far); a tab with a token halted on sign-in.
-type Where = 'in line' | 'holding, idle' | 'in an exchange, before the store' | 'in the upload' | 'in finish' | 'halted on sign-in' | 'after a failed look';
+// it, asks for no sign-in, and its edit travels. Each place is checked right before the new binding is stored.
+// "In line": the disconnect hands it the lock, and its look has not read yet. "After its upload": at the read
+// the rest of the exchange goes by. "In finish": in the commit that drops what went up. Not in the table, as they cannot happen: a tab without a token
+// holding the lock idle (its first exchange halts it: "halted on sign-in"), in an upload or after one (no
+// exchange without a token gets that far); a tab with a token halted on sign-in.
+type Where = 'in line' | 'holding, idle' | 'in an exchange, before the store' | 'in the upload' | 'after its upload' | 'in finish' | 'halted on sign-in' | 'after a failed look';
 const PLACES: Array<[Where, boolean]> = [
   ['in line', true], ['in line', false], ['holding, idle', true],
   ['in an exchange, before the store', true], ['in an exchange, before the store', false],
-  ['in the upload', true], ['in finish', true], ['halted on sign-in', false],
+  ['in the upload', true], ['after its upload', true], ['in finish', true], ['halted on sign-in', false],
   ['after a failed look', true], ['after a failed look', false],
 ];
 const WAKES = ['an announcement', 'wake()', 'an edit', 'sync now', 'the timer'] as const;
@@ -5542,7 +5802,7 @@ for (const [where, signed] of PLACES) for (const wake of WAKES) {
     let changed = false;
     let uploads = 0;
     // A request of T waits here once, at `hold`; `failRead`: that many of T's next storage reads fail.
-    let hold: 'changes' | 'create' | 'finish' | null = null;
+    let hold: 'changes' | 'create' | 'finish' | 'read' | 'drop' | null = null;
     let entered = false;
     let created = false;
     let failRead = 0;
@@ -5575,10 +5835,12 @@ for (const [where, signed] of PLACES) for (const wake of WAKES) {
           failRead--;
           throw new Error('Storage busy');
         }
+        await stop('read');
         if (created) await stop('finish');
         return a.backend.readSync(ids, query);
       },
       commitSync: async (commit) => {
+        if (created) await stop('drop');
         await a.backend.commitSync(commit);
         d.start();
       },
@@ -5595,20 +5857,20 @@ for (const [where, signed] of PLACES) for (const wake of WAKES) {
     assert.equal(t['lock'] !== null && !t['held'], true, 'T in line');
     if (where !== 'in line' && where !== 'after a failed look') {
       // T takes the lock: it exchanges, or halts without a token; it is held where it is to stand.
-      if (where === 'in the upload' || where === 'in finish') {
+      if (where === 'in the upload' || where === 'after its upload' || where === 'in finish') {
         a.store.update('weekly', { title: 'Из T, до' });
         await a.store.flush();
         t.edited();
       }
-      hold = where === 'in an exchange, before the store' ? 'changes' : where === 'in the upload' ? 'create' : where === 'in finish' ? 'finish' : null;
+      hold = where === 'in an exchange, before the store' ? 'changes' : where === 'in the upload' ? 'create' : where === 'after its upload' ? 'finish' : where === 'in finish' ? 'drop' : null;
+      const held = hold;
       d.stop();
       await spin();
-      if (hold) for (let i = 0; i < 20 && !entered; i++) await advance(EDIT);
+      if (held) for (let i = 0; i < 20 && !entered; i++) await advance(EDIT);
       else await rest();
-      if (hold) assert.ok(entered, 'T stands there');
-      assert.equal(t['held'] || where !== 'holding, idle', true);
-      assert.equal(t.status().state === 'signin', where === 'halted on sign-in');
+      assert.equal(entered, !!held, 'T stands there');
     }
+    if (where === 'in line') hold = 'read';
     // D disconnects and connects again. T hears of the disconnect at once only after a failed look.
     phase = 'disconnect';
     // Both its looks fail: the one the disconnect brings, and the one the lock it then gets brings.
@@ -5617,6 +5879,18 @@ for (const [where, signed] of PLACES) for (const wake of WAKES) {
     await d.disconnect();
     await spin();
     muted = true;
+    // Where T stands as the new binding is stored.
+    const at = {
+      'in line': () => entered && t['held'] && t['facts']?.bound === 'this',
+      'holding, idle': () => t['held'] && !t['jobs'].busy && t['halt'] === null,
+      'in an exchange, before the store': () => entered && t['held'],
+      'in the upload': () => entered && t['held'],
+      'after its upload': () => entered && t['held'],
+      'in finish': () => entered && t['held'],
+      'halted on sign-in': () => t['halt'] === 'auth' && !t['lock'],
+      'after a failed look': () => t['held'] && t['facts'] === null && t['timer'] !== undefined,
+    }[where];
+    assert.ok(at(), `T is ${where}`);
     phase = 'connect';
     const connected = d.connect();
     await spin();
@@ -5633,7 +5907,7 @@ for (const [where, signed] of PLACES) for (const wake of WAKES) {
         t.edited();
         break;
       case 'sync now': void t.sync(); break;
-      case 'the timer': await advance(60_000); break;
+      case 'the timer': await advance(Math.max(0, Math.min(t['due'], clock.now + INTERVAL) - clock.now)); break;
     }
     // What it set off runs before the late announcement: an edit's exchange after its delay.
     await advance(EDIT);
