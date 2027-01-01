@@ -1119,8 +1119,6 @@ export class SyncEngine {
           // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
           this.ask();
           await this.ready;
-          // Refused by the lock manager: asked once more, so that the binding is not seen first.
-          if (!this.lock) this.ask(), await this.ready;
           this.alive(signal);
           try {
             await this.write({

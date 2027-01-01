@@ -5509,34 +5509,6 @@ for (const minutes of [1, 5, 20]) {
   });
 }
 
-test('a connect whose first request for the tab lock is refused asks again before it stores the binding', async () => {
-  const c = cloud();
-  const a = await device(c);
-  const locks = webLocks();
-  let refused = 0;
-  const once = { request: (...args: Parameters<LockManager['request']>) => (refused++ === 0
-    ? new Promise((_, reject) => setImmediate(() => reject(new Error('Lock refused'))))
-    : (locks.request as (...x: unknown[]) => Promise<unknown>)(...args)) } as unknown as LockManager;
-  // Another tab without a token follows every commit at once, the one that stores the binding before it returns.
-  const t = engineFor(a.backend, { ...c.provider, changes: () => Promise.reject(new CloudError('auth', 'No token')) }, { locks });
-  let first = true;
-  const d = engineFor({ ...a.backend, commitSync: async (commit) => {
-    await a.backend.commitSync(commit);
-    t.start();
-    if (first) {
-      first = false;
-      await advance(0);
-    }
-  } }, c.provider, { locks: once });
-  await d.connect();
-  await advance(INTERVAL);
-  await advance(INTERVAL);
-  assert.equal(d['held'], true);
-  assert.notEqual(t.status().state, 'signin');
-  d.stop();
-  t.stop();
-});
-
 test('a tab that follows another tab\'s new binding forgets what it saw of the old one: no "working" or old time for good', async () => {
   const c = cloud();
   const locks = webLocks();
@@ -5563,13 +5535,16 @@ test('a tab that follows another tab\'s new binding forgets what it saw of the o
   await d.connect();
   t.start();
   await spin();
+  // T takes over and completes an exchange: it keeps the time of it.
+  d.stop();
+  for (let i = 0; i < 5 && t['full'] === null; i++) await advance(0);
+  assert.ok(t['full'] !== null, 'T completed an exchange');
   await edit(x, (s) => s.update('travel', { title: 'Пропадёт' }));
   await x.engine.sync();
   hold = true;
-  d.stop();
+  void t.sync();
   for (let i = 0; i < 5 && !entered; i++) await advance(0);
   assert.ok(entered, 'T reads the packet');
-  const full = t.status().synced;
   // The folder is emptied, and D connects again, unheard; the packet T saw listed is gone for good.
   for (const f of (await c.inner.changes(null)).files) await c.inner.remove(f.id);
   heard = false;
@@ -5584,7 +5559,9 @@ test('a tab that follows another tab\'s new binding forgets what it saw of the o
   await spin();
   assert.equal(d.status().state, 'synced');
   assert.equal(t.status().state, 'synced');
-  assert.notEqual(t.status().synced, full);
+  // What T kept of the old binding is gone: the time of its own exchange, and the packet it saw listed.
+  assert.equal(t['full'], null);
+  assert.equal(t['behind'].size, 0);
   d.stop();
   t.stop();
   x.engine.stop();
@@ -5782,8 +5759,10 @@ const PLACES: Array<[Where, boolean]> = [
   ['after a failed look', true], ['after a failed look', false],
 ];
 const WAKES = ['an announcement', 'wake()', 'an edit', 'sync now', 'the timer'] as const;
+// Only these have a timer when they are woken: elsewhere nothing is scheduled, so no timer can wake them.
+const TIMED: Where[] = ['holding, idle', 'after a failed look'];
 
-for (const [where, signed] of PLACES) for (const wake of WAKES) {
+for (const [where, signed] of PLACES) for (const wake of WAKES.filter((w) => w !== 'the timer' || TIMED.includes(where))) {
   test(`connected again while a tab ${signed ? 'with' : 'without'} a token is ${where}, woken by ${wake}: one tab exchanges, no false sign-in`, async () => {
     const c = cloud();
     const locks = webLocks();
@@ -5907,10 +5886,15 @@ for (const [where, signed] of PLACES) for (const wake of WAKES) {
         t.edited();
         break;
       case 'sync now': void t.sync(); break;
-      case 'the timer': await advance(Math.max(0, Math.min(t['due'], clock.now + INTERVAL) - clock.now)); break;
+      case 'the timer':
+        assert.ok(t['timer'] !== undefined, 'T has a timer to wake it');
+        await advance(Math.max(0, t['due'] - clock.now));
+        break;
     }
-    // What it set off runs before the late announcement: an edit's exchange after its delay.
+    // What it set off runs before the late announcement: an edit's exchange after its delay. That alone makes T
+    // give up the lock.
     await advance(EDIT);
+    assert.equal(t['held'], false, 'T gives up the lock before it hears of the new binding');
     // What T missed arrives late; after a failed look, the look it brings fails too. D's later commits are not
     // heard: it may not be able to make any (a full Drive), so T has to be right by itself.
     if (where === 'after a failed look') failRead = 1;
