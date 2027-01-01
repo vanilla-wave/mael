@@ -115,6 +115,36 @@ test('a permanently deleted folder is replaced', () =>
     assert.deepEqual(names((await drain(p, null)).files), ['b']);
   }));
 
+test('a deleted folder that search still lists is never written into again: files go to a new folder', () =>
+  withDrive(async (drive, p) => {
+    await p.create('a', bytes('1'));
+    const [old] = drive.tagged('sync-folder');
+    drive.destroy(old.id, { linger: true });
+    // Search still lists the deleted folder; every create still lands, in one new folder.
+    await p.create('b', bytes('2'));
+    await p.create('c', bytes('3'));
+    const folders = drive.tagged('sync-folder');
+    assert.equal(folders.length, 1);
+    assert.notEqual(folders[0].id, old.id);
+    assert.deepEqual(names((await drain(p, null)).files), ['b', 'c']);
+    // A provider object that never knew the old folder finds the new one.
+    const fresh = googleDriveProvider({ fetch: drive.fetch });
+    drive.lingering.clear();
+    await fresh.create('d', bytes('4'));
+    assert.equal(drive.tagged('sync-folder').length, 1);
+  }));
+
+test('a deleted folder that search still lists, seen first by a new provider object, is replaced', () =>
+  withDrive(async (drive, p) => {
+    await p.create('a', bytes('1'));
+    drive.destroy(drive.tagged('sync-folder')[0].id, { linger: true });
+    const fresh = googleDriveProvider({ fetch: drive.fetch });
+    await fresh.create('b', bytes('2'));
+    await fresh.create('c', bytes('3'));
+    assert.equal(drive.tagged('sync-folder').length, 1);
+    assert.deepEqual(names((await drain(fresh, null)).files), ['b', 'c']);
+  }));
+
 test('deleted files and lost access come back as removed; trashed files are still there', () =>
   withDrive(async (drive, p) => {
     const a = await p.create('a', bytes('1'));

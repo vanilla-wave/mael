@@ -207,8 +207,9 @@ function prune(id: string, versions: Version[]): Version[] {
   const tombstones = versions.filter((x) => x.note === null);
   const keep = new Set<Version>([...v.heads, ...v.roots, ...tombstones]);
   for (const list of v.frontier.values()) for (const x of list) keep.add(x);
-  const purges = (v.frontier.get('deletedAt') ?? []).filter((d) => d.note === null);
-  const gone = (x: Version) => (x.root ? tombstones.length > 0 : purges.some((d) => before(x, d)));
+  // Everything a permanent deletion has seen is gone, whatever came after it: a device that applied the
+  // deletion dropped those versions then, so a join of two version lists must drop them too.
+  const gone = (x: Version) => (x.root ? tombstones.length > 0 : tombstones.some((d) => before(x, d)));
   return versions.filter((x) => keep.has(x) && !gone(x)).sort(rank);
 }
 
@@ -392,6 +393,51 @@ export class Replica {
       if (p.format > FORMAT) throw new TypeError('Packet is newer than this version');
       if (p.seq > (this.clock[p.device] ?? 0)) this.queue.set(versionKey(p), p);
     }
+    return this.settle(tx);
+  }
+
+  /**
+   * Takes in someone's snapshot: the same as receiving, in one call, every packet it covers, copies
+   * included (receiving them in other batches ends the same once all copies are exchanged, up to the
+   * limits above). Per page the versions kept on either side are joined and pruned again: whatever one
+   * side dropped, a later version it kept overwrites, so the join keeps exactly what the whole history
+   * would. Commit local edits first, as before receive(); waiting packets go on, and the returned packet
+   * is sent like a commit. A snapshot that holds a later packet of this device is refused: its numbers
+   * are taken, and the caller goes on under a new id first.
+   */
+  takeIn(snapshot: SyncSnapshot): { packet: Packet | null; delta: Delta } {
+    const checked = readSnapshot(JSON.parse(JSON.stringify(encodeable(snapshot))));
+    if (!checked.ok) throw new TypeError(`Snapshot is ${checked.error}`);
+    // Packets of this device it never made: its numbers are taken, and it must go on under another id.
+    if ((checked.value.clock[this.device] ?? 0) > (this.clock[this.device] ?? 0)) throw new TypeError('Snapshot holds packets of this device it did not make');
+    const tx = this.begin();
+    for (const [id, theirs] of checked.value.pages) {
+      const mine = this.pages.get(id) ?? [];
+      const joined = [...mine];
+      for (const v of theirs) {
+        if (v.root) {
+          // Equal roots are one version; it depends on what made any of them.
+          const at = joined.findIndex((x) => x.root && same(x.note, v.note));
+          if (at < 0) joined.push(v);
+          else {
+            const after: Clock = { ...joined[at].after };
+            for (const [d, s] of Object.entries(v.after ?? {})) after[d] = Math.max(after[d] ?? 0, s);
+            joined[at] = { ...joined[at], ...(Object.keys(after).length ? { after } : {}) };
+          }
+        } else if (!joined.some((x) => !x.root && x.device === v.device && x.seq === v.seq)) joined.push(v);
+      }
+      const pruned = prune(id, joined);
+      if (same(pruned.map(wireVersion), mine.map(wireVersion))) continue;
+      this.pages.set(id, pruned);
+      tx.records.add(id);
+      this.refresh(tx, id);
+    }
+    for (const [d, s] of Object.entries(checked.value.clock)) this.clock[d] = Math.max(this.clock[d] ?? 0, s);
+    return this.settle(tx);
+  }
+
+  /** Applies the waiting packets that can go, then creates the pages for text that did not make it. */
+  private settle(tx: Tx): { packet: Packet | null; delta: Delta } {
     for (let progress = true; progress;) {
       progress = false;
       for (const device of new Set([...this.queue.values()].map((p) => p.device))) {

@@ -160,12 +160,20 @@ export class FakeDrive {
     Object.assign(this.files.get(id)!, change);
     this.touch(id);
   }
-  /** Permanent delete, as from the Drive UI: descendants owned by the user go too. */
-  destroy(id: string) {
+  /**
+   * Permanent delete, as from the Drive UI: descendants owned by the user go too. `linger`: search
+   * goes on listing the file for a while, as an index that has not caught up would; nothing else
+   * finds it. Drive does not promise search results are current; the fake takes the stricter choice.
+   */
+  destroy(id: string, options: { linger?: boolean } = {}) {
     for (const child of [...this.files.values()]) if (child.parents.includes(id) && child.owner === 'me') this.destroy(child.id);
+    const file = this.files.get(id);
+    if (options.linger && file) this.lingering.set(id, file);
     this.files.delete(id);
     this.touch(id);
   }
+  /** Deleted files search still lists. */
+  lingering = new Map<string, FakeFile>();
   /** Files of the given app property value. */
   tagged(value: string): FakeFile[] {
     return [...this.files.values()].filter((f) => f.appProperties.mael === value);
@@ -364,7 +372,7 @@ export class FakeDrive {
     }
     // The provider sends no orderBy; the documented order is then arbitrary: the fake returns newest first.
     if (query.get('orderBy') !== null) return error(400, 'invalid', 'Invalid Value', { locationType: 'parameter', location: 'orderBy' });
-    const sorted = [...this.files.values()]
+    const sorted = [...this.files.values(), ...this.lingering.values()]
       .filter((f) => this.visible(f) && tests.every((t) => t(f)))
       .sort((a, b) => b.created - a.created);
     const pageSize = Math.min(1000, Number(query.get('pageSize') ?? 100));
