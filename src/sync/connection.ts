@@ -621,10 +621,13 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         }));
       },
     };
-    /** Stops the attempt: a join cut short before it wrote leaves nothing; storage decides the rest. */
+    /**
+     * Stops the attempt: a join cut short before it wrote leaves nothing; storage decides the rest. The
+     * engine keeps the tab lock until then, so a binding it wrote is not exchanged first by another tab.
+     */
     function stopAttempt() {
       cancelled = true;
-      if (joining === made && !disconnecting) made.stop();
+      if (joining === made && !disconnecting) made.interrupt();
     }
     // The caller learns of a failed sign-out only from its own cancel().
     const cancel = () => void offer.cancel().catch(() => {});

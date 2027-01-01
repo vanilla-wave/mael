@@ -578,6 +578,16 @@ export class SyncEngine {
     void this.look();
   }
 
+  /**
+   * Stops as stop() does, but keeps the tab lock or its place in line: a connect cut short may have
+   * written the binding, and no other tab exchanges before the caller decides, by start() or stop().
+   */
+  interrupt(): void {
+    this.on = false;
+    this.abort();
+    this.clear();
+  }
+
   /** A local edit was saved. */
   edited(): void {
     this.edits++;
@@ -630,7 +640,8 @@ export class SyncEngine {
   /**
    * Connects the notebook to this account with a new device id, merges the notes here with the cloud's,
    * starts and runs the first exchange. Already connected: just starts. Rejects when the cloud cannot be
-   * listed, writing nothing; stopped meanwhile, resolves.
+   * listed, writing nothing; stopped meanwhile, resolves. It asks for the tab lock before the binding is
+   * stored, as a disconnect keeps it until the records are gone; failed, it lets the lock go.
    */
   async connect(): Promise<void> {
     this.abort();
@@ -705,13 +716,14 @@ export class SyncEngine {
    * The queue ran empty, whatever its last job did. An engine that is on, not halted and not known to
    * be unconnected always has a next step: a job, a timer, or a wait for the lock. If it has none, a
    * look that exchanges: at once after an abort, after a look or the lock failed at a growing delay,
-   * otherwise at the usual interval.
+   * otherwise at the usual interval. A halted one whose look failed looks again too: the binding its
+   * halt rests on may be gone.
    */
   private next() {
     if (this.jobs.busy) return;
     const [cut, stumbled] = [this.cut, this.stumbled];
     [this.cut, this.stumbled] = [false, false];
-    if (!this.on || this.halt || this.timer !== undefined || (this.lock && !this.held)) return;
+    if (!this.on || (this.halt && !stumbled) || this.timer !== undefined || (this.lock && !this.held)) return;
     if (this.facts && this.facts.bound !== 'this') return;
     const ms = cut ? 0 : stumbled ? this.delay() : this.interval;
     this.due = this.now() + ms;
@@ -1048,6 +1060,11 @@ export class SyncEngine {
           for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
           putRecords.push([STATE, JSON.stringify(state)]);
           const keep = new Set(putRecords.map(([key]) => key));
+          this.alive(signal);
+          // In the tab lock, or next in its line, before the binding can be seen: a tab that follows the binding
+          // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
+          this.ask();
+          await this.ready;
           this.alive(signal);
           try {
             await this.write({

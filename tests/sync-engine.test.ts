@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
-import { memoryBackend, openStoreWith, type Note, type Store, type SyncBackend } from '../src/core';
+import { memoryBackend, openStoreWith, type Note, type Store, type SyncBackend, type SyncCommit } from '../src/core';
 import { SyncEngine, UpdateNeeded, exampleSeed, type SyncOptions } from '../src/sync/engine';
 import { Replica, encodePacket, encodeSnapshot, parsePacket, parseSnapshot, type Packet } from '../src/sync/merge';
 import { CloudError, abortError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
@@ -686,6 +686,32 @@ test('a second tab waits for the lock; without a lock two engines still never cl
   twin.stop();
   await settle(c, [b, x]);
   assert.equal(noteOf(x, 'travel')?.title, 'Ещё');
+});
+
+test('a connecting engine is in the tab lock before its binding is stored, and lets it go when the commit fails', async () => {
+  const c = cloud();
+  const a = await device(c);
+  const locks = webLocks();
+  const writesBinding = (commit: SyncCommit) => !!commit.putRecords?.some(([key]) => key === 'state');
+  const commitSync = a.backend.commitSync;
+  // The binding cannot be stored: the lock goes with the attempt.
+  a.backend.commitSync = (commit) => (writesBinding(commit) ? Promise.reject(new Error('disk full')) : commitSync(commit));
+  const failing = engineFor(a.backend, c.provider, { locks });
+  await assert.rejects(failing.connect(), /disk full/);
+  // Stored: no other tab can take the lock before this one's first exchange.
+  let free: boolean | null = null;
+  a.backend.commitSync = async (commit) => {
+    await commitSync(commit);
+    if (writesBinding(commit) && free === null) await locks.request('mael-sync', { ifAvailable: true }, (lock) => void (free = !!lock));
+  };
+  const first = engineFor(a.backend, c.provider, { locks });
+  await first.connect();
+  a.backend.commitSync = commitSync;
+  assert.equal(free, false, 'the lock is taken when the binding can be seen');
+  assert.equal(first.status().state, 'synced');
+  assert.ok((await c.files()).length > 0);
+  first.stop();
+  failing.stop();
 });
 
 test('another account is left alone, and answers after a disconnect are ignored', async () => {
