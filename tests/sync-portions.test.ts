@@ -393,3 +393,178 @@ test('a join again after a disconnect, cut between portions, never shows "synced
   await settle(provider, [x, y]);
   assert.deepEqual(shown(x), shown(y));
 });
+
+/** A small generator of the same numbers for the same seed. */
+function numbers(seed: number) {
+  let a = seed >>> 0;
+  const next = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, pick: <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)] };
+}
+
+const write = async (d: Device, put: Note[], remove: string[] = []) =>
+  d.backend.write({ put: put.map((n) => [n.id, JSON.stringify(n)]), remove, revision: (await d.backend.load()).revision });
+const local = (d: Device) => new Map([...d.backend.data.notes].map(([id, raw]) => [id, JSON.parse(raw as string) as Note]));
+
+/**
+ * One world: X and Y share a notebook, maybe with a loop of parents their concurrent moves closed and the merge
+ * cut; then X makes one large local write of moves, trash and restores, new titles, purges and new pages.
+ * Every portion commit but the last is checked as it goes: it writes no page but its own, and none of them
+ * in another place or trash state than storage holds.
+ */
+async function world(seed: number, portion: number) {
+  const r = numbers(seed);
+  const provider = memoryProvider();
+  const ids = Array.from({ length: 10 }, (_, i) => 'p' + i);
+  const start: Note[] = ids.map((id, i) => ({ ...note(id, 'T' + id), parentId: i && r.next() < 0.7 ? r.pick(ids.slice(0, i)) : null, deletedAt: r.next() < 0.15 ? 1 : null }));
+  const x = device(provider, start, portion);
+  await withIds('aaaa', () => x.engine.connect());
+  await settle(provider, [x]);
+  const y = device(provider, [], undefined);
+  await withIds('bbbb', () => y.engine.connect());
+  await settle(provider, [x, y]);
+  if (r.next() < 0.6) {
+    // Concurrent moves that close a loop: X puts p under q, Y q under p.
+    const [p, q] = [r.pick(ids), r.pick(ids)];
+    if (p !== q) {
+      await write(x, [{ ...local(x).get(p)!, parentId: q }]);
+      await write(y, [{ ...local(y).get(q)!, parentId: p }]);
+      await x.engine.sync();
+      await y.engine.sync();
+      await settle(provider, [x, y]);
+    }
+  }
+  // The large write, on the tree as X shows it: no move makes a loop there.
+  const notes = local(x);
+  const under = (id: string, top: string) => {
+    for (let cur: string | null = id, n = 0; cur !== null && n < 50; cur = notes.get(cur)?.parentId ?? null, n++) if (cur === top) return true;
+    return false;
+  };
+  const removed: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const live = [...notes.keys()];
+    const id = r.pick(live);
+    const n = notes.get(id)!;
+    const op = r.next();
+    if (op < 0.4) {
+      const to = r.next() < 0.25 ? null : r.pick(live);
+      if (to === null || (to !== id && !under(to, id))) notes.set(id, { ...n, parentId: to });
+    } else if (op < 0.55) notes.set(id, { ...n, deletedAt: n.deletedAt === null ? 2 : null });
+    else if (op < 0.75) notes.set(id, { ...n, title: n.title + '+' });
+    else if (op < 0.85 && !live.some((c) => notes.get(c)!.parentId === id)) {
+      notes.delete(id);
+      removed.push(id);
+    } else {
+      const made = 'n' + i;
+      notes.set(made, note(made, 'New ' + made, r.next() < 0.5 ? r.pick(live) : null));
+    }
+  }
+  const before = local(x);
+  const changed = [...notes.values()].filter((n) => JSON.stringify(n) !== JSON.stringify(before.get(n.id)));
+  await write(x, changed, removed.filter((id) => before.has(id)));
+  const commits: Array<{ c: SyncCommit; held: Map<string, Note> }> = [];
+  const commit = x.backend.commitSync;
+  x.backend.commitSync = async (c: SyncCommit) => {
+    if (c.clear?.length) commits.push({ c, held: local(x) });
+    await commit(c);
+  };
+  await x.engine.sync();
+  x.backend.commitSync = commit;
+  for (const { c, held } of commits.slice(0, -1)) {
+    const own = new Set(c.clear);
+    for (const [id, raw] of c.put ?? []) {
+      assert.ok(own.has(id), `seed ${seed}: a portion wrote ${id}, not its own`);
+      const n = JSON.parse(raw) as Note;
+      assert.equal(n.parentId, held.get(id)?.parentId, `seed ${seed}: ${id} in another place`);
+      assert.equal(n.deletedAt, held.get(id)?.deletedAt, `seed ${seed}: ${id} in another trash state`);
+    }
+    for (const id of c.remove ?? []) assert.ok(own.has(id) && !held.has(id), `seed ${seed}: a portion removed ${id}`);
+  }
+  await settle(provider, [x, y]);
+  assert.deepEqual(shown(x), shown(y), `seed ${seed}: both end alike`);
+  return { notes: shown(x), portions: commits.length };
+}
+
+test('a large local write of moves, trash, purges and new pages ends as one commit would, and no portion shows another tree', async () => {
+  let split = 0;
+  for (let seed = 1; seed <= 60; seed++) {
+    const one = await world(seed, 1e9);
+    const many = await world(seed, 1);
+    assert.deepEqual(many.notes, one.notes, `seed ${seed}: portions and one commit end alike`);
+    if (many.portions > 1) split++;
+  }
+  assert.ok(split > 30, 'most writes went in several portions: ' + split);
+});
+
+test('a join cut after the binding or its first portion still takes in a page the cloud holds only in a snapshot', async () => {
+  for (const cut of [1, 2, Infinity]) {
+    const provider = memoryProvider();
+    const x = device(provider, [note('x', 'Only in the snapshot')], 1, 1);
+    await x.engine.connect();
+    await settle(provider, [x]);
+    x.engine.stop();
+    for (const f of (await provider.changes(null)).files) if (f.name.startsWith('p.')) await provider.remove(f.id);
+    const y = device(provider, [note('a', 'A'), note('b', 'B')], 1);
+    const commit = y.backend.commitSync;
+    let commits = 0;
+    y.backend.commitSync = async (c: SyncCommit) => {
+      if (++commits > cut) throw new Error('Crash');
+      await commit(c);
+    };
+    await y.engine.connect().catch(() => {});
+    y.backend.commitSync = commit;
+    y.engine.stop();
+    y.engine = y.make();
+    y.engine.start();
+    await settle(provider, [y]);
+    assert.deepEqual(Object.keys(shown(y)).sort(), ['a', 'b', 'x'], `cut after ${cut} commits`);
+    // What only the snapshot held is owed as after a loss: a recovery snapshot serves the next device.
+    assert.ok((await cloudOf(provider).names()).some((n) => n.startsWith('r.')), `a recovery snapshot (cut after ${cut})`);
+  }
+});
+
+test('a page that was not valid, saved again between portions, goes before the cloud is received', async () => {
+  const provider = memoryProvider();
+  const x = device(provider, [note('a', 'Remote')]);
+  await withIds('aaaa', () => x.engine.connect());
+  const y = device(provider, [{ ...note('a', 'Invalid'), title: null as unknown as string }, note('b', 'B', null, 'x'.repeat(5000)), note('c', 'C')], 3000);
+  const commit = y.backend.commitSync;
+  let commits = 0;
+  y.backend.commitSync = async (c: SyncCommit) => {
+    await commit(c);
+    if (++commits === 2) await write(y, [note('a', 'Repaired')]);
+  };
+  await withIds('bbbb', () => y.engine.connect());
+  y.backend.commitSync = commit;
+  await settle(provider, [x, y]);
+  // Concurrent with the cloud's version, as if it had been valid from the start: both texts stay.
+  assert.deepEqual(Object.values(shown(y)).map((n) => n.title).sort(), ['B', 'C', 'Remote', 'Repaired']);
+  assert.deepEqual(shown(x), shown(y));
+});
+
+test('an upload stops once another tab connected the notebook to another account', async () => {
+  const provider = memoryProvider();
+  const other = memoryProvider();
+  const x = device(provider, Array.from({ length: 6 }, (_, i) => note('a' + i, 'T' + i)), 1);
+  const tab = new SyncEngine({ backend: x.backend, provider: other, account: 'google:2', locks: null, quiet: 0, setTimer: () => ({}), clearTimer: () => {} });
+  const create = provider.create;
+  let made = 0;
+  provider.create = async (name, data, signal) => {
+    const f = await create(name, data, signal);
+    if (++made === 1) {
+      await tab.disconnect();
+      await tab.connect();
+      // The announcement of that tab's commit.
+      x.engine.start();
+    }
+    return f;
+  };
+  await x.engine.connect();
+  provider.create = create;
+  assert.equal(made, 1, 'nothing more went to the old account');
+  assert.equal(boundAccount(await x.backend.readSync()), 'google:2');
+});
