@@ -48,8 +48,7 @@ export type SyncStatus = {
   unsent: number;
 };
 
-/** Pages not in the trash, here and in the cloud, before connecting. */
-/** Pages here and in the cloud; `partial`: a file could not be read, so the cloud may hold more. */
+/** Pages not in the trash, here and in the cloud, before connecting; `partial`: a file could not be read, so the cloud may hold more. */
 export type SyncPreview = { here: number; cloud: number; partial?: true };
 
 type Timer = unknown;
@@ -1197,7 +1196,7 @@ export class SyncEngine {
       if (SNAPSHOT.test(f.name) && listing && !snapshots.some(([, g]) => g.id === f.id)) snapshots.push([Number(s![1]), f]);
       const p = PACKET.exec(f.name);
       // A housekeeping snapshot is to read only as one joining could not read: a new copy of it joins the entry.
-      if (RECOVERY.test(f.name) ? recs[f.id] : SNAPSHOT.test(f.name) ? !files[f.name] : !p || !isDevice(p[1])) continue;
+      if (RECOVERY.test(f.name) ? recs[f.id] : SNAPSHOT.test(f.name) ? !state.files[f.name] : !p || !isDevice(p[1])) continue;
       if (p) {
         listed[p[1]] = Math.max(listed[p[1]] ?? 0, Number(p[2]));
         if (Number(p[2]) <= (clock[p[1]] ?? 0)) continue;
