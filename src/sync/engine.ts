@@ -81,7 +81,8 @@ export type SyncOptions = {
   quiet?: number;
   /**
    * In bytes, about 1 MB: joining packages the pages here into packets of about this much, made in memory with a
-   * pause after each, parents before their children, then stores everything in one commit.
+   * pause after each, parents before their children, then stores everything in one commit. A long upload drops
+   * what arrived from storage after about four times this much.
    */
   portion?: number;
   /** One engine per notebook across tabs. Null: no lock. */
@@ -396,14 +397,13 @@ function onlyThisFile(e: unknown, fail: Fail, again = false): null {
   return null;
 }
 
-/** A replica of what the cloud serves a new device. Returns the packets of copies made on the way, to store and send. */
+/** A replica of what the cloud serves a new device, for a count. */
 function fromCloud(device: string, cloud: { snapshot: SyncSnapshot | null; takes: SyncSnapshot[]; packets: Packet[] }) {
   const replica = cloud.snapshot ? Replica.fromSnapshot(device, cloud.snapshot) : Replica.create(device);
   // The snapshots, then the packets they do not cover, which came after them.
-  const made: Array<Packet | null> = [];
-  for (const t of cloud.takes) if (!covers(replica.applied(), t.clock)) made.push(replica.takeIn(t).packet);
-  made.push(replica.receive(cloud.packets).packet);
-  return { replica, made: made.filter((p): p is Packet => !!p) };
+  for (const t of cloud.takes) if (!covers(replica.applied(), t.clock)) replica.takeIn(t);
+  replica.receive(cloud.packets);
+  return replica;
 }
 
 /** An error that halts the engine (signing in, an app update): it wins over an error met after it. */
@@ -609,7 +609,7 @@ export class SyncEngine {
       const cloud = await this.fetchCloud(signal);
       // A file that cannot be read now is not counted; the line down, access or the cloud's pace are an answer.
       if (cloud.error && (cloud.down || stops(cloud.error))) throw cloud.error;
-      const { replica } = fromCloud('preview', cloud);
+      const replica = fromCloud('preview', cloud);
       const read = await this.load(signal, 'all', { records: [], pendingNotes: false });
       const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
       return {

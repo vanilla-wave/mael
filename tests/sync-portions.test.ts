@@ -1,7 +1,7 @@
-// A large local commit (joining, an import) goes out as several packets of about `portion` bytes, made in
-// memory with a pause after each, parents before their children; then one storage commit, as one packet was.
-// Pages the replica holds go together in the first packet. Whatever the number of packets, own pages meet
-// the cloud's as concurrent versions, and the notes, copies and ids are those of one packet.
+// Joining packages the pages here into several packets of about `portion` bytes, made in memory with a pause
+// after each, parents before their children; then one storage commit, as one packet was. Pages the replica
+// holds go together in the first packet. Whatever the number of packets, own pages meet the cloud's as
+// concurrent versions, and the notes, copies and ids are those of one packet. Other commits are one packet.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type SyncCommit } from '../src/core';
@@ -209,7 +209,6 @@ test('an edit typed while the packets are made travels, makes no copy, and only 
     if (++pauses === 2) await write(y, [note('c1', 'Петля 1 правка', 'c2'), note('yz', 'Корень Y правка')]);
   });
   await withIds('bbbb', () => y.engine.connect());
-  const own = (await packets(provider)).filter((p) => p.device.startsWith('bbbb'));
   await settle(provider, [x, y]);
   const titles = Object.values(shown(x)).map((n) => n.title);
   assert.ok(titles.includes('Петля 1 правка') && titles.includes('Корень Y правка'));
@@ -219,7 +218,6 @@ test('an edit typed while the packets are made travels, makes no copy, and only 
   const mine = (await packets(provider)).filter((p) => p.device.startsWith('bbbb') && p.pages.some((c) => !('root' in c) || !c.note.conflictOf));
   const ids = mine.flatMap((p) => [...new Set(p.pages.map((c) => c.id))]);
   assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i).sort(), ['c1', 'yz'], 'packed again: ' + ids.join());
-  void own;
 });
 
 test('a notebook joined again after a disconnect sends every page, not only those marked', async () => {
@@ -533,7 +531,8 @@ function orphans(before: readonly Packet[], own: readonly Packet[], parents: Map
     reader.receive([p]);
     const notes = reader.materialize();
     for (const n of Object.values(notes)) {
-      const parent = parents.get(n.id);
+      // The parent the page names as the reader holds it, a page of the notebook not there yet.
+      const parent = n.parentId;
       if (parent && parents.has(parent) && !notes[parent] && !looped(n.id)) found.push(`${n.id} before ${parent} (packet ${p.seq})`);
     }
   }
@@ -679,16 +678,35 @@ test('two moves of pages the replica holds, and a large page beside them, typed 
 test('a join with a page whose parent is named like a built-in property sends every page', async () => {
   for (const parentId of ['toString', '__proto__', 'constructor']) {
     const provider = memoryProvider();
-    const x = device(provider, [note('a', 'A'), note('b', 'B'), note('c', 'C')], 1);
+    let pauses = 0;
+    const x = device(provider, [note('a', 'A'), note('b', 'B'), note('c', 'C')], 1, undefined, async () => {
+      // Saved while the packets are made: the pages it holds are packed again, and their parents looked up.
+      if (++pauses === 2) await write(x, [{ ...note('a', 'A'), parentId }, note('b', 'B ' + parentId)]);
+    });
     await x.engine.connect();
-    // Saved while the packets are made: the pages it holds are packed again, and their parents looked up.
-    await write(x, [{ ...note('a', 'A'), parentId }, note('b', 'B ' + parentId)]);
+    assert.ok(pauses >= 2, 'saved while packing');
     for (let i = 0; i < 4; i++) await x.engine.sync();
+    // A parent that is no page id: the page is not a valid one, named as such, and the rest goes on.
     const status = x.engine.status();
-    assert.ok(status.state === 'synced' || (status.state === 'damaged' && status.page === 'a'), parentId + ': ' + JSON.stringify(status));
+    assert.ok(status.state === 'damaged' && status.page === 'a', parentId + ': ' + JSON.stringify(status));
     const z = device(provider, []);
     await z.engine.connect();
     for (let i = 0; i < 4; i++) await z.engine.sync();
     assert.equal(shown(z).b.title, 'B ' + parentId);
   }
+});
+
+test('a page there already, moved under a new page while a join packs, goes in the first new packet with its parent', async () => {
+  const provider = memoryProvider();
+  let pauses = 0;
+  const pages = ['p1', 'p2', 'p3', 'p4', 'p5'].map((id) => note(id, id));
+  const x = device(provider, pages, 1, undefined, async () => {
+    // p1 is packed already; its new parent is a new page whose id sorts last.
+    if (++pauses === 2) await write(x, [note('zz', 'New parent'), note('p1', 'p1', 'zz')]);
+  });
+  await x.engine.connect();
+  await settle(provider, [x]);
+  const parents = new Map<string, string | null>([...pages.map((n) => [n.id, n.parentId] as [string, string | null]), ['zz', null], ['p1', 'zz']]);
+  assert.deepEqual(orphans([], await packets(provider), parents), []);
+  assert.equal(shown(x).p1.parentId, 'zz');
 });
