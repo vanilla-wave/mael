@@ -60,8 +60,9 @@ async function placeOf(facts, profile = '') {
     const home = facts?.home ?? os.homedir();
     // One marker per profile folder: another folder on this computer is another place.
     const folder = path.join(cacheDir(home), crypto.createHash('sha256').update(profile).digest('hex').slice(0, 16));
-    const { machine, arch, mark } = facts ?? { machine: await machineId(), arch: os.arch(), mark: await marker(folder) };
+    const machine = facts ? facts.machine : await machineId();
     if (!machine) return null;
+    const { arch, mark } = facts ?? { arch: os.arch(), mark: await marker(folder) };
     return crypto.createHash('sha256').update(['mael-place', machine, home, arch, mark].join('\0')).digest('hex').slice(0, 32);
   } catch {
     return null;
