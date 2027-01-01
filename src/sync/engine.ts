@@ -179,6 +179,9 @@ function readState(read: SyncRead): State | null {
   return raw ? (JSON.parse(raw) as State) : null;
 }
 
+/** The account storage shows the notebook connected to, or null. */
+export const boundAccount = (read: SyncRead): string | null => readState(read)?.account ?? null;
+
 /** Per device, the highest packet the given packets are or name as a base. */
 function tops(packets: readonly Packet[]): Clock {
   const top: Clock = {};
@@ -426,14 +429,17 @@ export class SyncEngine {
   }
 
   /**
-   * Stops, and forgets the connection: every note stays here and every file stays in the cloud. When it
-   * rejects, the notebook is still connected and this engine stays stopped: the caller shows the error
-   * and offers to try again.
+   * Stops, and forgets the connection: every note stays here and every file stays in the cloud. The tab
+   * lock is let go only once the records are gone, so no other tab exchanges meanwhile. When it rejects,
+   * the notebook is still connected and this engine stays stopped, still in the lock, until start() or
+   * stop(): the caller decides whether it syncs on, shows the error and offers to try again; a caller
+   * that does not start it again calls stop(), or no other tab exchanges.
    */
   async disconnect(): Promise<void> {
     this.on = false;
     this.abort();
-    this.release();
+    // A scheduled exchange goes; the lock stays until the records are gone.
+    this.clear();
     await this.jobs.add(async () => {
       for (let attempt = 1; ; attempt++) {
         const read = await this.load();
@@ -448,6 +454,7 @@ export class SyncEngine {
           if (!(e instanceof StaleWrite) || attempt >= ATTEMPTS) throw e;
         }
       }
+      this.release();
       this.reset();
       this.report();
     }, { lasting: true }).catch((e: unknown) => {
@@ -773,6 +780,8 @@ export class SyncEngine {
       }
     } catch (e) {
       if (signal.aborted) return false;
+      // Not connected: no place in the tab lock either (after a failed disconnect it was kept).
+      this.release();
       this.reset();
       // A halting error met on the way wins over a later one.
       const failure = halts(error) ? error : e;

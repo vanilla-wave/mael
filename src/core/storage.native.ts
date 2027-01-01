@@ -2,6 +2,7 @@
 import * as SQLite from 'expo-sqlite';
 import {
   StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
+  type Written,
 } from './backend';
 
 const DB_FILE = 'listy.db';
@@ -57,6 +58,8 @@ function transaction(file: string, d: SQLite.SQLiteDatabase, task: (tx: Transact
 export function sqliteBackend(file: string = DB_FILE): SyncBackend {
   let db: Promise<SQLite.SQLiteDatabase> | null = null;
   const watchers = watching.get(file) ?? watching.set(file, listeners()).get(file)!;
+  // One app process, no other tabs: only this backend's own saves.
+  const written = listeners<[Written]>();
 
   async function setup(): Promise<SQLite.SQLiteDatabase> {
     const d = await SQLite.openDatabaseAsync(file);
@@ -130,6 +133,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', INIT_KEY, 'true');
         }
       });
+      if (marks.length) written.notify('saved');
     },
 
     async readSync(ids = []): Promise<SyncRead> {
@@ -168,6 +172,9 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
     },
 
     watch: watchers.add,
+    written: written.add,
+    // No other tab.
+    nudge() {},
   };
 }
 
