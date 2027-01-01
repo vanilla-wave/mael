@@ -206,10 +206,10 @@ async function connect(page, name) {
 }
 
 const view = (page) => page.evaluate((handle) => window[handle].view(), HANDLE);
-const until = (page, state, test = () => true) => page.waitForFunction(([handle, state]) => {
+const until = (page, state) => holds(`the status is ${state}`, () => page.evaluate(([handle, state]) => {
   const status = window[handle].view().status;
   return status.state === state && (state !== 'synced' || status.unsent === 0);
-}, [HANDLE, state], { timeout: 15000 }).then(test);
+}, [HANDLE, state]), 15000);
 const counted = (text, where) => Number(new RegExp(where + ' (\\d+) страниц').exec(text)?.[1] ?? 0);
 
 /** Edits a page title through the screen, settings closed. */
@@ -371,9 +371,10 @@ test('cancel at every step leaves nothing connected; after "Подключить
   await button(page, 'Подключить').waitFor();
   await page.keyboard.press('Escape');
   await settings(page).waitFor({ state: 'detached' });
+  // The sign-out follows a read of storage after the offer was cancelled: waited for.
+  await holds('signed out again', async () => (await page.evaluate(() => localStorage.getItem('mael:google-account'))) === null);
   await page.waitForTimeout(300);
   assert.equal((await view(page)).status.state, 'off');
-  assert.equal(await page.evaluate(() => localStorage.getItem('mael:google-account')), null, 'signed out again');
   assert.equal([...drive.files.values()].filter((f) => f.name.startsWith('p.') || f.name.startsWith('s.')).length, 0, 'nothing written');
 
   // Confirmed with a double press, then the settings close at once: the connection goes on.
@@ -561,6 +562,8 @@ test('a disconnect that fails after the settings closed says so in a toast; one 
   await button(other, 'Подключить').click();
   await until(other, 'synced');
   await settings(page).getByText('Google Drive · bob@example.com').waitFor({ timeout: 15000 });
+  // The account shows before this page's engine read storage: synced is waited for, not read later.
+  await until(page, 'synced');
   await page.evaluate(() => window.failDisconnect());
   await page.waitForTimeout(500);
   assert.equal(await settings(page).getByRole('alert').count(), 0);
