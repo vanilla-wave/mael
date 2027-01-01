@@ -4870,3 +4870,123 @@ for (const kind of ['auth', 'rate'] as const) {
     assert.deepEqual(namesOf(b), ['x1']);
   });
 }
+
+// ---- Round 5b of review, continued ----
+
+for (const kind of ['offline', 'rate', 'other'] as const) {
+  test(`one failed read of the only snapshot while joining (${kind}): it is read next and what only it held is paid`, async () => {
+    const c = cloud();
+    const x = Replica.create('X');
+    for (const t of ['x1', 'x2', 'x3']) await putPacket(c, made(x, t));
+    const s = await putSnapshot(c, x, 's');
+    await lose(c, (f) => f.name.startsWith('p.X.'));
+    const b = await device(c, {}, { b: plain('b') });
+    const read = c.provider.read;
+    let n = 0;
+    c.provider.read = (id, signal) => (id === s.id && n++ === 0 ? Promise.reject(new CloudError(kind, 'Once')) : read(id, signal));
+    await b.engine.connect().catch(() => {});
+    if (!b.backend.data.records.has('state')) await b.engine.connect();
+    await hours(b, 2);
+    assert.deepEqual(namesOf(b), ['b', 'x1', 'x2', 'x3']);
+    assert.equal(b.engine.status().state, 'synced');
+    await c.inner.remove(s.id);
+    assert.deepEqual(namesOf(await newcomer(c)), ['b', 'x1', 'x2', 'x3']);
+  });
+}
+
+for (const join of [false, true]) {
+  test(`with the line down, an exchange gives up reading after two files and still sends its own (${join ? 'joining' : 'connected'})`, async () => {
+    const c = cloud(memoryProvider({ pageSize: 1000 }));
+    const b = await device(c, {}, { b: plain('b') });
+    if (!join) {
+      await b.engine.connect();
+      await hours(b, 2);
+    }
+    const x = Replica.create('X');
+    for (let i = 0; i < 100; i++) await putPacket(c, made(x, 'x' + i));
+    if (!join) await edit(b, (s) => s.update('b', { title: 'mine' }));
+    let reads = 0;
+    c.provider.read = async () => {
+      reads++;
+      throw new CloudError('offline', 'Timed out');
+    };
+    await (join ? b.engine.connect() : b.engine.sync()).catch(() => {});
+    assert.ok(reads <= 2, `${reads} reads`);
+    // Joining sends its own with the exchange after it.
+    if (join) await b.engine.sync().catch(() => {});
+    assert.ok(reads <= 4, `${reads} reads`);
+    assert.ok((await c.files()).some((f) => f.name.startsWith(`p.${stateOf(b).device}.`)), 'its own packet is up');
+  });
+}
+
+test('an expired cursor with a snapshot due: one file, not a recovery and a housekeeping snapshot of the same', async () => {
+  const c = cloud();
+  const a = await device(c, { snapshotEvery: 5 }, { a: plain('a') });
+  await a.engine.connect();
+  for (let i = 0; i < 8; i++) {
+    await edit(a, (s) => s.update('a', { title: 'v' + i }));
+    await a.engine.sync();
+  }
+  await hours(a, 2);
+  await lose(c);
+  const changes = c.provider.changes;
+  let n = 0;
+  c.provider.changes = (cursor, signal) => (cursor !== null && n++ === 0 ? Promise.reject(new CloudError('cursor', 'Expired')) : changes(cursor, signal));
+  c.calls.length = 0;
+  await a.engine.sync();
+  await hours(a, 3);
+  const made = c.calls.filter((q) => q.op === 'create').map((q) => q.name!.split('.')[1]);
+  assert.equal(new Set(made).size, made.length, made.join(' '));
+});
+
+test('every upload answer of a recovery snapshot lost and its reads timing out: one file, not one an exchange', async () => {
+  const c = cloud();
+  const b = await device(c, { quiet: 60_000 }, { b: plain('b') });
+  await b.engine.connect();
+  await hours(b, 2);
+  await lose(c);
+  const create = c.provider.create;
+  const read = c.provider.read;
+  const written = new Set<string>();
+  c.provider.create = async (name, data, signal) => {
+    const f = await create(name, data, signal);
+    if (!name.startsWith('r.')) return f;
+    written.add(f.id);
+    throw new CloudError('offline', 'Timed out');
+  };
+  c.provider.read = (id, signal) => (written.has(id) ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
+  for (let i = 0; i < 144; i++) {
+    clock.now += 600_000;
+    await b.engine.sync();
+  }
+  assert.ok(written.size <= 2, `${written.size} recovery snapshots`);
+});
+
+test('a device switched off for a month: one that joined with a timeout on its snapshot has its notes', async () => {
+  const c = cloud();
+  const x = await device(c, { snapshotEvery: 3 }, { x0: plain('x0') });
+  await x.engine.connect();
+  for (const t of ['x1', 'x2', 'x3']) {
+    await edit(x, (s) => s.update(s.create(null), { title: t }));
+    await x.engine.sync();
+  }
+  x.engine.stop();
+  const s = (await c.files()).find((f) => f.name.startsWith('s.'))!;
+  await lose(c, (f) => f.name.startsWith('p.'));
+  const b = await device(c, {}, { b: plain('b') });
+  const read = c.provider.read;
+  let n = 0;
+  c.provider.read = (id, signal) => (id === s.id && n++ === 0 ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
+  await b.engine.connect().catch(() => {});
+  await hours(b, 24);
+  const titles = (d: Device) => [...d.backend.data.notes.values()].map((v) => (JSON.parse(v as string) as Note).title).sort();
+  const held = (await c.files()).find((f) => f.id === s.id)!;
+  const inSnapshot = ['x1', 'x2', 'x3'].filter((t) => held.text.includes(t));
+  for (const t of inSnapshot) assert.ok(titles(b).includes(t), t);
+  assert.equal(b.engine.status().state, 'synced');
+  // X comes back and gives back the rest.
+  x.engine.start();
+  await hours(x, 3);
+  await hours(b, 2);
+  for (const t of ['x1', 'x2', 'x3']) assert.ok(titles(b).includes(t), t);
+});
