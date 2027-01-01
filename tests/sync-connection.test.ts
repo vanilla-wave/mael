@@ -101,8 +101,8 @@ type Tab = {
   /** Who answers this tab's next sign-in window. */
   answer(...answers: Array<FakeDrive | 'close'>): void;
   reads: () => number;
-  /** Notes and sync records the sync reads of this tab returned. */
-  read: () => { notes: number; records: number };
+  /** Sync reads of this tab that answered, and the notes and sync records they returned. */
+  read: () => { answered: number; notes: number; records: number };
   loads: () => number;
   close(): void;
 };
@@ -131,11 +131,12 @@ function profile() {
       const backend = indexedDbBackend(name, indexedDB, IDBKeyRange);
       let reads = 0;
       let loads = 0;
-      const read = { notes: 0, records: 0 };
+      const read = { answered: 0, notes: 0, records: 0 };
       const readSync = backend.readSync;
       backend.readSync = async (ids, query) => {
         reads++;
         const r = await readSync(ids, query);
+        read.answered++;
         read.notes += r.notes.length;
         read.records += r.records.length;
         return r;
@@ -230,15 +231,18 @@ test('a launch learns the binding from the state alone: no note, and no other re
   for (const id of Object.keys(seed.notes)) await edit(first, id, 'Не отправлено ' + id);
   first.close();
   const tab = await p.tab();
+  await until('the launch read', () => tab.read().answered >= 1);
   await pause(100);
   assert.equal(tab.reads(), 1);
-  assert.deepEqual(tab.read(), { notes: 0, records: 0 }, 'not connected, every page unsent');
+  assert.deepEqual(tab.read(), { answered: 1, notes: 0, records: 0 }, 'not connected, every page unsent');
   await connect(tab, alice);
   await until('synced', () => state(tab) === 'synced');
   tab.close();
   const again = await p.tab();
   await edit(again, 'weekly', 'Не отправлено');
+  await until('the launch read', () => again.read().answered >= 1);
   await pause(100);
+  await until('every read answered', () => again.read().answered === again.reads());
   const reads = again.reads();
   assert.ok(reads >= 1);
   // The launch, the engine's look and the rebuild for its first exchange: the state once each, the pages once.

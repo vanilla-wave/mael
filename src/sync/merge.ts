@@ -297,6 +297,7 @@ export class Replica {
     const replica = yield* Replica.loading(saved.device, saved.snapshot, entry);
     replica.next = Math.max(replica.next, saved.next);
     for (const p of saved.waiting) {
+      yield;
       const checked = parsePacket(encodePacket(p));
       if (!checked.ok) throw new TypeError(`Waiting packet is ${checked.error}`);
       replica.queue.set(versionKey(p), checked.value);
