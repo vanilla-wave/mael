@@ -22,14 +22,20 @@ const kinds = (drive: FakeDrive) => drive.requests.map((r) => `${r.method} ${r.p
 /** Bytes that differ along the whole file, so a shifted or cut copy never compares equal. */
 function large(size = MULTIPART_MAX + 1): Uint8Array {
   const data = new Uint8Array(size);
-  for (let i = 0; i < size; i++) data[i] = (i * 31 + (i >> 8)) & 0xff;
+  // No period shorter than 16 MB: a piece sent from the wrong place never reads the same.
+  for (let i = 0; i < size; i++) data[i] = (i * 31 + (i >> 8) + (i >> 16) * 7) & 0xff;
   return data;
 }
+
+/** The pause before asking a session again, without waiting; an abort still ends it. */
+const instant = async (_ms: number, signal?: AbortSignal) => {
+  if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+};
 
 async function withDrive(run: (drive: FakeDrive, provider: CloudProvider) => Promise<void>) {
   const drive = await new FakeDrive().start();
   try {
-    await run(drive, googleDriveProvider({ fetch: drive.fetch }));
+    await run(drive, googleDriveProvider({ fetch: drive.fetch, wait: instant }));
   } finally {
     await drive.stop();
   }
@@ -120,6 +126,105 @@ test('two tries in a row without a byte more end as offline, with no file', () =
     assert.deepEqual(puts(drive), ['state', 'state']);
   }));
 
+/**
+ * A provider whose session answers come from `answer`: the start is Drive's, the bytes and the
+ * questions go to `answer` with their Content-Range, and what it returns is the reply.
+ */
+function scripted(drive: FakeDrive, answer: (range: string | null, body: number) => Response | Promise<Response>) {
+  const seen: Array<string | null> = [];
+  const waits: number[] = [];
+  const fetch: AuthorizedFetch = async (url, init) => {
+    if (init?.method !== 'PUT') return drive.fetch(url, init);
+    const range = new Headers(init.headers).get('content-range');
+    seen.push(range);
+    return answer(range, (init.body as Uint8Array | undefined)?.length ?? 0);
+  };
+  const wait = async (ms: number) => void waits.push(ms);
+  return { p: googleDriveProvider({ fetch, wait }), seen, waits };
+}
+const incomplete = (range?: string) => new Response(null, { status: 308, headers: range ? { Range: range } : {} });
+
+test('a Range that goes back and forth ends after two rounds without a byte beyond the best', () =>
+  withDrive(async (drive) => {
+    let n = 0;
+    const { p, seen } = scripted(drive, (range) =>
+      range?.startsWith('bytes */') ? incomplete(n++ % 2 ? 'bytes=0-262143' : 'bytes=0-524287') : Promise.reject(new TypeError('cut')),
+    );
+    await assert.rejects(p.create('big', large()), isKind('offline'));
+    assert.ok(seen.length <= 8, String(seen));
+    // It goes on from what Drive says it holds, even below the best.
+    assert.ok(seen.includes(`bytes 262144-${MULTIPART_MAX}/${MULTIPART_MAX + 1}`), String(seen));
+  }));
+
+test('a 308 that names every byte is asked again, never answered with an empty piece past the end', () =>
+  withDrive(async (drive) => {
+    const total = MULTIPART_MAX + 1;
+    const { p, seen, waits } = scripted(drive, () => incomplete(`bytes=0-${total - 1}`));
+    await assert.rejects(p.create('big', large()), isKind('offline'));
+    assert.ok(!seen.some((r) => r === `bytes ${total}-${total - 1}/${total}`), String(seen));
+    assert.deepEqual(seen.slice(1), Array(seen.length - 1).fill(`bytes */${total}`));
+    assert.ok(waits.length >= 1);
+  }));
+
+test('a Range past the total is an unusable state, not a piece', () =>
+  withDrive(async (drive) => {
+    const { p, seen } = scripted(drive, () => incomplete(`bytes=0-${MULTIPART_MAX + 5}`));
+    await assert.rejects(p.create('big', large()), isKind('other'));
+    assert.equal(seen.length, 1);
+  }));
+
+test('no answer of Drive keeps create() in one session for more than a hundred requests', () =>
+  withDrive(async (drive) => {
+    let held = 0;
+    // A byte more every time: always progress, never the end.
+    const { p, seen } = scripted(drive, () => incomplete(`bytes=0-${held++}`));
+    await assert.rejects(p.create('big', large()), isKind('offline'));
+    assert.equal(seen.length, 100);
+  }));
+
+test('a question how far it got that fails itself is asked again after a pause, and the file goes on', () =>
+  withDrive(async (drive) => {
+    const data = large();
+    drive.cut(bytes, 1_000_000);
+    drive.lose((r) => r.method === 'PUT' && !r.length);
+    const waits: number[] = [];
+    const p = googleDriveProvider({ fetch: drive.fetch, wait: async (ms) => void waits.push(ms) });
+    const file = await p.create('big', data);
+    assert.deepEqual(puts(drive).slice(0, 3), ['bytes', 'state', 'state']);
+    assert.equal(waits.length, 1);
+    same(await p.read(file.id), data);
+    assert.equal(drive.sessions.size, 1);
+  }));
+
+test('the answer with the file cut off on its way: the question finds the file, nothing is sent again', () =>
+  withDrive(async (drive) => {
+    const data = large();
+    let first = true;
+    const fetch: AuthorizedFetch = async (url, init) => {
+      const response = await drive.fetch(url, init);
+      if (!(init?.method === 'PUT' && response.ok && first)) return response;
+      first = false;
+      return { ok: true, status: 200, headers: response.headers, text: () => Promise.reject(new TypeError('cut')) } as unknown as Response;
+    };
+    const p = googleDriveProvider({ fetch, wait: instant });
+    const file = await p.create('big', data);
+    assert.deepEqual(puts(drive), ['bytes', 'state']);
+    assert.deepEqual(drive.tagged('sync-file').map((f) => f.id), [file.id]);
+  }));
+
+test('a wait for the pause ends with the abort', () =>
+  withDrive(async (drive) => {
+    const controller = new AbortController();
+    // Every PUT fails, so the second question waits the plain timer's pause.
+    const p = googleDriveProvider({
+      fetch: async (url, init) => (init?.method === 'PUT' ? Promise.reject(new TypeError('cut')) : drive.fetch(url, init)),
+    });
+    const pending = p.create('big', large(), controller.signal);
+    setTimeout(() => controller.abort(), 100);
+    const late = new Promise((_, reject) => setTimeout(() => reject(new Error('not aborted in time')), 1500).unref());
+    await assert.rejects(Promise.race([pending, late]), isAbort);
+  }));
+
 test('a lost answer to the start is offline; to the bytes, the file is found whole and not sent again', () =>
   withDrive(async (drive, p) => {
     const data = large();
@@ -139,11 +244,14 @@ test('a 5xx on the bytes is resumed; a 5xx that stays ends as rate with its Retr
     const data = large();
     drive.fail(put, { status: 503, body: {} });
     const file = await p.create('big', data);
-    assert.deepEqual(puts(drive), ['bytes', 'state', 'bytes']);
+    assert.deepEqual(puts(drive), ['bytes', 'state', `rest bytes 0-${data.length - 1}/${data.length}`]);
     same(await p.read(file.id), data);
-    for (let i = 0; i < 2; i++) drive.fail(put, { status: 500, body: {}, headers: { 'Retry-After': '9' } });
+    // Told when to come back: the engine waits, nothing more goes to the session now.
+    drive.puts = [];
+    drive.fail(put, { status: 500, body: {}, headers: { 'Retry-After': '9' } });
     const error = await p.create('big', data).catch((e) => e);
     assert.ok(isKind('rate')(error) && error.retryAfter === 9, String(error));
+    assert.deepEqual(puts(drive), ['bytes']);
     assert.equal(drive.tagged('sync-file').length, 1);
   }));
 
