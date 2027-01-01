@@ -2,7 +2,8 @@
 // read has one fixed limit: it covers the slowest line the app promises (24 MB at 10 KB/s). Any other
 // request gets a short limit plus the time its upload needs. A read that has run longer than the plain
 // wait can be ended by the person (the app comes back, the network returns, "sync now"); the same file
-// is spared the next time in a row, so a long download still gets to its end.
+// is spared the next time in a row, and so is a file whose last read took longer than the plain wait and
+// arrived, so a long download still gets to its end.
 // No clock or timer of its own: the caller passes them, and the tests drive them.
 
 import { CloudError, abortError, untilAborted } from './provider';
@@ -12,7 +13,7 @@ export type RequestLimits = {
   request: number;
   /** Added to `request` for every 10 KB of an upload, in ms. */
   per10KB: number;
-  /** A file read, body included, in ms. */
+  /** The transfer of a file read, body included, in ms; `request` comes on top. */
   read: number;
   /** A file read that ran longer than this may be ended by cut(), in ms. */
   cutAfter: number;
@@ -73,13 +74,16 @@ export function requestLimits(clock: LimitClock, limits: RequestLimits = DEFAULT
         late = true;
         controller.abort();
       };
-      const timer = clock.setTimer(expire, file === null ? limits.request + limits.per10KB * Math.ceil(size(init?.body) / 10_000) : limits.read);
+      // A file read gets its transfer time plus a request's own, as an upload does.
+      const timer = clock.setTimer(expire, limits.request + (file === null ? limits.per10KB * Math.ceil(size(init?.body) / 10_000) : limits.read));
       const entry = file === null ? null : {
         file,
         begun: clock.now(),
         // Spared once: the read after it may be cut again.
         spared: spared.delete(file),
         cut: () => {
+          // Gone from the reads under way at once: a second cut() in the same turn does not count it again.
+          reading.delete(entry!);
           spare(file);
           expire();
         },
@@ -103,7 +107,7 @@ export function requestLimits(clock: LimitClock, limits: RequestLimits = DEFAULT
       }
     },
 
-    /** Ends the file reads that ran longer than `cutAfter`, but not a file its last cut spared. How many. */
+    /** Ends the file reads that ran longer than `cutAfter`, but not a spared one (see above). How many. */
     cut(): number {
       let ended = 0;
       for (const entry of [...reading]) {

@@ -64,11 +64,15 @@ export type CloudSync = {
   /**
    * Forgets the connection whoever made it, also one being made, then signs out on this device. Notes
    * and cloud files stay. Rejects with NotSignedOut when only the sign-out failed: the notebook is
-   * disconnected, and calling it again signs out again. Any other rejection leaves everything as it was,
-   * connected and syncing: the screen shows the error and offers to try again.
+   * disconnected, and calling it again signs out again. Any other rejection leaves everything as it was:
+   * connected and syncing if the binding was written, otherwise not connected; view() says which. The
+   * screen shows the error and offers to try again.
    */
   disconnect(): Promise<void>;
-  /** Exchanges now, through whichever tab of this notebook exchanges. */
+  /**
+   * Exchanges now, through whichever tab of this notebook exchanges. During a connect, or in a tab
+   * without the lock, it resolves before that exchange is over: it is no sign of "synced"; view() is.
+   */
   sync(): Promise<void>;
   /** Call from a user gesture, when the status says signin. Rejects with WrongAccount, signed out again, for another account than the notebook's. */
   signIn(signal?: AbortSignal): Promise<void>;
@@ -263,10 +267,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    * wake() and sync(), here or from another tab: a file read that has run longer than the plain wait goes
    * (see limits.ts), and the engine goes again at once rather than waiting out the backoff of that read.
    */
-  function cutLongReads(): Promise<void> {
-    if (!timing.cut() || !engine) return Promise.resolve();
+  /** True when it ended a read and the engine then exchanged again. */
+  function cutLongReads(): Promise<boolean> {
+    if (!timing.cut() || !engine) return Promise.resolve(false);
     const target = engine;
-    return target.sync().then(() => target.sync()).catch(() => {});
+    return target.sync().then(() => target.sync()).then(() => engine === target, () => false);
   }
 
   /**
@@ -426,7 +431,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       due = false;
       // On the web a launch settles only a bound notebook: no other tab can be signing in for one then.
       if (launch && id === null && !options.alone) return;
-      const current = (await google!.account().catch(() => null))?.id;
+      // Where no other tab shares the sign-in, nobody can have changed it meanwhile: one look is enough.
+      const current = options.alone ? before : (await google!.account().catch(() => null))?.id;
       if (!current || current !== before || current === id || !idle()) return;
       await changing(() => google!.signOut()).catch(() => {
         throw new NotSignedOut('The Google account is still signed in on this device');
@@ -490,6 +496,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     let cancelled = false;
     /** The engine's own disconnect() that disconnect() started while this joined: it keeps the lock. */
     let disconnecting: Promise<void> | null = null;
+    let disconnected = false;
     let connected: Promise<void> | null = null;
     const open = {
       drop() {
@@ -528,6 +535,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           if (cancelled) throw abortError();
           await made.connect();
         } finally {
+          // A disconnect under way owns the engine until its records are gone: storage is read after it.
+          if (disconnecting) await disconnecting.catch(() => {});
           if (joining === made) joining = null;
         }
         await refresh();
@@ -542,12 +551,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         // What other tabs wrote while this one joined; a join a cancel cut short goes on from here.
         start();
       } catch (e) {
-        // A disconnect under way owns the engine until its records are gone; otherwise it stops here.
-        if (disconnecting) await disconnecting.catch(() => {});
         // Not stopped before storage says: an engine that stays the notebook's keeps the tab lock.
         await refresh();
-        // Bound to this account all the same (another tab, or storage unread): the engine is the notebook's.
-        if (engine === made) start();
+        // Bound to this account all the same (another tab, or storage unread): the engine is the notebook's,
+        // unless a disconnect removed its records.
+        if (engine === made && !disconnected) start();
         else made.stop();
         throw e;
       }
@@ -576,8 +584,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           disconnect: () => {
             cancelled = true;
             if (joining !== made) return Promise.resolve(false);
-            disconnecting = made.disconnect();
-            return disconnecting.then(() => true);
+            disconnecting ??= made.disconnect();
+            return disconnecting.then(() => (disconnected = true));
           },
           settled: run.catch(() => {}),
         };
@@ -651,7 +659,9 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           if (unknown) {
             // The records are gone already, removed by the connection's own engine: nothing is left to read.
             if (!removed) throw new Error('Could not read the connection on this device');
+            answered();
             if (engine) use(null);
+            else changed();
           }
           const current = engine;
           if (current) {
@@ -681,10 +691,12 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       const again = cutLongReads();
       if (unknown) void refresh();
       await chain;
-      await again;
+      const exchanged = await again;
       if (!engine || joining) return;
       // A tab that waits for the lock exchanges nothing itself: the tab that holds it does, at once.
       (backend as SyncBackend).nudge('sync');
+      // The exchange after the cut was this one.
+      if (exchanged) return;
       await engine.sync();
     },
     signIn(signal) {

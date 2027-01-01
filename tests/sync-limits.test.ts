@@ -67,14 +67,15 @@ test('a fast read arrives whole', async () => {
   assert.equal(new TextDecoder().decode(await (await read).arrayBuffer()), 'bytes');
 });
 
-test('a read of 39 minutes arrives; one that hangs ends at 40 as offline', async () => {
+test('a read of 40 minutes plus a minute before it arrives; one that hangs ends at 42 as offline', async () => {
   const { clock, advance, answering } = fakeClock();
   const limits = requestLimits(clock, LIMITS);
-  const long = watch(limits.send(FILE, {}, answering(39 * MINUTE)));
-  await advance(39 * MINUTE);
+  // 24 MB at 10 KB/s, after a minute of waiting for the answer to begin.
+  const long = watch(limits.send(FILE, {}, answering(41 * MINUTE)));
+  await advance(41 * MINUTE);
   assert.equal(long(), 'ok');
   const hung = watch(limits.send(FILE, {}, answering(null)));
-  await advance(40 * MINUTE - 1);
+  await advance(42 * MINUTE - 1);
   assert.equal(hung(), 'pending');
   await advance(1);
   assert.equal(hung(), 'offline');
@@ -147,7 +148,7 @@ test('a clock set back neither ends a read early nor lets it run past its limit'
   await advance(10 * MINUTE);
   back(60 * MINUTE);
   assert.equal(limits.cut(), 0, 'it looks young now, so a wake leaves it');
-  await advance(30 * MINUTE - 1);
+  await advance(32 * MINUTE - 1);
   assert.equal(read(), 'pending');
   await advance(1);
   assert.equal(read(), 'offline');
@@ -179,4 +180,12 @@ test('a file whose read took longer than the plain wait is spared the next time 
   }
   assert.equal(cuts, 0);
   assert.equal(again(), 'ok');
+});
+
+test('two cuts in one turn end a read once', async () => {
+  const { clock, advance, answering } = fakeClock();
+  const limits = requestLimits(clock, LIMITS);
+  void limits.send(FILE, {}, answering(null)).catch(() => {});
+  await advance(6 * MINUTE);
+  assert.deepEqual([limits.cut(), limits.cut()], [1, 0]);
 });

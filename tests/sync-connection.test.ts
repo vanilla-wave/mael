@@ -1450,3 +1450,75 @@ test('a read of storage that fails after a disconnect during the first exchange 
   await pause(300);
   assert.notEqual(state(b), 'signin');
 });
+
+test('on the phone a launch settles a left account also when a second look at it would fail', async () => {
+  accounts();
+  const p = profile();
+  // A phone with an account left signed in and no connection.
+  const kept = new MemoryStorage();
+  const first = phone(kept);
+  first.answer(alice);
+  await first.signIn.signIn();
+  assert.ok(await first.signIn.account());
+  // Relaunch: the account storage fails every look after the first.
+  let looks = 0;
+  const getItem = kept.getItem.bind(kept);
+  kept.getItem = (key: string) => {
+    if (++looks > 1 && !key.includes('sync')) throw new Error('storage');
+    return getItem(key);
+  };
+  const platform = phone(kept);
+  await p.tab(platform, { alone: true });
+  await pause(200);
+  kept.getItem = getItem;
+  assert.equal(await platform.signIn.account(), null);
+});
+
+test('a disconnect during the first exchange whose later reads fail ends off at once', async () => {
+  accounts();
+  const tab = await profile().tab();
+  tab.answer(alice);
+  const offer = await tab.sync.preview();
+  alice.stall(upload);
+  const connecting = offer.connect();
+  connecting.catch(() => {});
+  await until('uploading', () => alice.requests.some(upload));
+  // Storage answers until the records are removed, then not.
+  const [readSync, commitSync] = [tab.backend.readSync, tab.backend.commitSync];
+  let broken = false;
+  tab.backend.commitSync = async (commit) => {
+    await commitSync(commit);
+    if (commit.removeRecords?.includes('state')) broken = true;
+  };
+  tab.backend.readSync = (ids) => (broken ? Promise.reject(new Error('storage')) : readSync(ids));
+  await tab.sync.disconnect();
+  assert.equal(state(tab), 'off', 'not "working"');
+  tab.backend.readSync = readSync;
+  tab.backend.commitSync = commitSync;
+  assert.equal(await bound(tab), false);
+});
+
+test('a disconnect during the first exchange: connect does not report a connection the disconnect is removing', async () => {
+  accounts();
+  const p = profile();
+  const tab = await p.tab();
+  tab.answer(alice);
+  const offer = await tab.sync.preview();
+  alice.stall(upload);
+  const connecting = offer.connect().then(() => 'connected', (e: Error) => e.name);
+  await until('uploading', () => alice.requests.some(upload));
+  // The removal commit takes a while.
+  const commitSync = tab.backend.commitSync;
+  tab.backend.commitSync = async (commit) => {
+    if (commit.removeRecords?.includes('state')) await pause(60);
+    return commitSync(commit);
+  };
+  const disconnecting = tab.sync.disconnect();
+  assert.equal(await Promise.race([connecting, pause(30).then(() => 'pending')]), 'pending');
+  await disconnecting;
+  tab.backend.commitSync = commitSync;
+  assert.equal(await connecting, 'AbortError');
+  assert.equal(await bound(tab), false);
+  assert.equal(state(tab), 'off');
+  assert.equal(p.storage.getItem('mael:sync-account'), null);
+});
