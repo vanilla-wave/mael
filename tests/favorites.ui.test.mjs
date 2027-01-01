@@ -86,7 +86,8 @@ test('touch favorites have a direct star and a menu, including on narrow phones'
       // measure once nothing above it is moved any more.
       await page.waitForFunction(el => {
         for (let node = el; node; node = node.parentElement) {
-          if (!['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(getComputedStyle(node).transform)) return false;
+          const { transform } = getComputedStyle(node);
+          if (transform !== 'none' && !new DOMMatrixReadOnly(transform).isIdentity) return false;
         }
         return true;
       }, await unpin(name).elementHandle(), { polling: 'raf' });

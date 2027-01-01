@@ -307,7 +307,7 @@ async function run(seed: number) {
   let time = 1_000_000;
   const now = () => (time += 1 + rnd.int(3));
   // Not mock.method: the tracker keeps every call of every run, about 2.5 MB a run, until the test ends.
-  const randomUUID = globalThis.crypto.randomUUID;
+  const randomUUID = Object.getOwnPropertyDescriptor(globalThis.crypto, 'randomUUID');
   globalThis.crypto.randomUUID = () => `p${seed}x${++ids}` as `${string}-${string}-${string}-${string}-${string}`;
   const cloud: Sent[] = [];
   try {
@@ -485,7 +485,8 @@ async function run(seed: number) {
     const message = e instanceof Error ? e.message : String(e);
     throw new Error(`Simulation failed, replay with SIM_SEED=${seed}\n${message}\nLast steps:\n  ${history.slice(-(Number(process.env.SIM_TAIL) || 40)).join('\n  ')}`, { cause: e });
   } finally {
-    globalThis.crypto.randomUUID = randomUUID;
+    if (randomUUID) Object.defineProperty(globalThis.crypto, 'randomUUID', randomUUID);
+    else delete (globalThis.crypto as { randomUUID?: unknown }).randomUUID;
   }
 }
 

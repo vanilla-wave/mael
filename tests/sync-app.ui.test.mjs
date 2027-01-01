@@ -170,7 +170,7 @@ const inSight = async (page, name) => page.waitForFunction((el) => {
   const box = el.getBoundingClientRect();
   const at = `${box.top} ${box.bottom}`;
   if (el.__at !== at) [el.__at, el.__since] = [at, performance.now()];
-  return performance.now() - el.__since >= 200 && box.top >= 0 && box.bottom <= innerHeight;
+  return el.isConnected && box.height > 0 && performance.now() - el.__since >= 200 && box.top >= 0 && box.bottom <= innerHeight;
 }, await button(page, name).elementHandle(), { polling: 'raf', timeout: 5000 }).catch((e) => {
   if (e.name !== 'TimeoutError') throw e;
 });

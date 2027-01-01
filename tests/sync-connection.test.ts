@@ -829,7 +829,7 @@ test('a launch whose first read of the connection fails still syncs once storage
   const platform = p.web();
   const sync = cloudSync({ backend, signIn: platform.signIn, memory: p.storage, engine: { editDelay: 30, interval: 1e9, lockName: p.name } });
   cleanups.push(() => (sync.close(), backend.close()));
-  await pause(50);
+  await until('the first read failed', () => failures < 1);
   assert.notEqual(sync.view().status.state, 'off', 'not known is not "not connected"');
   store.update('weekly', { title: 'После сбоя' });
   await store.flush();
@@ -1664,7 +1664,7 @@ test('on the phone a launch settles a left account also when a second look at it
   };
   const platform = phone(kept);
   await p.tab(platform, { alone: true });
-  await pause(200);
+  await until('signed out', () => !kept.map.has('mael:google-account'), 2000);
   kept.getItem = getItem;
   assert.equal(await platform.signIn.account(), null);
 });
