@@ -38,6 +38,7 @@ export function useDialogLayer(active = true) {
       layer.inert = true;
       return () => { layer.inert = false; };
     }
+    const beneath = layer.previousElementSibling as HTMLElement | null;
     const siblings: HTMLElement[] = [];
     for (let node = layer.previousElementSibling; node; node = node.previousElementSibling) {
       if (node instanceof HTMLElement && !node.inert) {
@@ -68,14 +69,18 @@ export function useDialogLayer(active = true) {
     // are dropped, so that a held Enter cannot confirm a dialog that appeared under it.
     const downHere = new Set<string>();
     const held = (event: KeyboardEvent) => {
-      if (layer.inert) return;
+      // A release counts also while a dialog above has the keys: that key is not down here any more.
+      if (event.type === 'keyup' && downHere.delete(event.code)) return;
+      // While a dialog above has the keys, nothing is down here: a key still held when it closes is not ours.
+      if (layer.inert) return void downHere.clear();
       if (event.type === 'keydown' && !event.repeat) return void downHere.add(event.code);
       if (downHere.has(event.code)) {
         if (event.type === 'keyup') downHere.delete(event.code);
         return;
       }
       event.preventDefault();
-      event.stopImmediatePropagation();
+      // The release still reaches the control that saw the press, so that it leaves its pressed look.
+      if (event.type === 'keydown') event.stopImmediatePropagation();
     };
     document.addEventListener('keydown', held, true);
     document.addEventListener('keyup', held, true);
@@ -90,6 +95,15 @@ export function useDialogLayer(active = true) {
       // Restore the range after that commit, before the next keystroke.
       queueMicrotask(() => {
         if (origin.page === store.getSnapshot().selectedId) origin.restore?.();
+        // The control that opened this dialog went meanwhile: the dialog beneath may name where the
+        // focus goes instead (FOCUS_RETURN), rather than leaving it nowhere.
+        if (document.activeElement === document.body && beneath?.isConnected && !beneath.inert) {
+          const back = beneath.querySelector<HTMLElement>('[data-focus-return="true"]');
+          if (back) {
+            back.tabIndex = -1;
+            back.focus({ preventScroll: true });
+          }
+        }
       });
     };
   }, [origin, store, active]);

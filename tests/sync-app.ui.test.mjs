@@ -586,8 +586,19 @@ test('signing in again can be cancelled in the settings; the revoke link opens f
     return again && again.getAttribute('aria-disabled') !== 'true';
   });
   assert.equal(await button(page, 'Отмена').count(), 0);
-  // The window the person left open; the next press opens a new one.
+  // The person presses again and right away closes the window left open from before: the new attempt
+  // ends with it, quietly. The section is back as it was, its button usable, no error.
+  await button(page, 'Войти снова').click();
   await first.close();
+  await page.waitForFunction(() => {
+    const again = [...document.querySelectorAll('[role=button]')].find((b) => b.textContent === 'Войти снова');
+    return again && again.getAttribute('aria-disabled') !== 'true';
+  });
+  assert.equal(await settings(page).getByRole('alert').count(), 0);
+  assert.equal(await settings(page).getByText('Войдите в Google в открывшемся окне.').count(), 0);
+  assert.equal((await view(page)).status.state, 'signin');
+  // The sign-in notices a closed window a moment later and ends whatever request waits then.
+  await page.waitForTimeout(300);
   await allow(await signInWindow(page, 'Войти снова'));
   await until(page, 'synced');
 
@@ -755,6 +766,37 @@ test('a disconnect that fails after another tab disconnected says nothing; focus
   await other.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
   await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
   await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
+});
+
+test('a held Enter on "Отмена" closes the confirmation for good; a card changed under it gets the focus back', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await connect(page);
+  const asked = page.getByRole('dialog', { name: 'Отключить синхронизацию?' });
+  await button(page, 'Отключить').focus();
+  await page.keyboard.press('Enter');
+  await asked.waitFor();
+  // The first focus is "Отмена"; Enter held there closes the dialog, and its repeats open nothing.
+  await page.keyboard.down('Enter');
+  for (let i = 0; i < 5; i++) await page.keyboard.down('Enter');
+  await page.keyboard.up('Enter');
+  await page.waitForTimeout(300);
+  assert.equal(await asked.count(), 0);
+  assert.equal((await view(page)).status.state, 'synced');
+
+  // Another tab disconnects while the confirmation is open: "Отмена" brings the focus to the new card's heading.
+  await button(page, 'Отключить').click();
+  await asked.waitFor();
+  const other = await context.newPage();
+  await other.goto(base);
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  await openSettings(other);
+  await button(other, 'Отключить').click();
+  await other.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  await page.waitForFunction((handle) => window[handle].view().status.state === 'off', HANDLE, { timeout: 15000 });
+  await asked.getByRole('button', { name: 'Отмена' }).click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
+  assert.match(await page.evaluate(() => document.activeElement?.textContent ?? ''), /^Заметки будут одинаковыми/);
 });
 
 test('a cloud of a newer version before connecting asks to update mael, with no retry', async (t) => {

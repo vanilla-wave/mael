@@ -27,6 +27,8 @@ export const Tap = forwardRef<View, TapProps>(function Tap({ style, children, ..
 
 /** Marks a control whose press cannot be undone: a dialog never gives it the first focus (see useDialogLayer). */
 export const DESTRUCTIVE = { dataSet: { destructive: 'true' } } as object;
+/** Where the focus goes when a dialog above closes and the control that opened it is gone (see useDialogLayer). */
+export const FOCUS_RETURN = { dataSet: { focusReturn: 'true' } } as object;
 
 type IconButtonProps = Omit<PressableProps, 'style' | 'children'> & {
   label: string;

@@ -244,6 +244,8 @@ export default function Workspace({ store }: { store: Store }) {
         if (!setScheme(dark ? 'light' : 'dark')) ui.toast('Тема изменена до закрытия приложения');
       } else if (e.code === 'KeyK' && !e.shiftKey) {
         e.preventDefault();
+        // A held shortcut opens once: its repeats do not close what it opened.
+        if (e.repeat) return;
         if (top?.type === 'search') ui.close();
         else if (!top) ui.open({ type: 'search' });
       } else if (((e.code === 'KeyN' && !e.shiftKey) || (e.code === 'Enter' && e.shiftKey)) && !top) {

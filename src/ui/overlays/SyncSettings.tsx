@@ -10,7 +10,7 @@ import { AlreadyConnected, NotSignedOut, WrongAccount, type CloudSync, type Offe
 import { UpdateNeeded } from '../../sync/engine';
 import { CloudError } from '../../sync/provider';
 import { useUi } from '../context';
-import { Button, Tap } from '../primitives';
+import { Button, FOCUS_RETURN, Tap } from '../primitives';
 import { lastSynced, pages, syncWords } from '../syncText';
 import { font, isWeb, themed, untitled, useTheme } from '../theme';
 import { useSyncView } from '../useSync';
@@ -43,7 +43,8 @@ const same = (a: string, b: string) => a === b || (a.startsWith('on:') && b.star
 
 /**
  * Which action runs and what went wrong, kept with the CloudSync rather than the screen: a disconnect
- * goes on when the settings close, and its failure still shows, with its retry, when they open again.
+ * goes on when the settings close, and a failure that arrives while another section is open shows
+ * there, without a retry (the retry belongs to the section that raised it).
  * `leaving`: a disconnect runs. It may start while another action runs: it ends them itself.
  * A problem is stored with the connection it was about, and deleted here, also while the settings are
  * closed, the moment that connection changes or the status it is about ends. Nothing else decides.
@@ -88,7 +89,7 @@ const aborted = (e: unknown) => (e as { name?: unknown } | null)?.name === 'Abor
 
 /** What the person sees first of a card: the focus goes there, never to a button that acts. */
 function Heading({ style, children, at }: { style: object; children: React.ReactNode; at: React.RefObject<Text | null> }) {
-  return <Text ref={at} accessibilityRole="header" style={style}>{children}</Text>;
+  return <Text ref={at} {...FOCUS_RETURN} accessibilityRole="header" style={style}>{children}</Text>;
 }
 
 /**
@@ -174,10 +175,14 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
    * a toast, without a retry.
    */
   const show = (next: Problem, began: string, or?: 'off') => {
-    const now = connectionOf(sync.view());
+    const view = sync.view();
+    const now = connectionOf(view);
     if (!same(now, began) && now !== or) return;
+    // About a status that is over already (signing in, once another tab signed in).
+    if (next.state && next.state !== view.status.state) return;
     if (!screen.isOpen()) return ui.toast(next.text);
-    screen.set({ problem: { ...next, connection: now } });
+    // Kept with the known account of the two, and with a retry only in the section that raised it.
+    screen.set({ problem: { ...next, retry: live.current.mounted ? next.retry : undefined, connection: now === 'on:' ? began : now } });
   };
   /** Runs one button's action at a time; its buttons are disabled meanwhile. */
   const run = async (what: Exclude<Busy, null>, action: () => Promise<void>) => {
@@ -271,7 +276,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
    * known, it does nothing but say so: disconnecting that one takes a fresh press.
    */
   const confirmDisconnect = () => {
-    const asked = connectionOf(sync.view());
+    // Pressed while connecting, before storage shows it: the connection being made, account not known yet.
+    const asked = live.current.step.kind === 'connecting' && sync.view().status.state === 'off' ? 'on:' : connectionOf(sync.view());
     ui.open({
       type: 'confirm',
       title: 'Отключить синхронизацию?',
