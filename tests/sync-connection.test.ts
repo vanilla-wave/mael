@@ -4,7 +4,7 @@
 // on the phone. A browser profile is one IndexedDB name plus one localStorage; tabs share both.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { indexedDB } from 'fake-indexeddb';
+import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
 import { openStoreWith, type Store, type SyncBackend, type SyncRead } from '../src/core';
 import { indexedDbBackend } from '../src/core/storage';
 import { seed } from '../src/seed';
@@ -101,6 +101,8 @@ type Tab = {
   /** Who answers this tab's next sign-in window. */
   answer(...answers: Array<FakeDrive | 'close'>): void;
   reads: () => number;
+  /** Notes and sync records the sync reads of this tab returned. */
+  read: () => { notes: number; records: number };
   loads: () => number;
   close(): void;
 };
@@ -126,11 +128,18 @@ function profile() {
     storage,
     web,
     async tab(platform: Platform = web(), extra: Partial<CloudSyncOptions> = {}): Promise<Tab> {
-      const backend = indexedDbBackend(name, indexedDB);
+      const backend = indexedDbBackend(name, indexedDB, IDBKeyRange);
       let reads = 0;
       let loads = 0;
+      const read = { notes: 0, records: 0 };
       const readSync = backend.readSync;
-      backend.readSync = (ids) => (reads++, readSync(ids));
+      backend.readSync = async (ids, query) => {
+        reads++;
+        const r = await readSync(ids, query);
+        read.notes += r.notes.length;
+        read.records += r.records.length;
+        return r;
+      };
       const load = backend.load;
       backend.load = () => (loads++, load());
       const store = await openStoreWith(seed, backend, { saveDelay: 5 });
@@ -144,7 +153,7 @@ function profile() {
         ...extra,
       });
       const tab: Tab = {
-        backend, store, sync, answer: platform.answer, reads: () => reads, loads: () => loads,
+        backend, store, sync, answer: platform.answer, reads: () => reads, read: () => ({ ...read }), loads: () => loads,
         close() {
           sync.close();
           backend.close();
@@ -212,6 +221,30 @@ test('a notebook that is not connected makes no request, also while another tab 
   assert.equal(alice.requests.length + bob.requests.length, 0);
   // One look at launch per tab; typing elsewhere reads nothing more here.
   assert.equal(tab.reads(), 1);
+});
+
+test('a launch learns the binding from the state alone: no note, and no other record, however much is unsent', async () => {
+  accounts();
+  const p = profile();
+  const first = await p.tab();
+  for (const id of Object.keys(seed.notes)) await edit(first, id, 'Не отправлено ' + id);
+  first.close();
+  const tab = await p.tab();
+  await pause(100);
+  assert.equal(tab.reads(), 1);
+  assert.deepEqual(tab.read(), { notes: 0, records: 0 }, 'not connected, every page unsent');
+  await connect(tab, alice);
+  await until('synced', () => state(tab) === 'synced');
+  tab.close();
+  const again = await p.tab();
+  await edit(again, 'weekly', 'Не отправлено');
+  await pause(100);
+  const reads = again.reads();
+  assert.ok(reads >= 1);
+  // The launch, the engine's look and the rebuild for its first exchange: the state once each, the pages once.
+  assert.equal(again.read().notes, 0, 'no note read');
+  assert.ok(again.read().records <= reads + Object.keys(seed.notes).length + 2, JSON.stringify([reads, again.read()]));
+  again.close();
 });
 
 test('connecting: a sign-in, a count, and only the confirmation connects; edits then travel', async () => {
@@ -784,7 +817,7 @@ test('a launch whose first read of the connection fails still syncs once storage
   await connect(first, alice);
   first.close();
   let failures = 1;
-  const backend = indexedDbBackend(p.name, indexedDB);
+  const backend = indexedDbBackend(p.name, indexedDB, IDBKeyRange);
   const store = await openStoreWith(seed, backend, { saveDelay: 5 });
   const readSync = backend.readSync;
   backend.readSync = (ids) => (failures-- > 0 ? Promise.reject(new Error('busy')) : readSync(ids));

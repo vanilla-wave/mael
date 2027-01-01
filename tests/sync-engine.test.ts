@@ -789,7 +789,7 @@ test('an ordinary edit among 10 000 pages neither rebuilds the merge state nor r
   const a = await device(c, {}, many);
   await a.engine.connect();
   await a.engine.sync();
-  const restore = mock.method(Replica, 'restore');
+  const restore = mock.method(Replica, 'restoring');
   const writes: number[] = [];
   const commit = a.backend.commitSync;
   a.backend.commitSync = (x) => {

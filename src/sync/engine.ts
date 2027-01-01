@@ -26,10 +26,10 @@
 // now counts as another one, and the other way round. A platform that never knows a place (the web) stays at
 // null: only packets under its id that it did not make tell it, as after a backup restored once the original is gone.
 
-import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../core';
+import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncQuery, type SyncRead } from '../core';
 import { earlier as shippedBefore, seed as examples } from '../seed';
 import {
-  FORMAT, Replica, encodePacket, encodeSnapshot, isDevice, parsePacket, parseSnapshot, same, wireVersion,
+  FORMAT, Replica, decodingUtf8, encodePacket, encodeSnapshot, isDevice, parsePacket, parseSnapshot, same, wireVersion,
   type Clock, type Packet, type ShippedText, type SyncSnapshot,
 } from './merge';
 import { Jobs } from './jobs';
@@ -154,7 +154,8 @@ type Pulled = {
   looked: string[];
 };
 
-type Stored = { state: State; outbox: Array<[string, string]> };
+/** `outbox`: the keys of the packets to upload; `made`: the bytes of those this exchange made. */
+type Stored = { state: State; outbox: string[]; made: Map<string, string> };
 
 /** What the status is derived from: one storage read, nothing else. */
 type Facts = {
@@ -185,9 +186,22 @@ const SNAPSHOT = /^s\.(\d{1,15})\.([A-Za-z0-9_-]{1,64})\.json$/;
 const RECOVERY = /^r\.(\d{1,15})\.([A-Za-z0-9_-]{1,64})\.json$/;
 const packetName = (device: string, seq: number) => `p.${device}.${seq}.json`;
 const outKey = (p: Packet) => `${OUT}${p.device}.${p.seq}`;
-const outKeys = (read: SyncRead) => read.records.map(([key]) => key).filter((key) => key.startsWith(OUT));
+/** Every record key a read shows, with its value or without: a backend may return more than was asked for. */
+const keysOf = (read: SyncRead) => [...new Set([...(read.keys ?? []), ...read.records.map(([key]) => key)])];
+const outKeys = (read: SyncRead) => keysOf(read).filter((key) => key.startsWith(OUT));
+// What reads ask storage for. Most need the state, the outbox by its keys and the pending ids: work that does
+// not grow with the notebook. The pages' records are read only to rebuild the replica, and the notes only
+// where they are merged.
+const LOOK: SyncQuery = { records: [STATE], keys: [OUT + '*'], pendingNotes: false };
+const MERGE: SyncQuery = { records: [STATE], keys: [OUT + '*'] };
+const PAGES: SyncQuery = { records: [STATE, PAGE + '*'], pendingNotes: false };
+const EVERY_KEY: SyncQuery = { records: [STATE], keys: ['*'], pendingNotes: false };
 const total = (clock: Clock) => Object.values(clock).reduce((a, b) => a + b, 0);
 const ATTEMPTS = 8;
+/** Work that grows with the notebook goes in slices of this many ms, with a pause after each. */
+const SLICE = 8;
+const clock = () => globalThis.performance?.now() ?? Date.now();
+const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const MAX_BACKOFF = 10 * 60_000;
 /** Packets read per exchange: what was read is stored before the next batch. */
 const BATCH = 50;
@@ -219,14 +233,6 @@ function parseRaw(raw: unknown): unknown {
   return value !== null && typeof value === 'object' ? value : INVALID;
 }
 
-/** UTF-8 without a text decoder, which Hermes lacks. Invalid bytes read as nothing: a malformed file. */
-function text(bytes: Uint8Array): string {
-  try {
-    return decodeURIComponent(Array.from(bytes, (b) => '%' + b.toString(16).padStart(2, '0')).join(''));
-  } catch {
-    return '';
-  }
-}
 
 function readState(read: SyncRead): State | null {
   const raw = read.records.find(([key]) => key === STATE)?.[1];
@@ -252,6 +258,8 @@ const debtDue = (state: State, quiet: number) => Math.min(state.debtAt + quiet, 
 
 /** The account storage shows the notebook connected to, or null. */
 export const boundAccount = (read: SyncRead): string | null => readState(read)?.account ?? null;
+/** A read that is enough for boundAccount(): the state alone. */
+export const BINDING: SyncQuery = { records: [STATE], pendingNotes: false };
 /** The account bound, null also when the state record does not read. */
 function boundOrNull(read: SyncRead): string | null {
   try {
@@ -550,7 +558,7 @@ export class SyncEngine {
       // A file that cannot be read now is not counted; the line down, access or the cloud's pace are an answer.
       if (cloud.error && (cloud.down || stops(cloud.error))) throw cloud.error;
       const { replica } = fromCloud('preview', cloud, null);
-      const read = await this.load(signal, 'all');
+      const read = await this.load(signal, 'all', { records: [], pendingNotes: false });
       const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
       return {
         here: read.notes.filter(([, raw]) => live(parseRaw(raw))).length,
@@ -605,8 +613,9 @@ export class SyncEngine {
     let removed = true;
     await this.jobs.add(async () => {
       for (let attempt = 1; ; attempt++) {
-        const read = await this.load();
-        if (!read.records.length) break;
+        const read = await this.load(undefined, undefined, EVERY_KEY);
+        const keys = keysOf(read);
+        if (!keys.length) break;
         if (only !== undefined && ![null, only].includes(boundOrNull(read))) {
           removed = false;
           return;
@@ -614,7 +623,7 @@ export class SyncEngine {
         try {
           await this.write({
             revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(),
-            removeRecords: read.records.map(([key]) => key),
+            removeRecords: keys,
           });
           break;
         } catch (e) {
@@ -754,9 +763,9 @@ export class SyncEngine {
 
 
   /** A storage read for the running job, marked with the edits saved and the facts made old when it began. */
-  private async load(signal?: AbortSignal, ids?: readonly string[] | 'all'): Promise<SyncRead> {
+  private async load(signal?: AbortSignal, ids?: readonly string[] | 'all', query: SyncQuery = LOOK): Promise<SyncRead> {
     const mark: [number, number] = [this.edits, this.told];
-    const read = await untilAborted(this.backend.readSync(ids), signal);
+    const read = await untilAborted(this.backend.readSync(ids, query), signal);
     this.marks.set(read, mark);
     return read;
   }
@@ -911,7 +920,7 @@ export class SyncEngine {
       error = cloud.error;
       const device = newId().replace(/-/g, '');
       for (let attempt = 1; ; attempt++) {
-        const read = await this.load(signal, 'all');
+        const read = await this.load(signal, 'all', { records: [STATE], keys: ['*'] });
         this.alive(signal);
         if (readState(read)) return (this.start(), false);
         const local = new Map(read.notes.map(([id, raw]) => [id, parseRaw(raw)]));
@@ -948,7 +957,7 @@ export class SyncEngine {
             remove: [...local.keys()].filter((id) => !notes[id] && !left.has(id)),
             putRecords,
             // Left by an interrupted disconnect.
-            removeRecords: read.records.map(([key]) => key).filter((key) => !kept.has(key)),
+            removeRecords: keysOf(read).filter((key) => !kept.has(key)),
             clear: read.pending.filter((id) => !left.has(id)),
           });
         } catch (e) {
@@ -996,9 +1005,9 @@ export class SyncEngine {
     try {
       const read = await this.load(signal);
       this.observe(read);
-      const state = this.check(read);
+      let state = this.check(read);
       // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
-      if (!this.replica || this.gen !== state.gen) this.rebuild(read, state);
+      if (!this.replica || this.gen !== state.gen) state = await this.rebuild(signal);
       const pulled = await this.pull(state, this.replica!, signal);
       met = pulled.error;
       const done = await this.store(pulled, signal);
@@ -1007,7 +1016,7 @@ export class SyncEngine {
       if (done) this.behind.clear();
       // The listing went through, so the line is there: this device's own packets go up, and a read that
       // failed is reported after them. Only access and the cloud's pace stop them.
-      if (done && !stops(met)) await this.upload((stored = done).outbox, signal);
+      if (done && !stops(met)) await this.upload((stored = done), signal);
       // Nor does it hold back a debt that is due: the recovery snapshots it waits for were read, or it waits.
       if (done && met && !stops(met) && this.owes(done.state, this.now())) await this.settleDebt(signal);
       if (met) throw met;
@@ -1063,11 +1072,36 @@ export class SyncEngine {
     throw new Unbound();
   }
 
-  private rebuild(read: SyncRead, state: State) {
-    const pages = read.records.filter(([key]) => key.startsWith(PAGE)).map(([key, json]) => [key.slice(PAGE.length), JSON.parse(json)]);
-    const snapshot = { format: FORMAT, kind: 'snapshot', clock: state.clock, pages } as SyncSnapshot;
-    this.replica = Replica.restore({ device: state.device, next: (state.clock[state.device] ?? 0) + 1, snapshot, waiting: state.waiting });
+  /**
+   * The replica as storage holds it, from one read of the state and the pages' records, built a slice at a
+   * time: the only work here that grows with the notebook, once a run and after another engine committed.
+   * Returns the state it was built on.
+   */
+  private async rebuild(signal: AbortSignal): Promise<State> {
+    this.replica = null;
+    const read = await this.load(signal, [], PAGES);
+    this.alive(signal);
+    const state = this.check(read);
+    // Each record is read from JSON in its own step, and taken over as it is.
+    const pages = read.records.filter(([key]) => key.startsWith(PAGE));
+    const snapshot = { format: FORMAT, kind: 'snapshot', clock: state.clock, pages } as unknown as SyncSnapshot;
+    const saved = { device: state.device, next: (state.clock[state.device] ?? 0) + 1, snapshot, waiting: state.waiting };
+    const entry = (item: unknown) => [(item as [string, string])[0].slice(PAGE.length), JSON.parse((item as [string, string])[1])];
+    this.replica = await this.slices(Replica.restoring(saved, entry), signal);
     this.gen = state.gen;
+    return state;
+  }
+
+  /** Takes the steps a slice of a few milliseconds at a time, letting the app run between slices. */
+  private async slices<T>(steps: Generator<unknown, T>, signal: AbortSignal): Promise<T> {
+    for (let until = clock() + SLICE; ;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+      if (clock() < until) continue;
+      await pause();
+      this.alive(signal);
+      until = clock() + SLICE;
+    }
   }
 
   // The state after the replica took in a pull: names applied or waiting leave `files`; a full listing
@@ -1118,7 +1152,8 @@ export class SyncEngine {
     }
     this.alive(signal);
     if (bytes.length && bytes[0] !== 0x7b) throw new UpdateNeeded();
-    return text(bytes);
+    // Invalid bytes read as nothing: a malformed file.
+    return (await this.slices(decodingUtf8(bytes), signal)) ?? '';
   }
 
   /**
@@ -1349,16 +1384,19 @@ export class SyncEngine {
   }
 
   // Stores pending local edits as a packet, then the pulled packets, in one transaction. A local write in
-  // between makes it stale: the replica is rebuilt from the records just read and the attempt repeats.
+  // between makes it stale: the replica goes back to what it was before the attempt, as storage still holds
+  // it, and the attempt repeats.
   private async store(pulled: Pulled, signal: AbortSignal): Promise<Stored | null> {
     for (let attempt = 1; ; attempt++) {
-      const read = await this.load(signal);
+      const read = await this.load(signal, [], MERGE);
       this.alive(signal);
       const state = this.check(read);
       // Pulled under a state that is gone (another connection, or another engine committed): it ends the
       // exchange, or its names, cursor and listing would replace newer ones. The next starts now.
       if (state.device !== pulled.device || this.gen !== state.gen || !this.replica) return null;
-      let replica = this.replica;
+      const before = this.replica;
+      const undo = before.checkpoint();
+      let replica = before;
       // Another place: a copy, which goes on under a new id before it makes anything. Packets under this id,
       // listed or named as a base, that it did not make (a restored backup): its numbers are taken, so it goes
       // on under a new id too. One a deletion hid is checked with cleanup, later.
@@ -1396,8 +1434,8 @@ export class SyncEngine {
       }
       for (const { packet: p } of results) if (p) putRecords.push([outKey(p), encodePacket(p)]);
       // Only a confirmed upload counts as arrived.
-      const stored = read.records.filter(([key]) => key.startsWith(OUT));
-      const arrived = stored.filter(([key]) => this.sent.has(key)).map(([key]) => key);
+      const stored = outKeys(read);
+      const arrived = stored.filter((key) => this.sent.has(key));
       const gen = newId();
       // A loss: all this device holds, applied and waiting, is owed until the live recovery snapshots cover it.
       const holds = joined(replica.applied(), ...replica.waiting().map((p) => ({ [p.device]: p.seq })));
@@ -1411,8 +1449,9 @@ export class SyncEngine {
       const clear = read.pending.filter((id) => !rejected.has(id));
       const quiet = !clear.length && !putRecords.length && !put.length && !remove.length && !arrived.length &&
         same({ ...next, gen: '' }, { ...state, gen: '' });
-      const outbox = [...stored.filter(([key]) => !arrived.includes(key)), ...putRecords.filter(([key]) => key.startsWith(OUT))];
-      if (quiet) return { state, outbox };
+      const made = new Map(putRecords.filter(([key]) => key.startsWith(OUT)));
+      const outbox = [...stored.filter((key) => !arrived.includes(key)), ...made.keys()];
+      if (quiet) return (undo.keep(), { state, outbox, made });
       this.alive(signal);
       try {
         await this.write({
@@ -1421,30 +1460,42 @@ export class SyncEngine {
           clear,
         });
       } catch (e) {
-        // Whether or not it was applied, the next read tells; the replica must match storage again, also
-        // when the job was stopped meanwhile.
-        this.rebuild(read, state);
+        // Whether or not it was applied, the next read tells; the replica must match storage as read again,
+        // also when the job was stopped meanwhile. If the commit was applied after all, the state's revision
+        // shows it, and the next exchange rebuilds.
+        this.replica = before;
+        undo.undo();
         this.alive(signal);
         if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
         throw e;
       }
+      undo.keep();
       // Stopped while the commit ran: nothing more; the next exchange rebuilds from storage.
       this.alive(signal);
       this.gen = gen;
       for (const key of arrived) this.sent.delete(key);
-      return { state: next, outbox };
+      return { state: next, outbox, made };
     }
   }
 
   /**
    * Uploads stored packets, each after those it is made on (the ids a device had before included), so that
-   * none goes up that readers would keep waiting with. After a disconnect in another tab the short queue still
-   * finishes: harmless files.
+   * none goes up that readers would keep waiting with. Those made just now come from memory, the others as
+   * storage holds them: a packet never changes once stored, and one gone meanwhile was uploaded by another
+   * engine, or disconnected.
    */
-  private async upload(outbox: Array<[string, string]>, signal: AbortSignal) {
-    for (const { key, bytes, device, seq } of inOrder(outbox)) {
+  private async upload({ outbox, made }: Stored, signal: AbortSignal) {
+    const unsent = outbox.filter((key) => !this.sent.has(key));
+    const left = unsent.filter((key) => !made.has(key));
+    const stored = new Map(left.length ? (await this.load(signal, [], { records: left, pendingNotes: false })).records : []);
+    this.alive(signal);
+    const packets = unsent.flatMap((key): Array<[string, string]> => {
+      const found = made.get(key) ?? stored.get(key);
+      return found === undefined ? [] : [[key, found]];
+    });
+    for (const { key, bytes: data, device, seq } of inOrder(packets)) {
       if (this.sent.has(key)) continue;
-      await this.cloud.create(packetName(device, seq), new TextEncoder().encode(bytes), signal);
+      await this.cloud.create(packetName(device, seq), new TextEncoder().encode(data), signal);
       this.alive(signal);
       this.sent.add(key);
     }
