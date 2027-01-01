@@ -1,8 +1,8 @@
 // Native storage (iOS, Android): expo-sqlite. Metro picks this file over storage.ts on native.
 import * as SQLite from 'expo-sqlite';
 import {
-  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
-  type Written,
+  StaleWrite, changesNotes, listeners, notesChange, syncToken, touched, type Loaded, type LoadedNotes, type NotesChange,
+  type SyncBackend, type SyncRead, type WriteBatch, type Written,
 } from './backend';
 
 const DB_FILE = 'listy.db';
@@ -73,7 +73,7 @@ async function version(d: Transaction): Promise<number> {
 }
 
 // Per file, so a commit through any backend on a database reaches every store on it.
-const watching = new Map<string, ReturnType<typeof listeners>>();
+const watching = new Map<string, ReturnType<typeof listeners<[NotesChange?]>>>();
 
 // expo-sqlite runs each transaction on a new connection with a deferred BEGIN: two at once fail
 // with "database is locked" instead of waiting, and a revision read can go stale before the write.
@@ -87,7 +87,7 @@ function transaction(file: string, d: SQLite.SQLiteDatabase, task: (tx: Transact
 
 export function sqliteBackend(file: string = DB_FILE): SyncBackend {
   let db: Promise<SQLite.SQLiteDatabase> | null = null;
-  const watchers = watching.get(file) ?? watching.set(file, listeners()).get(file)!;
+  const watchers = watching.get(file) ?? watching.set(file, listeners<[NotesChange?]>()).get(file)!;
   // One app process, no other tabs: only this backend's own saves.
   const written = listeners<[Written]>();
 
@@ -141,6 +141,17 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
         }
       });
       return data;
+    },
+
+    async loadNotes(ids): Promise<LoadedNotes> {
+      const d = await open();
+      const read: LoadedNotes = { revision: '', notes: [] };
+      await transaction(file, d, async (tx) => {
+        read.revision = await meta(tx, REVISION_KEY);
+        const rows = await tx.getAllAsync<Row>('SELECT id, data FROM notes WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(ids));
+        read.notes = rows.map((r) => [r.id, r.data]);
+      });
+      return read;
     },
 
     async write(batch: WriteBatch): Promise<void> {
@@ -201,7 +212,7 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
         const revisions = changesNotes(commit) ? [SYNC_REVISION_KEY, REVISION_KEY] : [SYNC_REVISION_KEY];
         await each(tx, 'INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', revisions.map((key) => [key, commit.nextRevision]));
       });
-      if (changesNotes(commit)) watchers.notify();
+      if (changesNotes(commit)) watchers.notify(notesChange(commit));
     },
 
     watch: watchers.add,
