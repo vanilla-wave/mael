@@ -32,9 +32,14 @@ const MAX_BODY = 64 * 1024 * 1024;
 // segments, so no encoded slash or dot reaches Google either.
 const DRIVE_HOST = 'www.googleapis.com';
 const DRIVE_PATH = /^\/(upload\/)?drive\/v3(\/[A-Za-z0-9_-]+)+$/;
-const METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE']);
-const REQUEST_HEADERS = new Set(['content-type']);
+const METHODS = new Set(['GET', 'POST', 'PATCH', 'DELETE', 'PUT']);
+const REQUEST_HEADERS = new Set(['content-type', 'x-upload-content-length']);
 const ANSWER_HEADERS = ['content-type', 'retry-after'];
+// A resumable upload: the start answers with the session address in Location, and the bytes go
+// there with PUT. Nothing else gets either.
+// https://developers.google.com/workspace/drive/api/guides/manage-uploads#resumable
+const SESSION_PATH = '/upload/drive/v3/files';
+const resumable = (url) => url.pathname === SESSION_PATH && url.searchParams.get('uploadType') === 'resumable';
 
 /**
  * A failure that crosses IPC as plain data. `kind` is a CloudError kind, or 'abort'.
@@ -110,6 +115,7 @@ function driveRequest(request) {
     throw notAllowed();
   }
   if (typeof method !== 'string' || !METHODS.has(method)) throw notAllowed();
+  if (method === 'PUT' && !(resumable(url) && url.searchParams.get('upload_id'))) throw notAllowed();
   if (!Array.isArray(headers)) throw notAllowed();
   const sent = {};
   for (const pair of headers) {
@@ -128,7 +134,8 @@ function driveRequest(request) {
   if (payload !== undefined && (method === 'GET' || method === 'DELETE')) throw notAllowed();
   if (payload !== undefined && Buffer.byteLength(payload) > MAX_BODY) throw notAllowed();
   // The parsed URL is what was checked, so it is what gets sent.
-  return { url: url.origin + url.pathname + url.search, method, headers: sent, body: payload };
+  const start = method === 'POST' && resumable(url) && !url.searchParams.has('upload_id');
+  return { url: url.origin + url.pathname + url.search, method, headers: sent, body: payload, start };
 }
 
 /** Reads an answer up to MAX_BODY bytes. */
@@ -590,7 +597,8 @@ function googleAuth(options) {
         continue;
       }
       const headers = [];
-      for (const name of ANSWER_HEADERS) {
+      const names = checked.start && response.ok ? [...ANSWER_HEADERS, 'location'] : ANSWER_HEADERS;
+      for (const name of names) {
         const value = response.headers.get(name);
         if (value !== null) headers.push([name, value]);
       }

@@ -510,6 +510,44 @@ test('only Drive v3 on www.googleapis.com is reachable, checked before any netwo
     assert.equal(app.calls.length, before + allowed.length);
   }));
 
+test('a file above 5 MB goes through the bridge in a resumable session, and a 401 on the bytes is renewed once', () =>
+  withApp(async (app) => {
+    await app.signIn.signIn();
+    const provider = googleDriveProvider({ fetch: app.signIn.fetch });
+    const data = new Uint8Array(5_000_001).map((_, i) => i * 7);
+    const file = await provider.create('snapshot', data);
+    assert.ok(Buffer.from(await provider.read(file.id)).equals(Buffer.from(data)));
+    const puts = () => app.calls.filter((c) => c.url.includes('upload_id=')).length;
+    assert.equal(puts(), 1);
+    // Google revokes the token once the session has started: the main process renews and sends again.
+    app.drive.after((r) => r.query.get('uploadType') === 'resumable' && r.method === 'POST', () => (app.drive.token = 'revoked-by-google'));
+    await provider.create('snapshot', data);
+    assert.equal(puts(), 3);
+    assert.equal(app.oauth.refreshes(), 1);
+    assert.equal(app.drive.tagged('sync-file').length, 2);
+  }));
+
+test('PUT goes only to an upload session, and Location comes back only from its start', () =>
+  withApp(async (app) => {
+    await app.signIn.signIn();
+    const before = app.calls.length;
+    const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
+    for (const url of [`${DRIVE}/files?uploadType=resumable&upload_id=x`, `${UPLOAD}?uploadType=resumable`, `${UPLOAD}?uploadType=multipart&upload_id=x`, `${UPLOAD}/abc?uploadType=resumable&upload_id=x`]) {
+      await assert.rejects(app.signIn.fetch(url, { method: 'PUT', body: 'x' }), isKind('other'), url);
+    }
+    assert.equal(app.calls.length, before, 'nothing was sent');
+    const at = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=abc';
+    app.drive.fail(() => true, { status: 200, headers: { Location: at } });
+    const started = await app.signIn.fetch(`${UPLOAD}?uploadType=resumable`, { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json', 'X-Upload-Content-Length': '9' } });
+    assert.equal(started.headers.get('location'), at);
+    assert.equal(app.calls.at(-1)!.headers.get('x-upload-content-length'), '9');
+    for (const [url, method] of [[`${UPLOAD}?uploadType=multipart`, 'POST'], [`${DRIVE}/files`, 'GET'], [at, 'PUT']]) {
+      app.drive.fail(() => true, { status: 200, headers: { Location: at } });
+      const answer = await app.signIn.fetch(url, { method, body: method === 'GET' ? undefined : 'x' });
+      assert.equal(answer.headers.get('location'), null, url);
+    }
+  }));
+
 test('a redirect from Drive is handed back, not followed with the token', () =>
   withApp(async (app) => {
     await app.signIn.signIn();
