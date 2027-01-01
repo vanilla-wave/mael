@@ -45,8 +45,15 @@ function fileOf(url: string): string | null {
 
 export function requestLimits(clock: LimitClock, limits: RequestLimits = DEFAULT_LIMITS) {
   const reading = new Set<{ file: string; begun: number; spared: boolean; cut(): void }>();
-  /** Files whose last read cut() ended: their next read runs to its limit. The latest hundred. */
+  /**
+   * Files whose last read cut() ended, or took longer than `cutAfter` and arrived: their next read runs to
+   * its limit. The latest hundred.
+   */
   const spared = new Set<string>();
+  const spare = (file: string) => {
+    spared.add(file);
+    if (spared.size > 100) spared.delete(spared.values().next().value!);
+  };
 
   return {
     /**
@@ -73,8 +80,7 @@ export function requestLimits(clock: LimitClock, limits: RequestLimits = DEFAULT
         // Spared once: the read after it may be cut again.
         spared: spared.delete(file),
         cut: () => {
-          spared.add(file);
-          if (spared.size > 100) spared.delete(spared.values().next().value!);
+          spare(file);
           expire();
         },
       };
@@ -84,6 +90,8 @@ export function requestLimits(clock: LimitClock, limits: RequestLimits = DEFAULT
         const response = await untilAborted(fetch(url, { ...init, signal: controller.signal }), controller.signal);
         const body = NO_BODY.has(response.status) ? null
           : await untilAborted<ArrayBuffer | string>(file === null ? response.text() : response.arrayBuffer(), controller.signal);
+        // A long file stays long: a preview that reads it again is not cut there.
+        if (entry && response.ok && clock.now() - entry.begun > limits.cutAfter) spare(entry.file);
         return new Response(body, { status: response.status, headers: response.headers });
       } catch (e) {
         if (late && !outer?.aborted) throw new CloudError('offline', 'Google Drive did not answer in time');

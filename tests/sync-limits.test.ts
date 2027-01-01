@@ -124,12 +124,20 @@ test('a wake every minute during a 30 minute download ends it once, and the next
   }
   assert.equal(cuts, 1);
   assert.equal(second(), 'ok');
-  // Spared once only: a read after it may be ended again.
-  const third = watch(limits.send(FILE, {}, answering(null)));
+  // It arrived after more than the plain wait: still spared the next time. After a quick read it may be
+  // ended again.
+  const third = watch(limits.send(FILE, {}, answering(MINUTE)));
+  await advance(MINUTE);
+  assert.equal(third(), 'ok');
+  assert.equal(limits.cut(), 0);
+  const fourth = watch(limits.send(FILE, {}, answering(MINUTE)));
+  await advance(MINUTE);
+  assert.equal(fourth(), 'ok');
+  const fifth = watch(limits.send(FILE, {}, answering(null)));
   await advance(6 * MINUTE);
   assert.equal(limits.cut(), 1);
   await advance(0);
-  assert.equal(third(), 'offline');
+  assert.equal(fifth(), 'offline');
 });
 
 test('a clock set back neither ends a read early nor lets it run past its limit', async () => {
@@ -153,4 +161,22 @@ test('the caller aborting is an AbortError, not offline', async () => {
   controller.abort();
   await advance(0);
   assert.equal(read(), 'AbortError');
+});
+
+test('a file whose read took longer than the plain wait is spared the next time it is read', async () => {
+  const { clock, advance, answering } = fakeClock();
+  const limits = requestLimits(clock, LIMITS);
+  // A preview reads a 10 minute file, with no wake: it arrives.
+  const first = watch(limits.send(FILE, {}, answering(10 * MINUTE)));
+  await advance(10 * MINUTE);
+  assert.equal(first(), 'ok');
+  // The connect reads it again; wakes every minute leave it be.
+  const again = watch(limits.send(FILE, {}, answering(10 * MINUTE)));
+  let cuts = 0;
+  for (let m = 0; m < 10; m++) {
+    await advance(MINUTE);
+    cuts += limits.cut();
+  }
+  assert.equal(cuts, 0);
+  assert.equal(again(), 'ok');
 });
