@@ -4330,8 +4330,14 @@ test('the folder deleted in ten parts while people edit: a few recovery snapshot
   const c = cloud();
   const devices = await Promise.all(['a', 'b', 'c'].map((n) => device(c, { quiet: 60_000 }, { [n]: plain(n) })));
   for (const d of devices) await d.engine.connect();
+  // Enough files that each of the ten parts removes some.
+  for (let i = 0; i < 7; i++) {
+    await edit(devices[i % 3], (s) => s.update(['a', 'b', 'c'][i % 3], { title: 'vor ' + i }));
+    await devices[i % 3].engine.sync();
+  }
   await settle(c, devices);
   const files = await c.files();
+  assert.ok(files.length >= 10);
   const part = Math.ceil(files.length / 10);
   for (let i = 0; i < 10; i++) {
     for (const f of files.slice(i * part, (i + 1) * part)) await c.inner.remove(f.id);
@@ -5227,4 +5233,108 @@ test('a recovery snapshot that went while an expired cursor was replaced, the li
   await hours(a, 2);
   assert.equal(await snapshotsIn(c), 1);
   assert.deepEqual(namesOf(await newcomer(c)), ['a']);
+});
+
+// ---- Round 6 of review ----
+
+test('a file that times out once is retried after two persistent timeouts', async () => {
+  const c = cloud(), d = await newcomer(c);
+  for (const id of ['A','B']) await putPacket(c,made(Replica.create(id),id));
+  const f = await putPacket(c,made(Replica.create('C'),'C'));
+  const read = c.provider.read;
+  let tries = 0;
+  c.provider.read = async (id,s) => {
+    if(id === f.id && ++tries > 1) return read(id,s);
+    throw new CloudError('offline','Timeout');
+  };
+  await hours(d,20);
+  assert.deepEqual(namesOf(d),['C']);
+});
+
+test('two timeouts cannot hide the snapshot that fills both gaps', async () => {
+  const c = cloud(), d = await newcomer(c), x = Replica.create('X');
+  await hours(d,2);
+  const a = await putPacket(c,made(x,'x1'));
+  const b = await putPacket(c,made(x,'x2'));
+  const snap = await putSnapshot(c,x,'s');
+  await putPacket(c,made(x,'x3'));
+  const read = c.provider.read;
+  let tries = 0;
+  c.provider.read = async (id,s) => {
+    if(id === a.id || id === b.id) throw new CloudError('offline','Timeout');
+    if(id === snap.id) tries++;
+    return read(id,s);
+  };
+  await hours(d,20);
+  assert.deepEqual(namesOf(d),['x1','x2','x3']);
+});
+
+test('a stale packet after the batch limit cannot pay for a snapshot', async () => {
+  const {c,inner,ghosts} = lagCloud(), d = await device(c,{quiet:60_000},{});
+  await d.engine.connect();
+  await hours(d,2);
+  const z = Replica.create('Z'), a = Replica.create('A');
+  for(let i=1;i<=50;i++) await putPacket(c,made(z,'z'+i));
+  const ghost = await putPacket(c,made(z,'z51'));
+  await putSnapshot(c,z,'s');
+  const a1 = made(a,'a1');
+  await inner.remove((await putPacket(c,a1)).id);
+  await inner.remove(ghost.id);
+  await d.engine.sync();
+  clock.now+=61000;
+  await d.engine.sync();
+  await putPacket(c,made(a,'a2'));
+  await d.engine.sync();
+  const f=Replica.create('F');
+  for(let i=1;i<=50;i++) await putPacket(c,made(f,'f'+i));
+  ghosts.push(ghost);
+  clock.now+=6000;
+  await d.engine.sync();
+  ghosts.length=0;
+  const r=Replica.create('R');
+  r.receive([a1]); await putSnapshot(c,r);
+  for(let i=51;i<=52;i++) await putPacket(c,made(f,'f'+i));
+  await putSnapshot(c,f,'s');
+  await hours(d,8);
+  const fresh = await newcomer(c);
+  await hours(fresh,8);
+  await hours(d,8);
+  assert.equal(!!noteOf(fresh,'z51'),!!noteOf(d,'z51'));
+});
+
+test('a brief refusal reading a join snapshot does not leave a synced device missing a note', async () => {
+  const c = cloud(), owner = await device(c,{snapshotEvery:1},{x:plain('x')});
+  await owner.engine.connect();
+  owner.engine.stop();
+  await lose(c,f=>f.name.startsWith('p.'));
+  const read=c.provider.read;
+  let tries=0;
+  c.provider.read=async (id,s)=>{
+    ++tries;
+    throw new CloudError('other','Refused');
+  };
+  const d=await newcomer(c);
+  clock.now+=6000;
+  await d.engine.sync();
+  const first=tries;
+  c.provider.read=async (id,s)=>{ ++tries; return read(id,s); };
+  await hours(d,100);
+  assert.deepEqual(namesOf(d),['x']);
+});
+
+test('a retry that produces a readable copy after two unreadable ones', async () => {
+  const c=cloud(), d=await newcomer(c);
+  const p=made(Replica.create('X'),'x');
+  const a=await putPacket(c,p), b=await putPacket(c,p);
+  const read=c.provider.read;
+  let attempts=0;
+  c.provider.read=async(id,s)=>{
+    if(id===a.id || id===b.id) throw new CloudError('offline','Timeout');
+    attempts++;
+    return read(id,s);
+  };
+  await d.engine.sync();
+  await putPacket(c,p);
+  await hours(d,20);
+  assert.deepEqual(namesOf(d),['x']);
 });
