@@ -1323,6 +1323,8 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   if (left) {
     say(0, 'close');
     await tabs[0].sync.preview().catch(() => {});
+    // That operation settles what the reload left: the rule applies again.
+    left = false;
   }
   // What wake() settles runs on its own: the rule has to hold once it is done, within 2 s; if not, what breaks it is recorded.
   await until('the sign-ins follow the binding at the end', async () => !(await violations()).length, 2000).catch(() => rule('at the end'));

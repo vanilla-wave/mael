@@ -398,6 +398,7 @@ test('an aborted folder lookup does not hold up the next create', () =>
     const ended = settled(first);
     await until('the lookup reaches Drive', () => reached, { gone: () => ended() && 'the create ended first' });
     controller.abort();
+    await until('the first create ends on the abort', ended, 2000);
     await assert.rejects(first, (e) => e instanceof Error && e.name === 'AbortError');
     const second = p.create('b', bytes('2'));
     await until('the next create ends, not held up by the stalled lookup', settled(second), 2000);

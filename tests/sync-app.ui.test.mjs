@@ -253,10 +253,7 @@ test('connect from the settings with a count, an edit reaches the second profile
 
   await rename(a.page, 'Путешествия', 'Путешествия и маршруты');
   const sent = () => [...drive.files.values()].some((f) => f.name.startsWith('p.') && Buffer.from(f.data).toString().includes('Путешествия и маршруты'));
-  for (let i = 0; !sent(); i++) {
-    assert.ok(i < 300, 'the edit reached the cloud');
-    await a.page.waitForTimeout(50);
-  }
+  await holds('the edit reaches the cloud', sent, 15000);
   await until(a.page, 'synced');
 
   const b = await profile(t);
@@ -386,6 +383,32 @@ test('cancel at every step leaves nothing connected; after "Подключить
   await openSettings(page);
   await button(page, 'Отключить').waitFor();
   assert.equal(await button(page, 'Отмена').count(), 0, 'after "Подключить" the way back is "Отключить"');
+});
+
+test('confirmed on a low window with the offer scrolled to its end, the connected card\'s heading takes the focus in sight', async (t) => {
+  // A cloud with pages: the offer says more, and its end lies further down.
+  freshCloud();
+  await connect((await profile(t)).page);
+  const { page } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await page.setViewportSize({ width: 568, height: 320 });
+  await atRest(page, 'Подключить');
+  await settings(page).evaluate((root) => { for (const el of [root, ...root.querySelectorAll('*')]) el.scrollTop = el.scrollHeight; });
+  await button(page, 'Подключить').click();
+  await holds('the connected card\'s heading has the focus', () => page.evaluate(() =>
+    document.activeElement?.getAttribute('role') === 'heading' && /^Google Drive/.test(document.activeElement.textContent ?? '')));
+  // Within the part of the settings that scrolls, not hidden above or below it.
+  const out = await page.evaluate(() => {
+    const at = document.activeElement;
+    const { top, bottom } = at.getBoundingClientRect();
+    let view = { top: 0, bottom: innerHeight };
+    for (let el = at.parentElement; el; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY !== 'visible') { view = el.getBoundingClientRect(); break; }
+    }
+    return top >= view.top && bottom <= view.bottom ? null : { heading: [top, bottom], view: [view.top, view.bottom] };
+  });
+  assert.equal(out, null, JSON.stringify(out));
 });
 
 test('every status has its words and its next step, and the sign shows only when the person must act', async (t) => {
