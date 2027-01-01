@@ -1128,7 +1128,12 @@ test('a full read whose journal replay fails leaves what the tab remembers as it
   t.after(() => void (IDBObjectStore.prototype.get = get));
   await commit(inner, { put: [['b', json(page('b', null, 1, 'Первый'))]] });
   await until(() => store.storageState() === 'recovery');
-  assert.ok(localStorage.getItem(readable), 'the journal is kept');
+  const kept = localStorage.getItem(readable)!;
+  assert.ok(kept, 'the journal is kept');
+  // What the tab remembers is as before the failed read: the unreadable one is still unknown to it.
+  localStorage.removeItem(readable);
+  assert.equal((await inner.loadNotes([])).stale, true);
+  localStorage.setItem(readable, kept);
   await commit(inner, { put: [['b', json(page('b', null, 1, 'Второй'))]] });
   await until(() => store.storageState() === 'ready' && store.getSnapshot().notes.b.title === 'Второй');
   assert.equal(store.getSnapshot().notes.a.title, 'Черновик');

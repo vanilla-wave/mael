@@ -432,7 +432,8 @@ test('typing in a live page of a stored loop with a trashed one keeps the tree i
   const loop = (id: string, parentId: string, deletedAt: number | null) => ({ ...page(id, parentId, 0), deletedAt });
   const inner = memoryBackend({
     initialized: true,
-    notes: [loop('t', 'b', 5), loop('b', 't', null), page('x', null, 1)].map((n) => [n.id, json(n)] as [string, string]),
+    // The loop breaks at the smaller id, the trashed page: the typed page's link is the one rewritten.
+    notes: [loop('a', 'b', 5), loop('b', 'a', null), page('x', null, 1)].map((n) => [n.id, json(n)] as [string, string]),
   });
   const store = await openStoreWith({ notes: {}, selectedId: null, expanded: [] }, inner, options);
   store.update('b', { title: 'Набрано' });
