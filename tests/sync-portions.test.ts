@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type SyncCommit } from '../src/core';
 import { SyncEngine, boundAccount } from '../src/sync/engine';
 import { parsePacket, type Packet } from '../src/sync/merge';
-import { memoryProvider, type CloudProvider } from '../src/sync/provider';
+import { CloudError, memoryProvider, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
 
 const base = seedNotes(1).weekly;
@@ -662,4 +662,89 @@ test('a commit that fails between portions leaves the notebook connected: connec
   assert.notEqual(y.engine.status().state, 'synced');
   await settle(provider, [y]);
   assert.equal((await packets(provider)).length, 3);
+});
+
+test('a backup restored while its original was joining, whose reads fail at first, goes on under a new id: no edit lost', async () => {
+  const provider = memoryProvider();
+  const pages = [note('a', 'Original'), note('b', 'B')];
+  const x = device(provider, pages, 1);
+  const y = device(provider, pages, 1);
+  const commit = x.backend.commitSync;
+  let commits = 0;
+  x.backend.commitSync = async (c: SyncCommit) => {
+    await commit(c);
+    // The backup: storage as it is right after the binding.
+    if (++commits === 1) Object.assign(y.backend.data, structuredClone(x.backend.data));
+  };
+  await x.engine.connect();
+  x.engine.stop();
+  await write(y, [note('a', 'Edited after restore')]);
+  const read = provider.read;
+  let misses = 0;
+  provider.read = async (id, signal) => {
+    if (++misses <= 2) throw new CloudError('offline', 'Offline');
+    return read(id, signal);
+  };
+  y.engine.start();
+  await y.engine.sync();
+  provider.read = read;
+  const z = device(provider, []);
+  await z.engine.connect();
+  await settle(provider, [y, z]);
+  for (const d of [y, z]) assert.deepEqual(Object.values(shown(d)).map((n) => n.title).sort(), ['B', 'Edited after restore', 'Original']);
+  const names = (await packets(provider)).map((p) => p.device + '.' + p.seq);
+  assert.equal(new Set(names).size, names.length, 'no packet number used twice');
+});
+
+test('a join cut after its first portion reads the snapshot it listed, though the listing after the restart leaves it out', async () => {
+  const provider = memoryProvider();
+  const x = device(provider, [note('a', 'Only in the snapshot')], 1, 1);
+  await x.engine.connect();
+  x.engine.stop();
+  for (const f of (await provider.changes(null)).files) if (f.name.startsWith('p.')) await provider.remove(f.id);
+  const y = device(provider, [note('t', 'T'), note('u', 'U')], 1);
+  const commit = y.backend.commitSync;
+  let commits = 0;
+  y.backend.commitSync = async (c: SyncCommit) => {
+    await commit(c);
+    if (++commits === 2) y.engine.stop();
+  };
+  const changes = provider.changes;
+  let lists = 0;
+  // A listing may lag: the second one does not show the snapshot.
+  provider.changes = async (cursor, signal) => {
+    const page = await changes(cursor, signal);
+    return cursor === null && ++lists === 2 ? { ...page, files: page.files.filter((f) => !f.name.startsWith('s.')) } : page;
+  };
+  await y.engine.connect();
+  y.backend.commitSync = commit;
+  y.engine = y.make();
+  y.engine.start();
+  await settle(provider, [y]);
+  provider.changes = changes;
+  assert.deepEqual(Object.keys(shown(y)).sort(), ['a', 't', 'u']);
+});
+
+test('an upload stops when another tab connects another account while storage is read before a packet', async () => {
+  const provider = memoryProvider();
+  const other = memoryProvider();
+  const x = device(provider, Array.from({ length: 6 }, (_, i) => note('n' + i, 'N' + i)), 1);
+  const tab = new SyncEngine({ backend: x.backend, provider: other, account: 'google:2', locks: null, quiet: 0, setTimer: () => ({}), clearTimer: () => {} });
+  const readSync = x.backend.readSync;
+  let switched = false;
+  x.backend.readSync = async (ids, query) => {
+    const read = await readSync(ids, query);
+    // The read has its answer; before it arrives, the other tab connects another account and says so.
+    if (!switched && query?.records?.includes('state') && (await cloudOf(provider).names()).length === 0 && query.pendingNotes === false && !query.keys) {
+      switched = true;
+      await tab.disconnect();
+      await tab.connect();
+      x.engine.start();
+    }
+    return read;
+  };
+  await x.engine.connect();
+  x.backend.readSync = readSync;
+  assert.ok(switched);
+  assert.deepEqual(await cloudOf(provider).names(), [], 'nothing went to the old account');
 });

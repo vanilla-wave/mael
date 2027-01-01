@@ -985,12 +985,14 @@ export class SyncEngine {
         const read = await this.load(signal, [], { records: [STATE], keys: ['*'], pendingNotes: false });
         this.alive(signal);
         if (readState(read)) return (this.start(), false);
-        // The binding first, with nothing received and every page here still to package as this device's own.
+        // The binding first, with nothing received and every page here still to package as this device's own,
+        // and the cursor of the listing with every file it showed, the snapshot joining read included: a join
+        // cut before its last portion goes on from the feed after that cursor, which is complete, and reads them.
         const gen = newId();
         const state: State = {
-          account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: null, files: {}, snapshot: 0,
+          account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: cloud.cursor, files: cloud.listed, snapshot: cloud.total,
           rejected: [], suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
-          debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: 0, looked: [], own: true,
+          debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: this.now() + HOUR, looked: [], own: true,
         };
         try {
           await this.write({
@@ -1064,9 +1066,7 @@ export class SyncEngine {
       let state = this.check(read);
       // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
       if (!this.replica || this.gen !== state.gen) state = await this.rebuild(signal);
-      // Own pages still being packaged: joining goes on, and receives what the cloud holds as joining does,
-      // everything listed in one commit, the newest snapshot included.
-      const pulled = state.own ? await this.fetchCloud(signal).then((cloud) => ({ ...this.joined(state.device, cloud), error: cloud.error })) : await this.pull(state, this.replica!, signal);
+      const pulled = await this.pull(state, this.replica!, signal);
       met = pulled.error;
       const done = await this.store(pulled, signal, read.pending, !!state.own);
       // Storage moved: the old picture goes, but an error met on the way still counts.
@@ -1286,7 +1286,7 @@ export class SyncEngine {
   }
 
   /** The newest snapshot listed that reads, if any. A broken one is skipped: if it leaves something missing, the hole says so. */
-  private async newestSnapshot(listed: Array<[number, CloudFile]>, signal: AbortSignal, fail: Fail, failed: CloudFile[]) {
+  private async newestSnapshot(listed: Array<[number, CloudFile]>, signal: AbortSignal, fail: Fail, failed: CloudFile[], found: CloudFile[] = []) {
     // Names newer than the one taken in that no copy of gave: what they held may be missing from the count.
     const unread = new Set<string>();
     for (const [, f] of [...listed].sort(([a], [b]) => b - a)) {
@@ -1297,6 +1297,7 @@ export class SyncEngine {
       if (fail.stop || fail.down) break;
       // One copy read: the others of its name are not needed.
       if (isSnapshot(read)) {
+        found.push(f);
         unread.delete(f.name);
         fail.unread = unread.size > 0;
         return failed.splice(0, failed.length, ...failed.filter((g) => g.name !== f.name)), read;
@@ -1392,12 +1393,18 @@ export class SyncEngine {
       }
     }
     const fail: Fail = {};
+    // A join cut before its last portion: everything it listed, and what came since, in one commit.
+    const limit = state.own ? Infinity : BATCH;
+    if (state.own) for (const name of Object.keys(files)) {
+      const p = PACKET.exec(name);
+      if (p) listed[p[1]] = Math.max(listed[p[1]] ?? 0, Number(p[2]));
+    }
     const got: Got = { packets: new Map(), recs, takes: [], based: [] };
     dominated(recs);
     const skip = new Set(replica.waiting().map((p) => p.device + '.' + p.seq));
     // What timed out before is read after a gap search: a snapshot may give it at once.
     const lateBefore = new Set(Object.keys(files).filter((name) => files[name].late));
-    await this.readFiles(files, skip, clock, BATCH, signal, fail, got, listing ? (name) => !lateBefore.has(name) : undefined);
+    await this.readFiles(files, skip, clock, limit, signal, fail, got, listing ? (name) => !lateBefore.has(name) : undefined);
     const { takes, based } = got;
     // A hole that stays after a full listing: the listed snapshots, newest first, while one stays; each that
     // holds more is taken in. Each is read once while the gap stays (the state keeps it, stored with what it
@@ -1430,7 +1437,7 @@ export class SyncEngine {
       if (isSnapshot(read) && !covers(known(), read.clock)) take(read);
     }
     const taken = based.length;
-    if (listing) await this.readFiles(files, skip, clock, BATCH, signal, fail, got, (name) => lateBefore.has(name));
+    if (listing) await this.readFiles(files, skip, clock, limit, signal, fail, got, (name) => lateBefore.has(name));
     for (const read of based.slice(taken)) if (!covers(known(), read.clock)) take(read);
     // Something was removed, or the cursor expired: which file it was is never asked. The check of a listing
     // without an old cursor stands on its own date; one further away is a wrong clock.
@@ -1626,16 +1633,18 @@ export class SyncEngine {
     const one = new Set(unsent.map(deviceOf)).size < 2;
     const order = one ? inOrder(unsent.map((key) => [key, ''])).map((p) => p.key) : null;
     const stored = new Map<string, string>();
-    /** Announcements heard when storage was last read here: another tab may have moved it since. */
-    let heard = this.told;
     /** Reads `keys` among the stored packets; false when storage holds another connection or engine now. */
     const fetch = async (keys: string[]) => {
-      heard = this.told;
       const left = keys.filter((key) => !made.has(key) && !stored.has(key));
-      const read = await this.load(signal, [], { records: [STATE, ...left], pendingNotes: false });
-      this.alive(signal);
-      for (const [key, bytes] of read.records) if (key !== STATE) stored.set(key, bytes);
-      const state = readState(read);
+      let read;
+      // An announcement while the read ran: what it shows may be older than that, so it is read again.
+      for (let told = -1; told !== this.told; ) {
+        told = this.told;
+        read = await this.load(signal, [], { records: [STATE, ...left], pendingNotes: false });
+        this.alive(signal);
+      }
+      for (const [key, bytes] of read!.records) if (key !== STATE) stored.set(key, bytes);
+      const state = readState(read!);
       return state?.account === this.account && state.gen === this.gen;
     };
     if (!order && (!(await fetch(unsent)) || unsent.some((key) => !made.has(key) && !stored.has(key)))) return;
@@ -1644,13 +1653,12 @@ export class SyncEngine {
     for (let i = 0; i < packets.length; i++) {
       const key = packets[i];
       if (this.sent.has(key)) continue;
-      // The next few packets, or an announcement meanwhile (another tab disconnected, or connected another
-      // account): storage is read first, and a queue whose connection is gone stops.
+      // Storage is read before every packet, with the next few packets when they are due: a queue whose
+      // connection is gone (another tab disconnected, or connected another account) stops. Announcements
+      // cannot tell: a tab that is joining does not pass them on.
       const due = order && !made.has(key) && !stored.has(key);
-      if (due || this.told !== heard) {
-        if (due) stored.clear();
-        if (!(await fetch(due ? packets.slice(i, i + UPLOAD_READ) : []))) return;
-      }
+      if (due) stored.clear();
+      if (!(await fetch(due ? packets.slice(i, i + UPLOAD_READ) : []))) return;
       const data = made.get(key) ?? stored.get(key);
       // Gone meanwhile: storage moved.
       if (data === undefined) return;
@@ -1835,7 +1843,11 @@ export class SyncEngine {
     const listed = new Set(Object.keys(files));
     const fail: Fail = {};
     const failed: CloudFile[] = [];
-    const snapshot = await this.newestSnapshot(snapshots, signal, fail, failed);
+    const found: CloudFile[] = [];
+    const snapshot = await this.newestSnapshot(snapshots, signal, fail, failed, found);
+    // Every file the listing showed that a new device reads, before any read, the snapshot it took in included.
+    const all: Record<string, Listed> = Object.fromEntries(Object.entries(files).map(([name, f]) => [name, { ...f, ids: [...f.ids] }]));
+    for (const f of [...found, ...failed]) (all[f.name] ??= { ids: [], at: this.now() }).ids.push(f.id);
     const got: Got = { packets: new Map(), recs: {}, takes: [], based: [] };
     if (!fail.stop) await this.readFiles(files, new Set(), snapshot?.clock ?? {}, Infinity, signal, fail, got);
     // Access or the cloud's pace met on a snapshot: no binding on a half picture.
@@ -1844,7 +1856,7 @@ export class SyncEngine {
     for (const f of failed) (files[f.name] ??= { ids: [] }).ids.push(f.id);
     const owed = lone(snapshot?.clock ?? {}, paid(got.recs), (name) => listed.has(name));
     return {
-      snapshot, takes: got.takes, recs: got.recs, owed, packets: [...got.packets.values()], cursor: feed.cursor, files,
+      snapshot, takes: got.takes, recs: got.recs, owed, packets: [...got.packets.values()], cursor: feed.cursor, files, listed: all,
       error: fail.error, down: !!fail.down, total: most, racy: feed.removed.length > 0, unread: !!fail.unread,
     };
   }
