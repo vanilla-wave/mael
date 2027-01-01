@@ -5,7 +5,7 @@ import type { SyncStatus } from '../sync/engine';
 import { plural } from './tree';
 
 /** What the person can do about a status, beside waiting. */
-export type SyncStep = 'signin' | 'page' | null;
+export type SyncStep = 'signin' | 'page' | 'archive' | null;
 
 export type SyncWords = {
   /** One line, for the settings and for the sign. */
@@ -23,7 +23,8 @@ export const pages = (n: number) => n + ' ' + plural(n, 'страница', 'с�
 
 /** The words for a status; `pageTitle` names the page a `damaged` status points to. */
 export function syncWords(status: SyncStatus, pageTitle: (id: string) => string): SyncWords {
-  const unsent = status.unsent > 0 ? 'Не отправлено: ' + pages(status.unsent) + '.' : '';
+  // `unsent` counts pages and packets together: how many pages, it does not say.
+  const unsent = status.unsent > 0 ? 'Есть неотправленные изменения.' : '';
   switch (status.state) {
     case 'synced':
       return { title: 'Всё синхронизировано', detail: '', step: null, attention: false, alarm: false };
@@ -69,8 +70,8 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string)
       }
       return {
         title: 'Файл в Google Drive не читается',
-        detail: 'Заметки на этом устройстве в безопасности. Подождите: файл может загрузиться позже. Если это не пройдёт, отключите синхронизацию и подключите снова.',
-        step: null, attention: true, alarm: true,
+        detail: 'Заметки на этом устройстве в безопасности, остальное синхронизируется дальше. mael сам попробует прочитать файл снова: он может ещё загружаться в Google Drive. На всякий случай сохраните архив.',
+        step: 'archive', attention: true, alarm: true,
       };
     case 'off':
       return { title: 'Синхронизация выключена', detail: '', step: null, attention: false, alarm: false };

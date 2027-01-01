@@ -29,8 +29,8 @@ export function confirmPurge(ui: Ui, id: string, sync: CloudSync | null) {
     `${ids.length} ${count} без возможности восстановления.`,
     names.map((title) => `• ${title}`).join('\n'),
     excerpt && `«${excerpt}»`,
+    sync && sync.view().status.state !== 'off' && (ids.length === 1 ? 'Эта заметка удалится' : 'Эти заметки удалятся') + ' и на других устройствах, подключённых к синхронизации.',
     'Заметки, удалённые отдельно, останутся в корзине.',
-    sync && sync.view().status.state !== 'off' && 'Они удалятся и на других устройствах, подключённых к синхронизации.',
   ].filter(Boolean).join('\n\n');
 
   ui.open({

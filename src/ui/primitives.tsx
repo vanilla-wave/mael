@@ -75,11 +75,12 @@ type ButtonProps = {
   disabled?: boolean;
 };
 
-export function Button({ label, onPress, kind = 'secondary', icon, style, disabled }: ButtonProps) {
+export const Button = forwardRef<View, ButtonProps>(function Button({ label, onPress, kind = 'secondary', icon, style, disabled }, ref) {
   const styles = useStyles();
   const tone = useTones()[kind];
   return (
     <Tap
+      ref={ref}
       accessibilityRole="button"
       accessibilityState={disabled ? { disabled } : undefined}
       disabled={disabled}
@@ -96,7 +97,7 @@ export function Button({ label, onPress, kind = 'secondary', icon, style, disabl
       <Text style={[styles.buttonText, { color: tone.fg }]}>{label}</Text>
     </Tap>
   );
-}
+});
 
 const useTones = themed(({ color }) => ({
   primary: { bg: color.primary, hover: color.primaryHover, border: color.primary, fg: color.onPrimary },

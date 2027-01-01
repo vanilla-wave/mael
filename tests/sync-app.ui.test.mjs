@@ -245,7 +245,7 @@ test('connect from the settings with a count, an edit reaches the second profile
   const b = await profile(t);
   const second = await connect(b.page, '03');
   assert.equal(counted(second, 'в Google Drive'), here);
-  assert.match(second, /Страницы объединятся, ничего не перезапишется/);
+  assert.match(second, /Страницы объединятся\. Текст не потеряется: если страницу меняли в двух местах, появится её копия/);
   await b.page.keyboard.press('Escape');
   await b.page.getByRole('link', { name: 'Путешествия и маршруты', exact: true }).first().waitFor();
 
@@ -285,7 +285,7 @@ test('connect from the settings with a count, an edit reaches the second profile
   // Disconnect asks first; "Отмена" there keeps everything.
   const confirm = b.page.getByRole('dialog', { name: 'Отключить синхронизацию?' });
   await button(b.page, 'Отключить').click();
-  await confirm.getByText('Заметки останутся на этом устройстве и в Google Drive. Синхронизация остановится только на этом устройстве.').waitFor();
+  await confirm.getByText('Синхронизация остановится только на этом устройстве', { exact: false }).waitFor();
   await shot(b.page, '07-disconnect-confirm');
   await confirm.getByRole('button', { name: 'Отмена' }).click();
   assert.equal((await view(b.page)).status.state, 'synced');
@@ -395,7 +395,7 @@ test('every status has its words and its next step, and the sign shows only when
   net.hold = new Promise((resolve) => (release = resolve));
   await rename(page, 'Без сети', 'В пути');
   await until(page, 'working');
-  await section('working', 'Не отправлено: 1 страница.', '09-working-unsent');
+  await section('working', 'Есть неотправленные изменения.', '09-working-unsent');
   assert.equal(await sign.count(), 0);
   net.hold = null;
   release();
@@ -426,6 +426,11 @@ test('every status has its words and its next step, and the sign shows only when
   await page.keyboard.press('Escape');
   await section('damaged', 'Заметки на этом устройстве в безопасности', '12-damaged-file');
   assert.equal(await sign.count(), 1);
+  // The way to the archive, from the settings.
+  await openSettings(page);
+  await button(page, 'Открыть архив').click();
+  await page.getByRole('dialog', { name: /Архив/ }).waitFor();
+  await page.keyboard.press('Escape');
 
   // A file of a newer version: update the app.
   drive.add({ name: 'p.newerdevice.1.json', parents: [folder.id], appProperties: { mael: 'sync-file' }, data: new Uint8Array([0x1f, 0x8b, 8, 0]) });
@@ -490,8 +495,82 @@ test('edits unsent for long show a quiet sign', async (t) => {
   await page.clock.fastForward('01:30');
   await sign.hover();
   await shot(page, '15-unsent-for-long');
+  // Moving to the workspace home keeps it: the sign is not made again.
+  await page.getByRole('link', { name: /^Пространство «/ }).click();
+  await sign.waitFor();
   await sign.click();
-  await settings(page).getByText('Не отправлено: 1 страница', { exact: false }).waitFor();
+  await settings(page).getByText('Есть неотправленные изменения', { exact: false }).waitFor();
+});
+
+test('a failed disconnect still shows after the settings close, and goes once another tab disconnects', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await connect(page);
+  // The next disconnect fails, when the test says so.
+  await page.evaluate((handle) => {
+    const sync = window[handle];
+    sync.disconnect = () => new Promise((resolve, reject) => (window.failDisconnect = () => reject(new Error('storage'))));
+  }, HANDLE);
+  await button(page, 'Отключить').click();
+  await page.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  await page.keyboard.press('Escape');
+  await settings(page).waitFor({ state: 'detached' });
+  await page.evaluate(() => window.failDisconnect());
+  await openSettings(page);
+  await settings(page).getByRole('alert').getByText('Не удалось отключить синхронизацию.').waitFor();
+  await button(page, 'Попробовать снова').waitFor();
+
+  // Another tab disconnects: the failure was about a connection that is gone, and it goes with it.
+  const other = await context.newPage();
+  await other.goto(base);
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  await openSettings(other);
+  await button(other, 'Отключить').click();
+  await other.getByRole('dialog', { name: 'Отключить синхронизацию?' }).getByRole('button', { name: 'Отключить' }).click();
+  await button(page, 'Подключить Google Drive').waitFor({ timeout: 15000 });
+  assert.equal(await settings(page).getByRole('alert').count(), 0);
+});
+
+test('signing in again can be cancelled in the settings; the revoke link opens from the keyboard', async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await connect(page);
+  await page.reload();
+  await page.getByText('Сохранено', { exact: true }).waitFor();
+  await until(page, 'signin');
+  await openSettings(page);
+  const first = await signInWindow(page, 'Войти снова');
+  await settings(page).getByText('Войдите в Google в открывшемся окне.').waitFor();
+  // A sign-in may take minutes: "Отключить" stays open meanwhile.
+  assert.notEqual(await button(page, 'Отключить').getAttribute('aria-disabled'), 'true');
+  await button(page, 'Отмена').click();
+  await page.waitForFunction(() => {
+    const again = [...document.querySelectorAll('[role=button]')].find((b) => b.textContent === 'Войти снова');
+    return again && again.getAttribute('aria-disabled') !== 'true';
+  });
+  assert.equal(await button(page, 'Отмена').count(), 0);
+  // The window the person left open; the next press opens a new one.
+  await first.close();
+  await allow(await signInWindow(page, 'Войти снова'));
+  await until(page, 'synced');
+
+  await context.route('https://myaccount.google.com/**', (route) => route.fulfill({ contentType: 'text/html', body: '<title>Permissions</title>' }));
+  await settings(page).getByRole('link', { name: 'Отозвать доступ в аккаунте Google' }).focus();
+  const opened = page.waitForEvent('popup');
+  await page.keyboard.press('Enter');
+  assert.match((await opened).url(), /^https:\/\/myaccount\.google\.com\/permissions/);
+});
+
+test('a cloud of a newer version before connecting asks to update mael, with no retry', async (t) => {
+  freshCloud();
+  const folder = drive.add({ name: 'mael', mimeType: 'application/vnd.google-apps.folder', appProperties: { mael: 'sync-folder' } });
+  drive.add({ name: 'p.newerdevice.1.json', parents: [folder.id], appProperties: { mael: 'sync-file' }, data: new Uint8Array([0x1f, 0x8b, 8, 0]) });
+  const { page } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await settings(page).getByRole('alert').getByText('Обновите mael', { exact: false }).waitFor({ timeout: 15000 });
+  assert.equal(await button(page, 'Попробовать снова').count(), 0);
+  assert.equal((await view(page)).status.state, 'off');
 });
 
 test('two tabs: connecting in one shows in the other, and so does disconnecting', async (t) => {

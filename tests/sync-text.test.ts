@@ -42,15 +42,16 @@ test('next steps: signing in again, and the page that cannot be sent by its titl
   assert.equal(page.step, 'page');
   assert.match(page.title, /«Планы»/);
   const file = syncWords(status('damaged', { file: 'p.device.1.json' }), title);
-  assert.equal(file.step, null);
-  assert.match(file.detail, /в безопасности/);
-  assert.match(file.detail, /отключите синхронизацию и подключите снова/);
+  assert.equal(file.step, 'archive');
+  assert.match(file.detail, /в безопасности, остальное синхронизируется/);
+  assert.match(file.detail, /попробует прочитать файл снова/);
+  assert.doesNotMatch(file.detail, /подключите снова/);
 });
 
-test('working and offline count the unsent pages', () => {
-  assert.match(syncWords(status('working', { unsent: 1 }), title).detail, /Не отправлено: 1 страница\./);
-  assert.match(syncWords(status('working', { unsent: 3 }), title).detail, /3 страницы/);
-  assert.match(syncWords(status('offline', { unsent: 5 }), title).detail, /5 страниц\./);
+test('working and offline say that changes are unsent, never how many pages: unsent counts packets too', () => {
+  assert.match(syncWords(status('working', { unsent: 1 }), title).detail, /Есть неотправленные изменения\./);
+  assert.doesNotMatch(syncWords(status('working', { unsent: 3 }), title).detail, /\d/);
+  assert.match(syncWords(status('offline', { unsent: 5 }), title).detail, /Есть неотправленные изменения\./);
   assert.equal(syncWords(status('working'), title).detail, '');
 });
 

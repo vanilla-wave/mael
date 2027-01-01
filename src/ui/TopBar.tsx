@@ -97,19 +97,16 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
         ))}
       </View>
 
-      {!current && (
-        <View style={styles.right}>
-          <SyncSign />
-          <SaveState compact={ui.compact} />
+      {/* One place for the sign and the save state, so that moving between pages keeps them, and their timers. */}
+      <View style={styles.right}>
+        <SyncSign />
+        <SaveState compact={ui.compact} />
+        {!current && (
           <IconButton label="Настройки рабочего пространства" onPress={() => ui.open({type:'settings'})}>
             <Ellipsis size={19} color={color.textSoft} strokeWidth={1.9} />
           </IconButton>
-        </View>
-      )}
-      {current && (
-        <View style={styles.right}>
-          <SyncSign />
-          <SaveState compact={ui.compact} />
+        )}
+        {current && <>
           <IconButton label={favorite ? 'Убрать из избранного' : 'Добавить в избранное'}
             onPress={() => ui.attempt(() => ui.store.update(current.id, { favorite: !favorite }), 'Не удалось изменить избранное')}>
             <Star size={17} color={favorite ? color.star : color.textMuted} fill={favorite ? color.star : 'none'} strokeWidth={1.7} />
@@ -117,8 +114,8 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
           <IconButton ref={more} label="Действия со страницей" onPress={openMenu}>
             <Ellipsis size={19} color={color.textSoft} strokeWidth={1.9} />
           </IconButton>
-        </View>
-      )}
+        </>}
+      </View>
     </View>
   );
 });

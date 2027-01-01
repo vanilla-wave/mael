@@ -27,6 +27,8 @@ export default function WorkspaceSettings({ section }: { section?: 'sync' }) {
   const name = draft?.name ?? workspaceName;
   const [error, setError] = useState('');
   const [focused, setFocused] = useState(false);
+  // While an offer waits for "Подключить", that is the main button, not "Готово".
+  const [offering, setOffering] = useState(false);
   const sync = useCloudSync();
   const scroll = useRef<ScrollView>(null);
   // Where the sync section begins; opened from the sign, it is scrolled to once, not on every change.
@@ -82,11 +84,11 @@ export default function WorkspaceSettings({ section }: { section?: 'sync' }) {
             scroll.current?.scrollTo({ y: syncAt.current.y, animated: false });
           }}>
             <Text style={text.label} accessibilityRole="header">Синхронизация</Text>
-            <SyncSection sync={sync} reveal={reveal} />
+            <SyncSection sync={sync} reveal={reveal} offering={setOffering} />
           </View>
         )}
         {!!error && <Text accessibilityRole="alert" style={[text.body, { color: color.dangerText }]}>{error}</Text>}
-        <Button label="Готово" kind="primary" onPress={submit} style={{ minHeight: 42 }} />
+        <Button label="Готово" kind={offering ? 'secondary' : 'primary'} onPress={submit} style={{ minHeight: 42 }} />
       </ScrollView>
     </Dialog>
   );

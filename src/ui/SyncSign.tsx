@@ -3,7 +3,7 @@
 // comes after every reload on the web, so it stays grey. Its words show on hover; a press opens the sync
 // settings. It takes no space while hidden, announces nothing and never takes the focus.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { CloudAlert } from '../icons';
 import { useUi } from './context';
@@ -18,14 +18,22 @@ export const UNSENT_FOR_LONG = 5 * 60_000;
 export function SyncSign() {
   const sync = useCloudSync();
   const view = useSyncView(sync);
-  const unsent = !!view && view.status.state !== 'off' && view.status.unsent > 0;
+  const count = view && view.status.state !== 'off' ? view.status.unsent : 0;
+  const unsent = count > 0;
+  // Something went out (fewer unsent): the five minutes count again from there.
+  const [round, setRound] = useState(0);
+  const last = useRef(count);
+  useEffect(() => {
+    if (count < last.current) setRound((n) => n + 1);
+    last.current = count;
+  }, [count]);
   const [late, setLate] = useState(false);
   useEffect(() => {
     setLate(false);
     if (!unsent) return;
     const timer = setTimeout(() => setLate(true), UNSENT_FOR_LONG);
     return () => clearTimeout(timer);
-  }, [unsent]);
+  }, [unsent, round]);
   if (!view) return null;
   // No page title here: the sign is on every screen; the settings name the page.
   const words = syncWords(view.status, () => '');
@@ -40,14 +48,17 @@ function Mark({ label, alarm }: { label: string; alarm: boolean }) {
   const ui = useUi();
   const styles = useStyles();
   const { color } = useTheme();
+  // The words show on keyboard focus too, not only on hover.
+  const [focused, setFocused] = useState(false);
   return (
     <Tap accessibilityRole="button" accessibilityLabel={label + '. Настройки синхронизации'}
       onPress={() => ui.open({ type: 'settings', section: 'sync' })}
+      onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
       style={({ hovered, pressed }) => [styles.mark, (hovered || pressed) && { backgroundColor: color.hoverMain }]}>
       {({ hovered }) => (
         <>
           <CloudAlert size={16} color={alarm ? color.danger : color.textMuted} strokeWidth={1.9} />
-          {hovered && (
+          {(hovered || focused) && (
             <View pointerEvents="none" style={styles.tip}>
               <Text style={styles.tipText}>{label}</Text>
             </View>
