@@ -518,6 +518,14 @@ export class SyncEngine {
   private on = false;
   private lock: AbortController | null = null;
   private held = false;
+  /**
+   * The binding (its device id) the lock, its place in line and a sign-in halt belong to: the last one this
+   * tab stored or followed; foreign() decides on any other. `storing`: the one a commit of this tab is about
+   * to store, accepted as well until a read shows which of the two storage holds, as a commit may be applied
+   * and still fail for the caller.
+   */
+  private binding: string | null = null;
+  private storing: string | null = null;
   /** Settles once this tab knows whether it holds the lock. */
   private ready: Promise<void> = Promise.resolve();
   /** No exchange before this, after a failure; the cloud's own deadline is kept by paced(). */
@@ -578,6 +586,16 @@ export class SyncEngine {
     void this.look();
   }
 
+  /**
+   * Stops as stop() does, but keeps the tab lock or its place in line: a connect cut short may have
+   * written the binding, and no other tab exchanges before the caller decides, by start() or stop().
+   */
+  interrupt(): void {
+    this.on = false;
+    this.abort();
+    this.clear();
+  }
+
   /** A local edit was saved. */
   edited(): void {
     this.edits++;
@@ -630,7 +648,8 @@ export class SyncEngine {
   /**
    * Connects the notebook to this account with a new device id, merges the notes here with the cloud's,
    * starts and runs the first exchange. Already connected: just starts. Rejects when the cloud cannot be
-   * listed, writing nothing; stopped meanwhile, resolves.
+   * listed, writing nothing; stopped meanwhile, resolves. It asks for the tab lock before the binding is
+   * stored, as a disconnect keeps it until the records are gone; failed, it lets the lock go.
    */
   async connect(): Promise<void> {
     this.abort();
@@ -705,13 +724,14 @@ export class SyncEngine {
    * The queue ran empty, whatever its last job did. An engine that is on, not halted and not known to
    * be unconnected always has a next step: a job, a timer, or a wait for the lock. If it has none, a
    * look that exchanges: at once after an abort, after a look or the lock failed at a growing delay,
-   * otherwise at the usual interval.
+   * otherwise at the usual interval. A halted one whose look failed looks again too: the binding its
+   * halt rests on may be gone; and so does one in line for the lock, or its facts stay unknown.
    */
   private next() {
     if (this.jobs.busy) return;
     const [cut, stumbled] = [this.cut, this.stumbled];
     [this.cut, this.stumbled] = [false, false];
-    if (!this.on || this.halt || this.timer !== undefined || (this.lock && !this.held)) return;
+    if (!this.on || (this.halt && !stumbled) || this.timer !== undefined || (this.lock && !this.held && !stumbled)) return;
     if (this.facts && this.facts.bound !== 'this') return;
     const ms = cut ? 0 : stumbled ? this.delay() : this.interval;
     this.due = this.now() + ms;
@@ -748,6 +768,7 @@ export class SyncEngine {
         if (state) this.halt = 'account';
         else this.reset();
       } else if (this.on && this.halt === 'account') this.halt = null;
+      this.foreign(state);
       this.observe(read);
       // Waiting for a sign-in or an app update: the facts only, never the lock.
       if (!this.on || !state || state.account !== this.account || this.halt) return;
@@ -822,9 +843,46 @@ export class SyncEngine {
     return read;
   }
 
-  /** A commit is always waited for, also by an aborted job: storage answers, and what it wrote must be known. */
-  private write(commit: SyncCommit) {
-    return this.backend.commitSync(commit);
+  /**
+   * A commit is always waited for, also by an aborted job: storage answers, and what it wrote must be known.
+   * Every state this tab stores goes through here: its binding is this tab's own from then on, a device id
+   * taken here included, so a look that sees it keeps the lock.
+   */
+  private async write(commit: SyncCommit, state?: State) {
+    const putRecords = state ? [...(commit.putRecords ?? []), [STATE, JSON.stringify(state)] as [string, string]] : commit.putRecords;
+    if (state) this.storing = state.device;
+    await this.backend.commitSync(putRecords ? { ...commit, putRecords } : commit);
+    if (state) [this.binding, this.storing] = [state.device, null];
+  }
+
+  /**
+   * Whether `state` is a binding of this account that is not this tab's: one another tab stored (a connect,
+   * or a new id a copy took there), which this tab's lock or place in line was not asked for. Then they go,
+   * with all this tab knew of the old binding, and the binding is followed: a look asks again, behind the tab that stored it. The
+   * only place that decides it. In an exchange (`running`), the look that follows takes the binding over, so
+   * that a sign-in halt from an error met on the old binding goes too.
+   * It runs between this tab's requests, never during one: an upload is awaited before the next storage read,
+   * and the exchange it ends makes no further request. So no file of this tab is on its way up once the lock
+   * is free; one whose answer was lost may still land, and the next tab sends the same bytes under the same
+   * name, a duplicate readers ignore.
+   */
+  private foreign(state: State | null, running = false): boolean {
+    if (!this.on || !state || state.account !== this.account) return false;
+    const mine = state.device === this.binding || state.device === this.storing;
+    this.storing = null;
+    if (mine) return (this.binding = state.device), false;
+    // What this tab knew and met of the old binding goes, as after a disconnect; an app update it waits for
+    // stays.
+    const update = this.halt === 'update';
+    this.reset();
+    if (update) this.halt = 'update';
+    // Without a lock manager no tab waits for another: the binding is followed, and an exchange goes on.
+    if (!this.locks) return (this.binding = state.device), false;
+    this.release();
+    // In an exchange, the look that follows it takes the new binding over.
+    if (running) void this.look();
+    else this.binding = state.device;
+    return true;
   }
 
   /** Replaces every storage fact from one read; none: they are unknown. */
@@ -880,8 +938,14 @@ export class SyncEngine {
     for (const listener of [...this.listeners]) listener();
   }
 
+  /**
+   * Forgets all this tab knows of a binding: after a disconnect, and in foreign() for another tab's binding,
+   * which is "disconnected, then connected". Whatever else is learned of a binding belongs here.
+   */
   private reset() {
     this.replica = null;
+    this.behind.clear();
+    [this.binding, this.storing] = [null, null];
     this.gen = '';
     this.sent = new Set();
     this.failures = 0;
@@ -936,8 +1000,11 @@ export class SyncEngine {
       this.error = kind === 'offline' || kind === 'full' ? kind : 'other';
       this.backoff();
     }
-    // A halted tab lets go of the lock, so another tab, an updated one say, can go on.
-    if (this.halt) this.release();
+    // A halted tab lets go of the lock, so another tab, an updated one say, can go on; an earlier error is old.
+    if (this.halt) {
+      this.release();
+      this.error = null;
+    }
     this.report();
   }
 
@@ -1046,8 +1113,12 @@ export class SyncEngine {
           })(), signal);
           for (const p of made) putRecords.push([outKey(p.packet), p.bytes]);
           for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
-          putRecords.push([STATE, JSON.stringify(state)]);
-          const keep = new Set(putRecords.map(([key]) => key));
+          const keep = new Set([STATE, ...putRecords.map(([key]) => key)]);
+          this.alive(signal);
+          // In the tab lock, or next in its line, before the binding can be seen: a tab that follows the binding
+          // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
+          this.ask();
+          await this.ready;
           this.alive(signal);
           try {
             await this.write({
@@ -1055,7 +1126,7 @@ export class SyncEngine {
               // Left by an interrupted disconnect.
               removeRecords: keysOf(read).filter((key) => !keep.has(key)),
               clear: read.pending.filter((id) => !left.has(id)),
-            });
+            }, state);
           } catch (e) {
             if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
             throw e;
@@ -1128,9 +1199,17 @@ export class SyncEngine {
     }
     // Aborted: nothing more. Otherwise one fresh read is what the status shows, however it ended.
     if (signal.aborted) return;
-    const read = await this.load(signal).catch(() => null);
+    const read = await this.load(signal).catch(() => {
+      // Storage did not answer: the next step reads again, later, also for a tab this exchange halts.
+      if (!signal.aborted) this.stumbled = true;
+      return null;
+    });
     if (signal.aborted) return;
+    // Another tab's binding by now: the look that follows takes it over. Of what this exchange met, only an
+    // app update still counts. Decided before the facts are shown, as the reset forgets them.
+    const followed = !!read && this.foreign(readState(read), true);
     this.observe(read);
+    if (followed) return failure instanceof UpdateNeeded ? this.fail(failure) : undefined;
     if (stored && !failure) {
       try {
         moved = !(await this.finish(read, stored, signal));
@@ -1165,10 +1244,13 @@ export class SyncEngine {
   /** The state of a notebook connected to this account; otherwise the job ends, off or halted. */
   private check(read: SyncRead): State {
     const state = readState(read);
-    if (state?.account === this.account) return state;
-    this.release();
-    if (state) this.halt = 'account';
-    else this.reset();
+    if (state?.account === this.account) {
+      if (!this.foreign(state, true)) return state;
+    } else {
+      this.release();
+      if (state) this.halt = 'account';
+      else this.reset();
+    }
     this.observe(read);
     throw new Unbound();
   }
@@ -1604,9 +1686,9 @@ export class SyncEngine {
         try {
           await this.write({
             revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-            put, remove, putRecords: [...putRecords, [STATE, JSON.stringify(next)]], removeRecords: arrived,
+            put, remove, putRecords, removeRecords: arrived,
             clear,
-          });
+          }, next);
         } catch (e) {
           // Whether or not it was applied, the next read tells: the replica goes back (below). If the commit
           // was applied after all, the state's revision shows it, and the next exchange rebuilds.
@@ -1741,9 +1823,8 @@ export class SyncEngine {
       try {
         await this.write({
           revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-          putRecords: [[STATE, JSON.stringify({ ...now, gen, synced: complete ? time : now.synced })]],
           removeRecords: done,
-        });
+        }, { ...now, gen, synced: complete ? time : now.synced });
         this.alive(signal);
         this.gen = gen;
         for (const key of done) this.sent.delete(key);
@@ -1807,8 +1888,7 @@ export class SyncEngine {
     try {
       await this.write({
         revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-        putRecords: [[STATE, JSON.stringify({ ...state, gen, recs, debt, debtSince: 0, debtAt: 0 })]],
-      });
+      }, { ...state, gen, recs, debt, debtSince: 0, debtAt: 0 });
     } catch (e) {
       this.alive(signal);
       if (!(e instanceof StaleWrite)) throw e;

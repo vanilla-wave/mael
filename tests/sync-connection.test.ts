@@ -1777,3 +1777,309 @@ test('a disconnect whose later reads fail still follows a connection another tab
   await until('a follows', () => state(a) === 'synced', 4000);
   assert.equal(await boundTo(a), ALICE.permissionId);
 });
+
+test('a tab without a token of its own that follows a connection before the connecting tab takes the lock does not keep asking for a sign-in', async () => {
+  accounts();
+  const p = profile();
+  // On the web each tab has its own token: B has none.
+  const a = await p.tab();
+  let asked = false;
+  const locks = { request: (...args: Parameters<LockManager['request']>) => ((asked = true), navigator.locks.request(...args)) };
+  const b = await p.tab(p.web(), { engine: { editDelay: 30, interval: 1e9, lockName: p.name, random: () => 0.5, locks: locks as LockManager } });
+  const commitSync = a.backend.commitSync;
+  a.backend.commitSync = async (commit) => {
+    await commitSync(commit);
+    // A's join wrote the binding: B follows it, and asks for the tab lock, before A would have.
+    if (writesBinding(commit) && !asked) await until('b asks for the lock', () => asked);
+  };
+  await connect(a, alice);
+  a.backend.commitSync = commitSync;
+  // Syncing through A: B's save reaches the cloud.
+  await edit(b, 'weekly', 'Из B');
+  await until('sent by a', () => sentBy(alice, 'Из B'));
+  await until('b says so', () => state(b) === 'synced', 2000);
+});
+
+test('a tab in line for the lock when the notebook is connected again does not exchange first on the new connection', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  await connect(a, alice);
+  await until('b synced', () => state(b) === 'synced');
+  await until('b in line', async () => !!(await navigator.locks.query()).pending?.some((l) => l.name === p.name));
+  // B's reads wait: the lock A lets go at its disconnect reaches B before B reads that the notebook is off.
+  let go!: () => void;
+  const gate = new Promise<void>((resolve) => (go = resolve));
+  const readSync = b.backend.readSync;
+  b.backend.readSync = async (ids, query) => (await gate, readSync(ids, query));
+  await a.sync.disconnect();
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  assert.equal(await outcome(offer.connect()), 'resolved');
+  go();
+  b.backend.readSync = readSync;
+  await until('a synced again', () => state(a) === 'synced');
+  await edit(b, 'weekly', 'После нового подключения');
+  await until('sent by a', () => sentBy(alice, 'После нового подключения'));
+  await until('b says so', () => state(b) === 'synced', 2000);
+});
+
+test('a tab that asks for a sign-in follows a new connection made while its read of storage failed', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  await connect(a, alice);
+  await until('b synced', () => state(b) === 'synced');
+  // B takes over without a token: rightly asks for a sign-in.
+  a.close();
+  await until('b asks for a sign-in', () => state(b) === 'signin');
+  const c = await p.tab();
+  let failed = false;
+  const readSync = b.backend.readSync;
+  b.backend.readSync = (ids, query) => (failed ? readSync(ids, query) : ((failed = true), Promise.reject(new Error('storage'))));
+  await c.sync.disconnect();
+  await until('b read failed', () => failed);
+  await connect(c, alice);
+  await edit(b, 'weekly', 'После сбоя чтения');
+  await until('sent by c', () => sentBy(alice, 'После сбоя чтения'));
+  await until('b says so', () => state(b) === 'synced', 4000);
+});
+
+for (const lost of [false, true]) {
+  test(`a copied profile whose signed-in tab takes a new device id keeps the lock there${lost ? ', also when the answer to that commit is lost' : ''}: the tab without a token asks again behind it`, async () => {
+    accounts();
+    const [p, q] = [profile(), profile()];
+    const original = await p.tab();
+    await connect(original, alice);
+    // The copy: everything the profile's database holds, in another one.
+    const filler = await q.tab();
+    const [from, at] = [await original.backend.readSync('all'), await filler.backend.readSync('all')];
+    await filler.backend.commitSync({ revision: at.revision, syncRevision: at.syncRevision, nextRevision: 'copy', put: from.notes as Array<[string, string]>, putRecords: from.records, clear: at.pending });
+    filler.close();
+    // The original goes on: the copy's next number is taken, and the copy takes a new id at its next exchange.
+    await edit(original, 'weekly', 'Оригинал');
+    await until('sent', () => sentBy(alice, 'Оригинал'));
+    original.close();
+    const grants: string[] = [];
+    const tab = (name: string) => {
+      const locks = { request: (lock: string, opts: LockOptions, grant: LockGrantedCallback<unknown>) => navigator.locks.request(lock, opts, (l) => (l && grants.push(name), grant(l))) };
+      return q.tab(q.web(), { engine: { editDelay: 30, interval: 1e9, lockName: q.name, random: () => 0.5, locks: locks as LockManager } });
+    };
+    const [a, b] = [await tab('a'), await tab('b')];
+    await until('both ask for a sign-in', () => state(a) === 'signin' && state(b) === 'signin');
+    const device = async () => (JSON.parse((await a.backend.readSync()).records.find(([key]) => key === 'state')![1]) as { device: string }).device;
+    const before = await device();
+    // Lost: the commit that stores the new id is applied, and the caller hears an error.
+    const commitSync = a.backend.commitSync;
+    let dropped = false;
+    if (lost) {
+      a.backend.commitSync = async (commit) => {
+        const put = commit.putRecords?.find(([key]) => key === 'state');
+        await commitSync(commit);
+        if (!dropped && put && (JSON.parse(put[1]) as { device: string }).device !== before) {
+          dropped = true;
+          throw new Error('The answer was lost');
+        }
+      };
+    }
+    a.answer(alice);
+    await a.sync.signIn();
+    await until('a synced', () => state(a) === 'synced');
+    assert.equal(dropped, lost);
+    assert.notEqual(await device(), before);
+    grants.length = 0;
+    // B's save brings a look in A, which sees the id A took itself: A keeps the lock, and B stays in line.
+    await edit(b, 'travel', 'Правка B');
+    await until('sent by a', () => sentBy(alice, 'Правка B'));
+    await edit(b, 'travel', 'Ещё B');
+    await until('sent again', () => sentBy(alice, 'Ещё B'));
+    await until('b says so', () => state(b) === 'synced', 2000);
+    assert.equal(state(a), 'synced');
+    assert.deepEqual(grants, []);
+  });
+}
+
+/** A commit that writes the state record: the first one of a connect stores the binding. */
+const writesBinding = (commit: Parameters<SyncBackend['commitSync']>[0]) => !!commit.putRecords?.some(([key]) => key === 'state');
+const sentBy = (drive: FakeDrive, text: string) => [...drive.files.values()].some((f) => new TextDecoder().decode(f.data).includes(text));
+
+test('a connect whose binding cannot be stored gives the tab lock back: another tab then connects and syncs', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab(desktop())];
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  const commitSync = a.backend.commitSync;
+  a.backend.commitSync = (commit) => (writesBinding(commit) ? Promise.reject(new Error('disk full')) : commitSync(commit));
+  await assert.rejects(offer.connect(), /disk full/);
+  a.backend.commitSync = commitSync;
+  assert.equal(await bound(a), false);
+  assert.equal(state(a), 'off');
+  await connect(b, alice);
+  await edit(b, 'weekly', 'После сбоя');
+  await until('sent', () => sentBy(alice, 'После сбоя'));
+});
+
+test('a connect cancelled while its binding is stored, which fails, gives the tab lock back', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab(desktop())];
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  const commitSync = a.backend.commitSync;
+  let cancelled: Promise<void> = Promise.resolve();
+  a.backend.commitSync = async (commit) => {
+    if (!writesBinding(commit)) return commitSync(commit);
+    cancelled = offer.cancel();
+    await pause(20);
+    throw new Error('disk full');
+  };
+  await assert.rejects(offer.connect());
+  await cancelled;
+  a.backend.commitSync = commitSync;
+  assert.equal(await bound(a), false);
+  await until('a is off', () => state(a) === 'off');
+  await connect(b, alice);
+  await edit(b, 'weekly', 'После отмены');
+  await until('sent', () => sentBy(alice, 'После отмены'));
+});
+
+test('a connect cancelled once its binding is stored keeps the tab lock: a tab without a token does not take it', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  const commitSync = a.backend.commitSync;
+  let cancelled: Promise<void> = Promise.resolve();
+  a.backend.commitSync = async (commit) => {
+    await commitSync(commit);
+    if (!writesBinding(commit)) return;
+    a.backend.commitSync = commitSync;
+    cancelled = offer.cancel();
+    // B follows the binding and asks for the lock while A's attempt ends.
+    await until('b follows', () => state(b) !== 'off');
+  };
+  await offer.connect().catch(() => {});
+  await cancelled;
+  // Connected all the same, and syncing through A.
+  assert.equal(await boundTo(a), ALICE.permissionId);
+  await edit(b, 'weekly', 'Из B');
+  await until('sent by a', () => sentBy(alice, 'Из B'));
+  await until('b says so', () => state(b) !== 'signin', 2000);
+  await pause(200);
+  assert.notEqual(state(b), 'signin');
+});
+
+test('two tabs whose connects store their bindings at the same moment: one wins, the other follows, neither hangs', async () => {
+  for (const second of [alice, bob]) {
+    accounts();
+    const p = profile();
+    // Sign-ins of their own: on the web one tab's sign-in ends the other's token.
+    const [a, b] = [await p.tab(desktop()), await p.tab(desktop())];
+    a.answer(alice);
+    b.answer(second);
+    const offers = [await a.sync.preview(), await b.sync.preview()];
+    // Both joins reach their commit before either is stored.
+    let arrived = 0;
+    let go = () => {};
+    const both = new Promise<void>((resolve) => (go = resolve));
+    for (const tab of [a, b]) {
+      const commitSync = tab.backend.commitSync;
+      tab.backend.commitSync = async (commit) => {
+        if (writesBinding(commit) && ++arrived <= 2) {
+          if (arrived === 2) go();
+          await both;
+        }
+        return commitSync(commit);
+      };
+    }
+    const results = await Promise.all(offers.map((o) => outcome(o.connect(), 3000)));
+    assert.ok(!results.includes('pending'), String(results));
+    assert.ok(results.includes('resolved'), String(results));
+    const account = await boundTo(a);
+    assert.ok(account);
+    const winner = account === ALICE.permissionId ? alice : bob;
+    if (second === alice) assert.deepEqual(results, ['resolved', 'resolved']);
+    else assert.ok(results.includes('AlreadyConnected'), String(results));
+    // The loser follows the binding: it waits for the lock, or asks for a sign-in of the winner's account.
+    await until('both follow', () => [a, b].every((t) => state(t) !== 'off'));
+    const [withToken] = [a, b].filter((t) => state(t) !== 'signin');
+    assert.ok(withToken);
+    await edit(withToken, 'weekly', 'Вдвоём');
+    await until('sent', () => sentBy(winner, 'Вдвоём'));
+  }
+});
+
+test('a tab lock held by another tab, of an older version say, does not keep a connect waiting', async () => {
+  accounts();
+  const p = profile();
+  const tab = await p.tab();
+  // Another tab holds the lock, unconnected, and lets it go only later.
+  let letGo = () => {};
+  const held = new Promise<void>((resolve) => (letGo = resolve));
+  let granted = () => {};
+  const holding = new Promise<void>((resolve) => (granted = resolve));
+  void navigator.locks.request(p.name, () => (granted(), held));
+  await holding;
+  tab.answer(alice);
+  const offer = await tab.sync.preview();
+  assert.equal(await outcome(offer.connect()), 'resolved');
+  assert.equal(await boundTo(tab), ALICE.permissionId);
+  assert.notEqual(state(tab), 'synced');
+  letGo();
+  await until('synced', () => state(tab) === 'synced');
+  assert.ok(packets(alice) > 0);
+});
+
+test('the tab with the lock closes: a tab without a token takes over, and only then asks for a sign-in, for good', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  await connect(a, alice);
+  await edit(b, 'weekly', 'Из B');
+  await until('sent by a', () => sentBy(alice, 'Из B'));
+  await until('b follows', () => state(b) === 'synced');
+  a.close();
+  await edit(b, 'weekly', 'Из B без A');
+  await until('b asks', () => state(b) === 'signin');
+  await pause(300);
+  assert.equal(state(b), 'signin');
+  assert.equal(sentBy(alice, 'Из B без A'), false);
+});
+
+test('a tab that asks for a sign-in, whose read of storage fails as another tab disconnects, ends off', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  await connect(a, alice);
+  await until('b follows', () => state(b) === 'synced');
+  a.close();
+  await edit(b, 'weekly', 'Из B');
+  await until('b asks', () => state(b) === 'signin');
+  const c = await p.tab();
+  await until('c follows', () => c.sync.view().account !== null || state(c) !== 'off');
+  // B's reads fail from the removal on, until one of them did.
+  const [readSync, commitSync] = [b.backend.readSync, c.backend.commitSync];
+  let failing = false;
+  let failed = false;
+  b.backend.readSync = (ids, query) => (failing ? ((failing = false), (failed = true), Promise.reject(new Error('storage busy'))) : readSync(ids, query));
+  c.backend.commitSync = async (commit) => {
+    if (commit.removeRecords?.includes('state')) failing = true;
+    await commitSync(commit);
+  };
+  await c.sync.disconnect().catch(() => {});
+  assert.equal(await bound(c), false);
+  await until('b read and failed', () => failed);
+  await until('b is off', () => state(b) === 'off', 4000);
+});
+
+test('without a lock manager a tab connects and syncs as before', async () => {
+  accounts();
+  const p = profile();
+  const tab = await p.tab(p.web(), { engine: { editDelay: 30, interval: 1e9, locks: null, random: () => 0.5 } });
+  await connect(tab, alice);
+  await edit(tab, 'weekly', 'Без замка');
+  await until('sent', () => sentBy(alice, 'Без замка'));
+  await until('synced again', () => state(tab) === 'synced');
+});
