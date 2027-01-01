@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { IDBObjectStore, indexedDB } from 'fake-indexeddb';
+import { IDBKeyRange, IDBObjectStore, indexedDB } from 'fake-indexeddb';
 import { StaleWrite, memoryBackend, type SyncBackend, type WriteBatch } from '../src/core/backend';
 import { exportArchive } from '../src/core/archive';
 import { newId, openStoreWith, type Note, type Snapshot, type Store } from '../src/core/index';
@@ -83,7 +83,7 @@ const kits: Record<string, Kit> = {
     };
   })(),
   IndexedDB: {
-    make: (db) => indexedDbBackend(`contract-${run}-${db}`, indexedDB),
+    make: (db) => indexedDbBackend(`contract-${run}-${db}`, indexedDB, IDBKeyRange),
     crash: (n) => (idbFailAfter = n),
   },
   SQLite: {
@@ -365,9 +365,9 @@ test('a sync commit through another SQLite connection reaches the open store', a
 });
 
 test('other tabs show a sync commit made in one of them', async () => {
-  const store = await openStoreWith(seed(), indexedDbBackend('tabs', indexedDB), options);
+  const store = await openStoreWith(seed(), indexedDbBackend('tabs', indexedDB, IDBKeyRange), options);
   await store.flush();
-  const engineTab = indexedDbBackend('tabs', indexedDB);
+  const engineTab = indexedDbBackend('tabs', indexedDB, IDBKeyRange);
   await commit(engineTab, { put: [['b', json(page('b', null, 1, 'Из другой вкладки'))]] });
   await until(() => store.getSnapshot().notes.b.title === 'Из другой вкладки');
 });
@@ -380,7 +380,7 @@ test('replaying a closed tab\'s journal marks what it writes, also after a sync 
   };
   Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
   t.after(() => Reflect.deleteProperty(globalThis, 'window'));
-  const make = () => indexedDbBackend('journal-marks', indexedDB);
+  const make = () => indexedDbBackend('journal-marks', indexedDB, IDBKeyRange);
   const engine = make();
   // No other store stays open: it would reload on the sync commit and replay the journal first.
   await engine.write({ revision: '', nextRevision: newId(), put: Object.values(seed().notes).map((n) => [n.id, json(n)]), remove: [], initialize: true });
@@ -438,7 +438,7 @@ test('IndexedDB 1 upgrades with every record kept and marked, while an old tab c
     notified = true;
     old.close();
   };
-  const backend = indexedDbBackend('upgrade', indexedDB);
+  const backend = indexedDbBackend('upgrade', indexedDB, IDBKeyRange);
   const store = await openStoreWith(seed(), backend, options);
   assert.ok(notified);
   assert.equal(store.unreadableCount(), 1);
@@ -452,13 +452,13 @@ test('IndexedDB 1 upgrades with every record kept and marked, while an old tab c
 test('an interrupted IndexedDB upgrade leaves version 1 as it was', async () => {
   (await idbVersion1('interrupted')).close();
   idbFailAfter = 1;
-  await assert.rejects(indexedDbBackend('interrupted', indexedDB).load());
+  await assert.rejects(indexedDbBackend('interrupted', indexedDB, IDBKeyRange).load());
   idbFailAfter = Infinity;
   const db = await openIdb('interrupted');
   assert.equal(db.version, 1);
   assert.deepEqual(Array.from(db.objectStoreNames).sort(), ['meta', 'notes']);
   db.close();
-  const backend = indexedDbBackend('interrupted', indexedDB);
+  const backend = indexedDbBackend('interrupted', indexedDB, IDBKeyRange);
   assert.equal((await backend.load()).notes.length, 3);
   assert.deepEqual(await pending(backend), ['a', 'broken', 'c']);
 });
@@ -520,7 +520,7 @@ test('a newer database is refused without being touched', async () => {
 
   const idb = await openIdb('future', 3);
   idb.close();
-  await assert.rejects(indexedDbBackend('future', indexedDB).readSync(), { name: 'VersionError' });
+  await assert.rejects(indexedDbBackend('future', indexedDB, IDBKeyRange).readSync(), { name: 'VersionError' });
 });
 
 test('a store keeps its own unsaved state across a sync commit that only changes records', async () => {
@@ -715,7 +715,7 @@ test('a reload that shows a sync commit leaves the journal of another open tab a
   };
   Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
   t.after(() => Reflect.deleteProperty(globalThis, 'window'));
-  const make = () => indexedDbBackend('live-journal', indexedDB);
+  const make = () => indexedDbBackend('live-journal', indexedDB, IDBKeyRange);
   const store = await openStoreWith(seed(), make(), options);
   await store.flush();
   // A tab that was hidden while its save is still running keeps a journal.
@@ -815,7 +815,7 @@ test('a save refused as stale leaves the journal of another open tab alone', asy
   };
   Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
   t.after(() => Reflect.deleteProperty(globalThis, 'window'));
-  const make = () => indexedDbBackend('stale-journal', indexedDB);
+  const make = () => indexedDbBackend('stale-journal', indexedDB, IDBKeyRange);
   const store = await openStoreWith(seed(), make(), options);
   await store.flush();
   const hidden = await openStoreWith(seed(), { ...make(), write: () => new Promise<void>(() => {}) }, options);
@@ -841,7 +841,7 @@ test('a closed tab\'s journal is replayed by one of two tabs opening together, a
   };
   Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
   t.after(() => Reflect.deleteProperty(globalThis, 'window'));
-  const make = () => indexedDbBackend('closed-journal', indexedDB);
+  const make = () => indexedDbBackend('closed-journal', indexedDB, IDBKeyRange);
   await (await openStoreWith(seed(), make(), options)).flush();
   const closingTab = make();
   const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
@@ -870,7 +870,7 @@ function journalStorage(t: { after(fn: () => void): void }) {
 test('a journal rewritten under the same revision after it was replayed is replayed again', async (t) => {
   // A version 1 tab holds no lock and reuses its pending revision for newer edits.
   const localStorage = journalStorage(t);
-  const make = () => indexedDbBackend('legacy-journal', indexedDB);
+  const make = () => indexedDbBackend('legacy-journal', indexedDB, IDBKeyRange);
   await (await openStoreWith(seed(), make(), options)).flush();
   const { revision } = await make().load();
   const legacy = 'legacy-journal:pending:v1tab';
@@ -887,7 +887,7 @@ test('a journal rewritten under the same revision after it was replayed is repla
 
 test('a journal skipped while another tab held its lock is replayed once the lock is free', async (t) => {
   const localStorage = journalStorage(t);
-  const make = () => indexedDbBackend('held-journal', indexedDB);
+  const make = () => indexedDbBackend('held-journal', indexedDB, IDBKeyRange);
   await (await openStoreWith(seed(), make(), options)).flush();
   const closingTab = make();
   const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
@@ -945,7 +945,7 @@ test('a reload that leaves only the selection unsaved drops the close journal of
 
 test('a journal rewritten while its replay receipt is read is kept, not removed with the old one', async (t) => {
   const localStorage = journalStorage(t);
-  const make = () => indexedDbBackend('rewritten-journal', indexedDB);
+  const make = () => indexedDbBackend('rewritten-journal', indexedDB, IDBKeyRange);
   await (await openStoreWith(seed(), make(), options)).flush();
   const { revision } = await make().load();
   const legacy = 'rewritten-journal:pending:v1tab';
