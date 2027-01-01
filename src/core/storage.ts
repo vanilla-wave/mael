@@ -1,8 +1,8 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
 import { recoverEdits } from './recovery';
 import {
-  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncQuery, type SyncRead,
-  type WriteBatch, type Written,
+  StaleWrite, changesNotes, listeners, notesChange, readChange, syncToken, touched, type Loaded, type LoadedNotes, type NotesChange,
+  type SyncBackend, type SyncQuery, type SyncRead, type WriteBatch, type Written,
 } from './backend';
 
 const DB_NAME = 'listy';
@@ -184,6 +184,29 @@ export function indexedDbBackend(
     }
   }
 
+  /** Journals of other tabs the last full read could not read, with what they held then. */
+  let unreadable = new Map<string, string>();
+  /**
+   * Whether journals of other tabs differ from what the last full read found, so that only another full read
+   * shows them right: an unreadable one gone, emptied or changed (else its warning would stay), or one that
+   * is neither unreadable nor awaited, such as one left by a tab closed since or rewritten after a replay. A
+   * journal whose lock this tab awaits is heard of when the lock is freed. Without locks a journal is
+   * replayed on every full read, as its tab may have closed any time.
+   */
+  function unseenJournal(): boolean {
+    if (!journal) return false;
+    const storage = journal;
+    try {
+      for (const [id, raw] of unreadable) if (storage.getItem(id) !== raw) return true;
+      return Object.keys(storage).some((id) =>
+        id.startsWith(prefix) && id !== key && !unreadable.has(id) && !(locks && awaited.has(id)) &&
+        // An empty one holds nothing to replay, as in recover().
+        !!storage.getItem(id));
+    } catch {
+      return false;
+    }
+  }
+
   const awaited = new Set<string>();
   function awaitLock(id: string) {
     if (!locks || awaited.has(id)) return;
@@ -257,6 +280,8 @@ export function indexedDbBackend(
         failed = true;
       }
     }
+    // A read that failed leaves what this tab remembers as it was: the next commit finds the same difference.
+    if (!failed) unreadable = new Map(unreadableJournals);
     return { ...data, recoveryFailed: failed, unreadableJournals };
   }
 
@@ -351,13 +376,28 @@ export function indexedDbBackend(
     };
   }
 
-  // Other tabs learn about sync commits here. Their own note writes reach a tab as StaleWrite.
-  const watchers = listeners();
+  async function loadNotes(ids: readonly string[]): Promise<LoadedNotes> {
+    const d = await open();
+    const tx = d.transaction([NOTES, META], 'readonly');
+    const notesStore = tx.objectStore(NOTES);
+    const revision = tx.objectStore(META).get(REVISION_KEY);
+    const reads = [...new Set(ids)].map((id) => [id, notesStore.get(id)] as const);
+    await done(tx);
+    return {
+      revision: revision.result ?? '',
+      notes: reads.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]),
+      stale: unseenJournal(),
+    };
+  }
+
+  // Other tabs learn about sync commits here, and what they changed. Their own note writes reach a tab
+  // as StaleWrite. A message that says no change (an older version's revision) means anything may have changed.
+  const watchers = listeners<[NotesChange?]>();
   let channel: BroadcastChannel | null = null;
-  function watch(changed: () => void): () => void {
+  function watch(changed: (change?: NotesChange) => void): () => void {
     if (!channel && typeof BroadcastChannel === 'function') {
       channel = new BroadcastChannel(name + ':sync');
-      channel.onmessage = () => watchers.notify();
+      channel.onmessage = (event) => watchers.notify(readChange(event.data));
       (channel as { unref?: () => void }).unref?.();
     }
     const stop = watchers.add(changed);
@@ -399,8 +439,9 @@ export function indexedDbBackend(
     if (stale) throw new StaleWrite();
     tell('synced');
     if (!changesNotes(commit)) return;
-    watchers.notify();
-    announce(commit.nextRevision);
+    const change = notesChange(commit);
+    watchers.notify(change);
+    announce(change);
   };
 
   // Other tabs' engines learn about every write here, on a channel of its own: stores listen only to
@@ -433,8 +474,8 @@ export function indexedDbBackend(
     }
   }
 
-  /** Tells other tabs that notes changed outside their own writes. */
-  function announce(revision: string) {
+  /** Tells other tabs that notes changed outside their own writes: what changed, or a bare revision when anything may have. */
+  function announce(revision: string | NotesChange) {
     try {
       const sender = channel ?? new BroadcastChannel(name + ':sync');
       sender.postMessage(revision);
@@ -449,6 +490,7 @@ export function indexedDbBackend(
     write,
     readSync,
     commitSync,
+    loadNotes,
     watch,
     written: listen,
     nudge: (what) => tell(what),
