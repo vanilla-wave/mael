@@ -24,6 +24,36 @@ async function meta(tx: Transaction, key: string): Promise<string> {
 
 const localWrites = async (tx: Transaction) => Number(await meta(tx, LOCAL_WRITES_KEY)) || 0;
 
+/** The first key after every key that starts with `prefix`, in SQLite's order of text (UTF-8 bytes, so code points); null: none. */
+function after(prefix: string): string | null {
+  const points = [...prefix];
+  for (let i = points.length - 1; i >= 0; i--) {
+    const point = points[i].codePointAt(0)!;
+    if (point < 0x10ffff) return points.slice(0, i).join('') + String.fromCodePoint(point === 0xd7ff ? 0xe000 : point + 1);
+  }
+  return null;
+}
+
+/** Rows read at a time from a range: each part comes in an answer of its own, so none holds the JS thread long. */
+const PART = 200;
+
+/** The sync records a pattern (see SyncQuery) matches: a key, or the range of keys a prefix begins, in parts. */
+async function records(tx: Transaction, columns: 'key' | 'key, value', pattern: string): Promise<MetaRow[]> {
+  if (!pattern.endsWith('*')) return tx.getAllAsync<MetaRow>(`SELECT ${columns} FROM sync WHERE key = ?`, pattern);
+  const prefix = pattern.slice(0, -1);
+  const end = after(prefix);
+  const out: MetaRow[] = [];
+  for (let from = prefix, first = true; ; first = false) {
+    const part = await tx.getAllAsync<MetaRow>(
+      `SELECT ${columns} FROM sync WHERE key ${first ? '>=' : '>'} ?${end === null ? '' : ' AND key < ?'} ORDER BY key LIMIT ${PART}`,
+      ...(end === null ? [from] : [from, end]),
+    );
+    out.push(...part);
+    if (part.length < PART) return out;
+    from = part[part.length - 1].key;
+  }
+}
+
 async function each(tx: Transaction, sql: string, rows: SQLite.SQLiteBindValue[][]): Promise<void> {
   if (!rows.length) return;
   const statement = await tx.prepareAsync(sql);
@@ -136,9 +166,9 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
       if (marks.length) written.notify('saved');
     },
 
-    async readSync(ids = []): Promise<SyncRead> {
+    async readSync(ids = [], query = {}): Promise<SyncRead> {
       const d = await open();
-      const read: SyncRead = { revision: '', syncRevision: '', pending: [], notes: [], records: [] };
+      const read: SyncRead = { revision: '', syncRevision: '', pending: [], notes: [], records: [], keys: [] };
       await transaction(file, d, async (tx) => {
         read.revision = await meta(tx, REVISION_KEY);
         read.syncRevision = syncToken(await meta(tx, SYNC_REVISION_KEY), await localWrites(tx));
@@ -146,11 +176,14 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
         const rows = ids === 'all'
           ? await tx.getAllAsync<Row>('SELECT id, data FROM notes')
           : await tx.getAllAsync<Row>(
-            'SELECT id, data FROM notes WHERE id IN (SELECT id FROM pending UNION SELECT value FROM json_each(?))',
+            `SELECT id, data FROM notes WHERE id IN (${query.pendingNotes === false ? '' : 'SELECT id FROM pending UNION '}SELECT value FROM json_each(?))`,
             JSON.stringify(ids),
           );
         read.notes = rows.map((r) => [r.id, r.data]);
-        read.records = (await tx.getAllAsync<MetaRow>('SELECT key, value FROM sync')).map((r) => [r.key, r.value]);
+        for (const pattern of query.records ?? ['*']) {
+          for (const r of await records(tx, 'key, value', pattern)) read.records.push([r.key, r.value]);
+        }
+        for (const pattern of query.keys ?? []) for (const r of await records(tx, 'key', pattern)) read.keys.push(r.key);
       });
       return read;
     },

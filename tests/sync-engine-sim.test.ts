@@ -269,7 +269,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       tab.hang = false;
       await new Promise<void>((resolve) => late.push(resolve));
     };
-    const readSync: SyncBackend['readSync'] = async (ids) => {
+    const readSync: SyncBackend['readSync'] = async (ids, query) => {
       const slowly = tab.lateRead;
       tab.lateRead = false;
       await hold();
@@ -279,7 +279,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       }
       // Now and then storage does not answer a read.
       if (faults && rnd() < 0.03) throw new Error('Storage busy');
-      const read = await backend.readSync(ids);
+      const read = await backend.readSync(ids, query);
       if (slowly) await ticks(80);
       return read;
     };
@@ -297,6 +297,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         return t;
       },
       clearTimer: (t) => void timers.delete(t as object),
+      pause: () => new Promise<void>((resolve) => setImmediate(resolve)),
     });
     // What this tab's pulls brought from the cloud: listed to read, or read. "synced" must have applied it.
     const engine = tab.engine as unknown as { pull: (...a: unknown[]) => Promise<{ files: Record<string, { ids: string[] }> }> };
@@ -775,6 +776,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   tab.engine = new SyncEngine({
     backend: fresh, provider: providerFor(tab, { refusesSnapshots: false, awayUntil: 0 }), account: 'google:1', locks: null,
     random: rnd, now: () => clock.now, snapshotEvery: 1e9, setTimer: () => ({}), clearTimer: () => {},
+    pause: () => new Promise<void>((resolve) => setImmediate(resolve)),
   });
   await tab.engine.connect();
   tab.engine.stop();

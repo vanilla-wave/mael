@@ -1,8 +1,8 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
 import { recoverEdits } from './recovery';
 import {
-  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
-  type Written,
+  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncQuery, type SyncRead,
+  type WriteBatch, type Written,
 } from './backend';
 
 const DB_NAME = 'listy';
@@ -32,6 +32,54 @@ function fingerprint(text: string): string {
   return `${(hash >>> 0).toString(36)}.${text.length}`;
 }
 
+/** The first key after every key that starts with `prefix`, in IndexedDB's order of strings (by UTF-16 code units); null: none. */
+function after(prefix: string): string | null {
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    const unit = prefix.charCodeAt(i);
+    if (unit < 0xffff) return prefix.slice(0, i) + String.fromCharCode(unit + 1);
+  }
+  return null;
+}
+
+/** Records read at a time from a range: each part arrives in a callback of its own, so none holds the page long. */
+const PART = 200;
+
+/**
+ * Reads the records of `store` that `pattern` (see SyncQuery) matches, inside the transaction: into `values`
+ * as [key, value], or only their keys into `keys`.
+ */
+function select(store: IDBObjectStore, range: typeof IDBKeyRange | undefined, pattern: string, values: Array<[string, unknown]> | null, keys?: string[]) {
+  if (!pattern.endsWith('*')) {
+    const found = values ? store.get(pattern) : store.getKey(pattern);
+    found.onsuccess = () => {
+      if (found.result === undefined) return;
+      if (values) values.push([pattern, found.result]);
+      else keys!.push(pattern);
+    };
+    return;
+  }
+  const prefix = pattern.slice(0, -1);
+  const end = after(prefix);
+  const part = (from: string, open: boolean) => {
+    // Without IDBKeyRange (only a test's IndexedDB lacks it) the whole store is read at once, and filtered.
+    const within = !range ? undefined : end === null ? range.lowerBound(from, open) : range.bound(from, end, open, true);
+    const found = store.getAllKeys(within, range ? PART : undefined);
+    const got = values && store.getAll(within, range ? PART : undefined);
+    (got ?? found).onsuccess = () => {
+      const list = found.result;
+      for (let i = 0; i < list.length; i++) {
+        const key = String(list[i]);
+        if (range || key.startsWith(prefix)) {
+          if (values) values.push([key, got!.result[i]]);
+          else keys!.push(key);
+        }
+      }
+      if (range && list.length === PART) part(String(list[list.length - 1]), true);
+    };
+  };
+  part(prefix, false);
+}
+
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
@@ -40,7 +88,10 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): SyncBackend & { close(): void } {
+/** `keyRange`: IDBKeyRange of the same implementation as `factory`, for reads of a range of records. */
+export function indexedDbBackend(
+  name: string = DB_NAME, factory?: IDBFactory, keyRange: typeof IDBKeyRange | undefined = (globalThis as { IDBKeyRange?: typeof IDBKeyRange }).IDBKeyRange,
+): SyncBackend & { close(): void } {
   let db: Promise<IDBDatabase> | null = null;
 
   function open(): Promise<IDBDatabase> {
@@ -264,34 +315,39 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     return { revision: revision ?? '', initialized: init === true, notes, ui: ui ?? null };
   }
 
-  async function readSync(ids: readonly string[] | 'all' = []): Promise<SyncRead> {
+  async function readSync(ids: readonly string[] | 'all' = [], query: SyncQuery = {}): Promise<SyncRead> {
     const d = await open();
     const tx = d.transaction([NOTES, META, PENDING, SYNC], 'readonly');
     const notesStore = tx.objectStore(NOTES);
     const meta = tx.objectStore(META);
+    const sync = tx.objectStore(SYNC);
     const revision = meta.get(REVISION_KEY);
     const syncRevision = meta.get(SYNC_REVISION_KEY);
     const localWrites = meta.get(LOCAL_WRITES_KEY);
-    const recordKeys = tx.objectStore(SYNC).getAllKeys();
-    const recordValues = tx.objectStore(SYNC).getAll();
+    const records: Array<[string, unknown]> = [];
+    const keys: string[] = [];
+    for (const pattern of query.records ?? ['*']) select(sync, keyRange, pattern, records);
+    for (const pattern of query.keys ?? []) select(sync, keyRange, pattern, null, keys);
     const pending = tx.objectStore(PENDING).getAllKeys();
-    const all = ids === 'all' ? [notesStore.getAllKeys(), notesStore.getAll()] as const : null;
+    const all: Array<[string, unknown]> | null = ids === 'all' ? [] : null;
+    if (all) select(notesStore, keyRange, '*', all);
     const some: Array<[string, IDBRequest]> = [];
     // Request notes from inside the transaction, as soon as the marks are known.
     pending.onsuccess = () => {
       if (all) return;
-      for (const id of new Set([...pending.result.map(String), ...ids])) some.push([id, notesStore.get(id)]);
+      const marked = query.pendingNotes === false ? [] : pending.result.map(String);
+      for (const id of new Set([...marked, ...ids])) some.push([id, notesStore.get(id)]);
     };
     await done(tx);
     const notes: Array<[string, unknown]> = all
-      ? all[0].result.map((key, i) => [String(key), all[1].result[i]])
-      : some.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]);
+      ?? some.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]);
     return {
       revision: revision.result ?? '',
       syncRevision: syncToken(syncRevision.result ?? '', localWrites.result ?? 0),
       pending: pending.result.map(String),
       notes,
-      records: recordKeys.result.map((key, i) => [String(key), recordValues.result[i]]),
+      records: records as Array<[string, string]>,
+      keys,
     };
   }
 

@@ -98,13 +98,13 @@ async function run(seed: number, steps: number) {
   };
   const engineFor = (backend: ReturnType<typeof memoryBackend>, quiet: number) => new SyncEngine({
     backend, provider, account: 'google:1', locks: null, random: rnd, editDelay: 3000, interval: INTERVAL,
-    snapshotEvery: SNAP, quiet, now: () => clock.now, setTimer: () => ({}), clearTimer: () => {},
+    snapshotEvery: SNAP, quiet, now: () => clock.now, setTimer: () => ({}), clearTimer: () => {}, pause: tick,
   });
   const device = async (id: string | null): Promise<Device> => {
     const backend = memoryBackend();
     const write = backend.commitSync.bind(backend), load = backend.readSync.bind(backend);
     backend.commitSync = async (x) => { if (maybe(WF)) throw new Error('disk'); return write(x); };
-    backend.readSync = async (x) => { if (maybe(0.3)) await tick(); return load(x); };
+    backend.readSync = async (x, q) => { if (maybe(0.3)) await tick(); return load(x, q); };
     const store = await openStoreWith({ notes: id ? { [id]: plain(id) } : {}, selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
     const quiet = pick([0, 60_000]);

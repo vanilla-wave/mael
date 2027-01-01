@@ -4,7 +4,7 @@
 // on the phone. A browser profile is one IndexedDB name plus one localStorage; tabs share both.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { indexedDB } from 'fake-indexeddb';
+import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
 import { openStoreWith, type Store, type SyncBackend, type SyncRead } from '../src/core';
 import { indexedDbBackend } from '../src/core/storage';
 import { seed } from '../src/seed';
@@ -101,6 +101,8 @@ type Tab = {
   /** Who answers this tab's next sign-in window. */
   answer(...answers: Array<FakeDrive | 'close'>): void;
   reads: () => number;
+  /** Sync reads of this tab that answered, and the notes and sync records they returned. */
+  read: () => { answered: number; notes: number; records: number };
   loads: () => number;
   close(): void;
 };
@@ -126,11 +128,19 @@ function profile() {
     storage,
     web,
     async tab(platform: Platform = web(), extra: Partial<CloudSyncOptions> = {}): Promise<Tab> {
-      const backend = indexedDbBackend(name, indexedDB);
+      const backend = indexedDbBackend(name, indexedDB, IDBKeyRange);
       let reads = 0;
       let loads = 0;
+      const read = { answered: 0, notes: 0, records: 0 };
       const readSync = backend.readSync;
-      backend.readSync = (ids) => (reads++, readSync(ids));
+      backend.readSync = async (ids, query) => {
+        reads++;
+        const r = await readSync(ids, query);
+        read.answered++;
+        read.notes += r.notes.length;
+        read.records += r.records.length;
+        return r;
+      };
       const load = backend.load;
       backend.load = () => (loads++, load());
       const store = await openStoreWith(seed, backend, { saveDelay: 5 });
@@ -144,7 +154,7 @@ function profile() {
         ...extra,
       });
       const tab: Tab = {
-        backend, store, sync, answer: platform.answer, reads: () => reads, loads: () => loads,
+        backend, store, sync, answer: platform.answer, reads: () => reads, read: () => ({ ...read }), loads: () => loads,
         close() {
           sync.close();
           backend.close();
@@ -212,6 +222,33 @@ test('a notebook that is not connected makes no request, also while another tab 
   assert.equal(alice.requests.length + bob.requests.length, 0);
   // One look at launch per tab; typing elsewhere reads nothing more here.
   assert.equal(tab.reads(), 1);
+});
+
+test('a launch learns the binding from the state alone: no note, and no other record, however much is unsent', async () => {
+  accounts();
+  const p = profile();
+  const first = await p.tab();
+  for (const id of Object.keys(seed.notes)) await edit(first, id, 'Не отправлено ' + id);
+  first.close();
+  const tab = await p.tab();
+  await until('the launch read', () => tab.read().answered >= 1);
+  await pause(100);
+  assert.equal(tab.reads(), 1);
+  assert.deepEqual(tab.read(), { answered: 1, notes: 0, records: 0 }, 'not connected, every page unsent');
+  await connect(tab, alice);
+  await until('synced', () => state(tab) === 'synced');
+  tab.close();
+  const again = await p.tab();
+  await edit(again, 'weekly', 'Не отправлено');
+  await until('the launch read', () => again.read().answered >= 1);
+  await pause(100);
+  await until('every read answered', () => again.read().answered === again.reads());
+  const reads = again.reads();
+  assert.ok(reads >= 1);
+  // The launch, the engine's look and the rebuild for its first exchange: the state once each, the pages once.
+  assert.equal(again.read().notes, 0, 'no note read');
+  assert.ok(again.read().records <= reads + Object.keys(seed.notes).length + 2, JSON.stringify([reads, again.read()]));
+  again.close();
 });
 
 test('connecting: a sign-in, a count, and only the confirmation connects; edits then travel', async () => {
@@ -696,8 +733,8 @@ test('a disconnect meant for one account that meets another for a moment, then i
     if (stage === 0 && c.removeRecords?.length) [stage] = [1, await bindTo(BOB.permissionId)];
     return commit(c);
   };
-  a.backend.readSync = async (ids) => {
-    const read = await readSync(ids);
+  a.backend.readSync = async (ids, query) => {
+    const read = await readSync(ids, query);
     // That read shows Bob; right after it, Alice is back.
     if (stage === 1) [stage] = [2, await bindTo(ALICE.permissionId)];
     return read;
@@ -731,8 +768,8 @@ test('a disconnect meant for one account that meets another for a moment, then n
     }
     return commit(c);
   };
-  a.backend.readSync = async (ids) => {
-    const read = await readSync(ids);
+  a.backend.readSync = async (ids, query) => {
+    const read = await readSync(ids, query);
     // That read shows Bob; right after it, the other tab disconnects.
     if (stage === 1) {
       stage = 2;
@@ -784,10 +821,10 @@ test('a launch whose first read of the connection fails still syncs once storage
   await connect(first, alice);
   first.close();
   let failures = 1;
-  const backend = indexedDbBackend(p.name, indexedDB);
+  const backend = indexedDbBackend(p.name, indexedDB, IDBKeyRange);
   const store = await openStoreWith(seed, backend, { saveDelay: 5 });
   const readSync = backend.readSync;
-  backend.readSync = (ids) => (failures-- > 0 ? Promise.reject(new Error('busy')) : readSync(ids));
+  backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('busy')) : readSync(ids, query));
   const platform = p.web();
   const sync = cloudSync({ backend, signIn: platform.signIn, memory: p.storage, engine: { editDelay: 30, interval: 1e9, lockName: p.name } });
   cleanups.push(() => (sync.close(), backend.close()));
@@ -1100,7 +1137,7 @@ test('a cancel whose read of the binding fails afterwards leaves no account once
   await until('joining', () => alice.requests.some((r) => r.path === '/drive/v3/changes/startPageToken'));
   const readSync = tab.backend.readSync;
   let failures = 3;
-  tab.backend.readSync = (ids) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids));
+  tab.backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids, query));
   await offer.cancel();
   await assert.rejects(connecting);
   await until('settled once storage answers', () => p.storage.getItem('mael:google-account') === null, 4000);
@@ -1165,11 +1202,11 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
     // As the app: the desktop window settles its sign-in at launch.
     const tab = await p.tab(platform, { alone: desk });
     for (const name of ['readSync', 'commitSync'] as const) {
-      const method = tab.backend[name] as (x: unknown) => Promise<unknown>;
-      (tab.backend as unknown as Record<string, unknown>)[name] = async (x: unknown) => {
+      const method = tab.backend[name] as (...args: unknown[]) => Promise<unknown>;
+      (tab.backend as unknown as Record<string, unknown>)[name] = async (...args: unknown[]) => {
         if (faulty) await pause(r() * 4);
         if (faulty && r() < rate) throw new Error('storage');
-        return method.call(tab.backend, x);
+        return method.apply(tab.backend, args);
       };
     }
     return tab;
@@ -1623,7 +1660,7 @@ test('a disconnect during the first exchange whose later reads fail ends off at 
     await commitSync(commit);
     if (commit.removeRecords?.includes('state')) broken = true;
   };
-  tab.backend.readSync = (ids) => (broken ? Promise.reject(new Error('storage')) : readSync(ids));
+  tab.backend.readSync = (ids, query) => (broken ? Promise.reject(new Error('storage')) : readSync(ids, query));
   await tab.sync.disconnect();
   assert.equal(state(tab), 'off', 'not "working"');
   tab.backend.readSync = readSync;
@@ -1674,7 +1711,7 @@ test('a disconnect whose later reads fail still follows a connection another tab
   let down = false;
   let joined: Promise<unknown> = Promise.resolve();
   // A failing read takes a moment, as a busy database does.
-  a.backend.readSync = (ids) => (down ? pause(10).then(() => Promise.reject(new Error('storage'))) : readSync(ids));
+  a.backend.readSync = (ids, query) => (down ? pause(10).then(() => Promise.reject(new Error('storage'))) : readSync(ids, query));
   a.backend.commitSync = async (commit) => {
     await commitSync(commit);
     if (commit.removeRecords?.includes('state')) {

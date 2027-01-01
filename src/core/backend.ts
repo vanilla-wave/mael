@@ -60,9 +60,28 @@ export type SyncRead = {
   pending: string[];
   /** Raw records of the pending and the requested notes. A missing id has no record. */
   notes: Array<[string, unknown]>;
-  /** Every sync record. Opaque here. */
+  /** The sync records asked for (see SyncQuery), by default every one. Opaque here. */
   records: Array<[string, string]>;
+  /** The keys of the sync records asked for without their values. */
+  keys: string[];
 };
+
+/**
+ * What a sync read returns besides the revisions and the pending ids. A pattern is a record key, or a
+ * prefix followed by '*' ('*' alone: every record). A backend may return more than was asked for, and a
+ * record that patterns overlap on more than once.
+ */
+export type SyncQuery = {
+  /** Records returned with their values. Default: every one. */
+  records?: readonly string[];
+  /** Records of which only the keys are returned, in `keys`. */
+  keys?: readonly string[];
+  /** False: the notes of the pending ids are not returned, only their ids. Default: true. */
+  pendingNotes?: boolean;
+};
+
+/** Whether `key` matches a pattern of a SyncQuery. */
+export const matches = (pattern: string, key: string) => (pattern.endsWith('*') ? key.startsWith(pattern.slice(0, -1)) : key === pattern);
 
 export type SyncCommit = {
   /** Both from the SyncRead this commit is based on; StaleWrite when either changed. */
@@ -90,8 +109,8 @@ export type Written = 'saved' | 'edited' | 'synced' | 'wake' | 'sync';
 
 /** Storage that keeps sync records and pending marks in the same database as the notes. */
 export type SyncBackend = Backend & {
-  /** `ids`: notes to return besides the pending ones, or 'all'. */
-  readSync(ids?: readonly string[] | 'all'): Promise<SyncRead>;
+  /** `ids`: notes to return besides the pending ones, or 'all'. `query`: which records, and whether the pending notes. */
+  readSync(ids?: readonly string[] | 'all', query?: SyncQuery): Promise<SyncRead>;
   /** Applies the whole commit atomically or nothing. */
   commitSync(commit: SyncCommit): Promise<void>;
   watch(changed: () => void): () => void;
@@ -187,12 +206,15 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       if (batch.initialize) data.initialized = true;
       if (marks.length) written.notify('saved');
     },
-    async readSync(ids = []) {
+    async readSync(ids = [], query = {}) {
       const pending = [...data.pending];
-      const wanted = ids === 'all' ? data.notes.keys() : new Set([...pending, ...ids]);
+      const wanted = ids === 'all' ? data.notes.keys() : new Set([...(query.pendingNotes === false ? [] : pending), ...ids]);
       const notes: Array<[string, unknown]> = [];
       for (const id of wanted) if (data.notes.has(id)) notes.push([id, data.notes.get(id)]);
-      return { revision: data.revision, syncRevision: syncToken(data.syncRevision, data.localWrites), pending, notes, records: [...data.records] };
+      const asked = (patterns: readonly string[] | undefined, key: string) => !patterns || patterns.some((p) => matches(p, key));
+      const records = [...data.records].filter(([key]) => asked(query.records, key));
+      const keys = query.keys ? [...data.records.keys()].filter((key) => asked(query.keys, key)) : [];
+      return { revision: data.revision, syncRevision: syncToken(data.syncRevision, data.localWrites), pending, notes, records, keys };
     },
     async commitSync(commit) {
       if (commit.revision !== data.revision || commit.syncRevision !== syncToken(data.syncRevision, data.localWrites)) throw new StaleWrite();

@@ -1,7 +1,7 @@
 import type { Note } from '../core';
 import {
-  FORMAT, canonical, encodePacket, isDevice, parsePacket, readPage, readSnapshot, readable, rootFields, wireVersion,
-  type Clock, type PageChange, type Packet, type SyncSnapshot, type Version,
+  FORMAT, canonical, complete, encodePacket, isDevice, parsePacket, readPage, readSnapshot, readable, readingSnapshot, rootFields,
+  wireVersion, type Clock, type PageChange, type Packet, type SyncSnapshot, type Version,
 } from './merge-format';
 
 export * from './merge-format';
@@ -210,7 +210,9 @@ function prune(id: string, versions: Version[]): Version[] {
   // Everything a permanent deletion has seen is gone, whatever came after it: a device that applied the
   // deletion dropped those versions then, so a join of two version lists must drop them too.
   const gone = (x: Version) => (x.root ? tombstones.length > 0 : tombstones.some((d) => before(x, d)));
-  return versions.filter((x) => keep.has(x) && !gone(x)).sort(rank);
+  const kept = versions.filter((x) => keep.has(x) && !gone(x)).sort(rank);
+  // Nothing to drop: the same list, whose merge is known already.
+  return kept.length === versions.length && kept.every((x, i) => x === versions[i]) ? versions : kept;
 }
 
 function changedKeys(a: Note, b: Note, ignore: string[]): string[] {
@@ -221,6 +223,11 @@ function changedKeys(a: Note, b: Note, ignore: string[]): string[] {
 }
 
 type Tx = { prior: Map<string, Note | undefined>; edges: Set<string>; records: Set<string> };
+
+type Saved = {
+  clock: Clock; next: number; queue: Map<string, Packet>; broken: Set<string>;
+  pages: Map<string, Version[] | undefined>; notes: Map<string, Note | undefined>;
+};
 
 /**
  * The merge state of one device. Deterministic and free of I/O. Work per packet is proportional to
@@ -243,6 +250,8 @@ export class Replica {
   private notes = new Map<string, Note>();
   /** One page per cycle of parents, shown at the root. */
   private broken = new Set<string>();
+  /** Since checkpoint(): what it was, and the old entries of every page changed since. */
+  private saved: Saved | null = null;
 
   private constructor(device: string, next: number) {
     if (!isDevice(device)) throw new TypeError('Invalid device id');
@@ -261,24 +270,59 @@ export class Replica {
    * that call makes takes the next number after them.
    */
   static fromSnapshot(device: string, snapshot: SyncSnapshot): Replica {
+    return complete(Replica.loading(device, snapshot));
+  }
+
+  /**
+   * fromSnapshot, a step per page. `entry`, when given, turns each item of `snapshot.pages` into the page
+   * entry to read, and the replica takes over the snapshot and what `entry` returns: the caller, who just
+   * read them from JSON, keeps nothing of them. Otherwise the replica reads a plain copy of each.
+   */
+  static *loading(device: string, snapshot: SyncSnapshot, entry?: (item: unknown) => unknown): Generator<void, Replica> {
     // A plain, checked copy: the replica never shares objects with its caller.
-    const checked = readSnapshot(JSON.parse(JSON.stringify(encodeable(snapshot))));
+    const checked = yield* (entry ? readingSnapshot(snapshot, entry) : readingSnapshot(plain({ ...snapshot, pages: [] }, snapshot.pages), plainEntry));
     if (!checked.ok) throw new TypeError(`Snapshot is ${checked.error}`);
     const replica = new Replica(device, (checked.value.clock[device] ?? 0) + 1);
-    replica.load(checked.value);
+    yield* replica.load(checked.value);
     return replica;
   }
 
   static restore(saved: SavedReplica): Replica {
+    return complete(Replica.restoring(saved));
+  }
+
+  /** restore, a step per page; `entry` as for loading(). */
+  static *restoring(saved: SavedReplica, entry?: (item: unknown) => unknown): Generator<void, Replica> {
     if (!Number.isSafeInteger(saved.next) || saved.next < 1) throw new TypeError('Saved replica is malformed');
-    const replica = Replica.fromSnapshot(saved.device, saved.snapshot);
+    const replica = yield* Replica.loading(saved.device, saved.snapshot, entry);
     replica.next = Math.max(replica.next, saved.next);
     for (const p of saved.waiting) {
+      yield;
       const checked = parsePacket(encodePacket(p));
       if (!checked.ok) throw new TypeError(`Waiting packet is ${checked.error}`);
       replica.queue.set(versionKey(p), checked.value);
     }
     return replica;
+  }
+
+  /**
+   * Remembers the replica as it is: undo() puts it back so, with work that grows only with what changed
+   * since, and keep() forgets it. Only the last checkpoint can be undone.
+   */
+  checkpoint(): { undo(): void; keep(): void } {
+    const saved: Saved = { clock: { ...this.clock }, next: this.next, queue: new Map(this.queue), broken: new Set(this.broken), pages: new Map(), notes: new Map() };
+    this.saved = saved;
+    return {
+      undo: () => {
+        if (this.saved !== saved) throw new Error('Only the last checkpoint can be undone');
+        for (const [id, versions] of saved.pages) if (versions) this.pages.set(id, versions); else this.pages.delete(id);
+        for (const [id, note] of saved.notes) if (note) this.notes.set(id, note); else this.notes.delete(id);
+        [this.clock, this.next, this.queue, this.broken, this.saved] = [saved.clock, saved.next, saved.queue, saved.broken, null];
+      },
+      keep: () => {
+        if (this.saved === saved) this.saved = null;
+      },
+    };
   }
 
   save(): SavedReplica {
@@ -421,7 +465,7 @@ export class Replica {
    * are taken, and the caller goes on under a new id first.
    */
   takeIn(snapshot: SyncSnapshot): { packet: Packet | null; delta: Delta } {
-    const checked = readSnapshot(JSON.parse(JSON.stringify(encodeable(snapshot))));
+    const checked = readSnapshot(plain({ ...snapshot, pages: [] }, snapshot.pages.map(plainEntry)));
     if (!checked.ok) throw new TypeError(`Snapshot is ${checked.error}`);
     // Packets of this device it never made: its numbers are taken, and it must go on under another id.
     if ((checked.value.clock[this.device] ?? 0) > (this.clock[this.device] ?? 0)) throw new TypeError('Snapshot holds packets of this device it did not make');
@@ -443,6 +487,7 @@ export class Replica {
       }
       const pruned = prune(id, joined);
       if (same(pruned.map(wireVersion), mine.map(wireVersion))) continue;
+      this.preserve(id);
       this.pages.set(id, pruned);
       tx.records.add(id);
       this.refresh(tx, id);
@@ -539,12 +584,21 @@ export class Replica {
           ? { device: p.device, seq: p.seq, base: change.base, fields: [], note: null }
           : { device: p.device, seq: p.seq, base: change.base, fields: change.fields, note: change.note };
       }
+      this.preserve(change.id);
       this.pages.set(change.id, prune(change.id, [...old, v]));
       tx.records.add(change.id);
       this.refresh(tx, change.id);
     }
     this.clock[p.device] = p.seq;
     if (p.device === this.device) this.next = Math.max(this.next, p.seq + 1);
+  }
+
+  /** Before a page's entries change: their old values, for undo(). */
+  private preserve(id: string) {
+    const saved = this.saved;
+    if (!saved) return;
+    if (!saved.pages.has(id)) saved.pages.set(id, this.pages.get(id));
+    if (!saved.notes.has(id)) saved.notes.set(id, this.notes.get(id));
   }
 
   private refresh(tx: Tx, id: string) {
@@ -607,15 +661,28 @@ export class Replica {
     }
   }
 
-  private load(snapshot: SyncSnapshot) {
+  private *load(snapshot: SyncSnapshot): Generator<void> {
     this.clock = { ...snapshot.clock };
     const tx = this.begin();
-    for (const [id, versions] of snapshot.pages) this.pages.set(id, prune(id, versions));
-    for (const id of this.pages.keys()) this.refresh(tx, id);
+    for (const [id, versions] of snapshot.pages) {
+      this.pages.set(id, prune(id, versions));
+      yield;
+    }
+    for (const id of this.pages.keys()) {
+      this.refresh(tx, id);
+      yield;
+    }
     this.breakCycles(tx, this.notes.keys());
   }
 }
 
-function encodeable(snapshot: SyncSnapshot): unknown {
-  return { ...snapshot, pages: snapshot.pages.map(([id, vs]) => [id, vs.map(wireVersion)]) };
+/** A plain copy of a snapshot without its pages, with `pages` as given. */
+function plain(header: SyncSnapshot, pages: unknown[]): unknown {
+  return { ...JSON.parse(JSON.stringify(header)), pages };
+}
+
+/** A plain copy of a page entry of a snapshot, as it is written. */
+function plainEntry(entry: unknown): unknown {
+  const [id, versions] = entry as [string, Version[]];
+  return JSON.parse(JSON.stringify([[id, versions.map(wireVersion)]]))[0];
 }

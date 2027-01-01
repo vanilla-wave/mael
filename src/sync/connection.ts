@@ -14,7 +14,7 @@
 // wake() by the app when it comes to the front or the network returns.
 
 import type { Backend, SyncBackend, Written } from '../core';
-import { SyncEngine, boundAccount, type SyncOptions, type SyncPreview, type SyncStatus } from './engine';
+import { BINDING, SyncEngine, boundAccount, type SyncOptions, type SyncPreview, type SyncStatus } from './engine';
 import { googleDriveProvider } from './google/drive';
 import type { GoogleAccount, GoogleSignIn } from './google/signin';
 import { DEFAULT_LIMITS, requestLimits, type RequestLimits } from './limits';
@@ -370,7 +370,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     if (joining || closed) return;
     let id;
     try {
-      id = boundAccount(await (backend as SyncBackend).readSync());
+      id = boundAccount(await (backend as SyncBackend).readSync([], BINDING));
     } catch {
       // Storage did not answer: unknown, and asked again.
       return missed();
@@ -442,7 +442,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       const before = (await google!.account().catch(() => null))?.id;
       let id: string | null;
       try {
-        id = boundAccount(await (backend as SyncBackend).readSync());
+        id = boundAccount(await (backend as SyncBackend).readSync([], BINDING));
       } catch {
         // Asked again, as the binding is: the read that succeeds settles it.
         due = launch && due !== true ? 'launch' : true;

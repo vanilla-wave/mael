@@ -124,6 +124,57 @@ function version(format: unknown): 'newer' | 'ok' | 'malformed' {
   return (format as number) > FORMAT ? 'newer' : 'ok';
 }
 
+/** Bytes decoded per step. */
+const DECODE_STEP = 1 << 16;
+
+/**
+ * UTF-8 as text, a step per 64 KB; null when the bytes are not UTF-8 (a byte order mark stays, as a
+ * character). Plain code, the same everywhere: Hermes may have no TextDecoder.
+ */
+export function* decodingUtf8(bytes: Uint8Array): Generator<void, string | null> {
+  const parts: string[] = [];
+  // What the encoding allows (RFC 3629): no overlong form, no surrogate, nothing above U+10FFFF.
+  const units: number[] = [];
+  const n = bytes.length;
+  let i = 0;
+  let step = DECODE_STEP;
+  while (i < n) {
+    const b = bytes[i];
+    let point: number;
+    if (b < 0x80) {
+      point = b;
+      i += 1;
+    } else {
+      const more = b >= 0xc2 && b <= 0xdf ? 1 : b >= 0xe0 && b <= 0xef ? 2 : b >= 0xf0 && b <= 0xf4 ? 3 : -1;
+      if (more < 0 || i + more >= n) return null;
+      // The second byte's range depends on the first; the others are 80..BF.
+      const low = b === 0xe0 ? 0xa0 : b === 0xf0 ? 0x90 : 0x80;
+      const high = b === 0xed ? 0x9f : b === 0xf4 ? 0x8f : 0xbf;
+      const c1 = bytes[i + 1];
+      if (c1 < low || c1 > high) return null;
+      point = more === 1 ? ((b & 0x1f) << 6) | (c1 & 0x3f) : more === 2 ? ((b & 0x0f) << 12) | ((c1 & 0x3f) << 6) : ((b & 0x07) << 18) | ((c1 & 0x3f) << 12);
+      for (let k = 2; k <= more; k++) {
+        const c = bytes[i + k];
+        if (c < 0x80 || c > 0xbf) return null;
+        point |= (c & 0x3f) << (6 * (more - k));
+      }
+      i += more + 1;
+    }
+    if (point > 0xffff) units.push(0xd800 + ((point - 0x10000) >> 10), 0xdc00 + ((point - 0x10000) & 0x3ff));
+    else units.push(point);
+    if (units.length >= 8192) {
+      parts.push(String.fromCharCode.apply(null, units));
+      units.length = 0;
+    }
+    if (i >= step) {
+      step += DECODE_STEP;
+      yield;
+    }
+  }
+  parts.push(String.fromCharCode.apply(null, units));
+  return parts.join('');
+}
+
 function parseJson(json: string): unknown {
   try {
     return JSON.parse(json);
@@ -185,7 +236,20 @@ export function parseSnapshot(json: string): Parsed<SyncSnapshot> {
   return readSnapshot(raw);
 }
 
+/** Takes every step of work made to be done a few steps at a time, at once, and returns its result. */
+export function complete<T>(steps: Generator<unknown, T>): T {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
 export function readSnapshot(raw: unknown): Parsed<SyncSnapshot> {
+  return complete(readingSnapshot(raw));
+}
+
+/** readSnapshot, a step per page. `copy` gives each page entry as it is to be read, a plain copy say. */
+export function* readingSnapshot(raw: unknown, copy: (entry: unknown) => unknown = (entry) => entry): Generator<void, Parsed<SyncSnapshot>> {
   if (!record(raw)) return { ok: false, error: 'malformed' };
   const v = version(raw.format);
   if (v !== 'ok') return { ok: false, error: v };
@@ -193,7 +257,9 @@ export function readSnapshot(raw: unknown): Parsed<SyncSnapshot> {
   if (raw.kind !== 'snapshot' || !clock || !Array.isArray(raw.pages)) return { ok: false, error: 'malformed' };
   const pages: Array<[string, Version[]]> = [];
   const ids = new Set<string>();
-  for (const entry of raw.pages) {
+  for (const original of raw.pages) {
+    yield;
+    const entry = copy(original);
     if (!Array.isArray(entry) || entry.length !== 2 || !isId(entry[0]) || ids.has(entry[0]) ||
         !Array.isArray(entry[1]) || !entry[1].length) return { ok: false, error: 'malformed' };
     const id: string = entry[0];
