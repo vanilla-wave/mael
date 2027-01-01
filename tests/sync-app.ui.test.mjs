@@ -352,7 +352,10 @@ test('cancel at every step leaves nothing connected; after "Подключить
 
   // "Отмена" at the offer, on a phone: the offer is scrolled into sight with both its buttons.
   await page.setViewportSize(PHONE);
-  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  const consent = await signInWindow(page, 'Подключить Google Drive');
+  // The click scrolled the dialog to its button: back to the top, so that only the offer's own scroll brings it in sight.
+  await settings(page).evaluate((root) => { for (const el of [root, ...root.querySelectorAll('*')]) el.scrollTop = 0; });
+  await allow(consent);
   // "Подключить", not "Отмена": the sign-in's progress has an "Отмена" of its own before the offer comes.
   await atRest(page, 'Подключить');
   for (const name of ['Подключить', 'Отмена']) {
