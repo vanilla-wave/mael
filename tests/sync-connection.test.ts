@@ -38,6 +38,7 @@ function accounts() {
     drive.files.clear();
     drive.log.length = 0;
     drive.requests.length = 0;
+    drive.clearRules();
     drive.user = { ...user };
     drive.token = 'token-' + user.permissionId + '-' + Math.random().toString(36).slice(2);
   }
@@ -657,10 +658,10 @@ test('disconnect and cancel stop a connection that is being made at once; cancel
   tab = await p.tab();
   tab.answer(alice);
   offer = await tab.sync.preview();
-  alice.stall((r) => r.path === '/drive/v3/files');
+  const listing = alice.stall((r) => r.path === '/drive/v3/files');
   connecting = offer.connect();
   connecting.catch(() => {});
-  await pause(100);
+  await listing;
   assert.equal(await outcome(offer.cancel()), 'resolved');
   assert.equal(await outcome(connecting), 'AbortError');
   assert.equal(await outcome(tab.sync.sync()), 'resolved');
@@ -693,10 +694,10 @@ test('a disconnect meant for one account removes nothing once another tab bound 
   const a = await p.tab();
   a.answer(alice);
   const offer = await a.sync.preview();
-  alice.stall((r) => r.path === '/drive/v3/files');
+  const listing = alice.stall((r) => r.path === '/drive/v3/files');
   const connecting = offer.connect();
   connecting.catch(() => {});
-  await pause(100);
+  await listing;
   const b = await p.tab();
   await connect(b, bob);
   assert.equal(await boundTo(b), BOB.permissionId);
@@ -1467,9 +1468,13 @@ test('coming back to the window ends a read that hangs longer than usual', async
   await connect(other, alice);
   const platform = desktop();
   let hang = false;
+  let hanging = false;
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    if (hang && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     return fetch(url, init);
   };
   // A read may take 2 s; one that ran past 50 ms goes on wake().
@@ -1480,7 +1485,9 @@ test('coming back to the window ends a read that hangs longer than usual', async
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   const begun = Date.now();
   const syncing = tab.sync.sync();
-  await pause(120);
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  await until('hanging', () => hanging);
+  await pause(60);
   hang = false;
   tab.sync.wake();
   await syncing;
@@ -1495,10 +1502,13 @@ test('after a long read was cut, the status is no longer offline while the same 
   await connect(other, alice);
   const platform = desktop();
   let mode: 'hang' | 'slow' | null = null;
-  let reading = false;
+  let [hanging, reading] = [false, false];
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (mode === 'hang' && /alt=media/.test(url)) await new Promise(() => {});
+    if (mode === 'hang' && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     if (mode === 'slow' && /alt=media/.test(url)) {
       reading = true;
       await pause(600);
@@ -1512,7 +1522,9 @@ test('after a long read was cut, the status is no longer offline while the same 
   await edit(other, 'weekly', 'Долгая дорога');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   void tab.sync.sync();
-  await pause(120);
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  await until('hanging', () => hanging);
+  await pause(60);
   // The read is cut: offline for a moment, and the same file is read again, slowly this time.
   mode = 'slow';
   tab.sync.wake();
@@ -1553,9 +1565,13 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
   const p = profile();
   const platform = desktop();
   let hang = false;
+  let hanging = false;
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    if (hang && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     return fetch(url, init);
   };
   const limits = { request: 100, per10KB: 10, read: 5000, cutAfter: 50 };
@@ -1568,7 +1584,9 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   // A's read hangs and may wait 5 s; "sync now" in B ends it once it ran past 50 ms.
   void a.sync.sync();
-  await pause(120);
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  await until('hanging', () => hanging);
+  await pause(60);
   hang = false;
   await b.sync.sync();
   await until('arrived', () => title(a, 'weekly') === 'Издалека', 1500);
@@ -1580,9 +1598,13 @@ test('sync now ends a read that hangs and resolves once the exchange after it is
   await connect(other, alice);
   const platform = desktop();
   let hang = false;
+  let hanging = false;
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    if (hang && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     return fetch(url, init);
   };
   const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 100, cutAfter: 50 } });
@@ -1592,9 +1614,12 @@ test('sync now ends a read that hangs and resolves once the exchange after it is
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   // Reads vanish a few times: the engine backs off longer each time.
   for (let n = 0; n < 3; n++) await tab.sync.sync();
+  hanging = false;
   const reading = tab.sync.sync();
   reading.catch(() => {});
-  await pause(70);
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  await until('hanging', () => hanging);
+  await pause(60);
   hang = false;
   await tab.sync.sync();
   assert.equal(title(tab, 'weekly'), 'Наконец');
@@ -1735,6 +1760,7 @@ test('a disconnect whose later reads fail still follows a connection another tab
   await joined;
   [down, a.backend.readSync, a.backend.commitSync] = [false, readSync, commitSync];
   // A asks storage again by itself, and follows B's connection: not "off" for good.
-  await until('a follows', () => state(a) !== 'off', 4000);
+  // Synced, not the "working" of a binding it could not read yet.
+  await until('a follows', () => state(a) === 'synced', 4000);
   assert.equal(await boundTo(a), ALICE.permissionId);
 });

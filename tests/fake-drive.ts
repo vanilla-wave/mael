@@ -162,9 +162,13 @@ export class FakeDrive {
   lose(match: (r: Request) => boolean) {
     this.rules.push({ match, action: 'lose' });
   }
-  /** The next matching request never gets an answer. */
-  stall(match: (r: Request) => boolean) {
-    this.rules.push({ match, action: 'stall' });
+  /** The next matching request never gets an answer. Resolves once it arrived, its body read whole. */
+  stall(match: (r: Request) => boolean): Promise<void> {
+    return new Promise((run) => this.rules.push({ match, action: 'stall', run }));
+  }
+  /** Forgets the faults no request met yet. */
+  clearRules() {
+    this.rules.length = 0;
   }
   /**
    * The next matching request's connection breaks after `keep` bytes of its body: the server acts on
@@ -298,7 +302,7 @@ export class FakeDrive {
 
     const index = this.rules.findIndex((r) => r.match(request));
     const rule = index >= 0 ? this.rules.splice(index, 1)[0] : null;
-    if (rule?.action === 'stall') return;
+    if (rule?.action === 'stall') return rule.run!();
     // Cut short: the connection broke before the whole body arrived. A cut after it is a lost answer.
     const short = rule?.action === 'cut' && rule.keep! < body.length;
     if (short) body = body.subarray(0, rule.keep);

@@ -513,10 +513,10 @@ test('abort at every step is AbortError and leaves no file', () =>
     await p.create('a', large(1));
     const steps = [start, put, (r: Seen) => r.method === 'GET' && r.path.startsWith('/drive/v3/files/')];
     for (const step of steps) {
-      drive.stall(step);
       const controller = new AbortController();
+      // The abort once that step reached Drive: a timer may come before it on a busy machine.
+      void drive.stall(step).then(() => controller.abort());
       const pending = p.create('big', large(), controller.signal);
-      setTimeout(() => controller.abort(), 50);
       const late = new Promise((_, reject) => setTimeout(() => reject(new Error('not aborted in time')), 3000).unref());
       await assert.rejects(Promise.race([pending, late]), isAbort);
     }

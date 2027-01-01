@@ -162,11 +162,18 @@ async function openSettings(page) {
   await settings(page).getByText('Синхронизация', { exact: true }).waitFor();
 }
 const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
-/** Waits until the button is wholly in the window: a scroll into sight, smooth, may run longer on a busy machine. */
+/**
+ * Waits until the button is wholly in the window and has stayed where it is for 200 ms: a scroll into
+ * sight, smooth, may run longer on a busy machine. If it never does, the caller's check of the box says where.
+ */
 const inSight = async (page, name) => page.waitForFunction((el) => {
   const box = el.getBoundingClientRect();
-  return box.top >= 0 && box.bottom <= innerHeight;
-}, await button(page, name).elementHandle(), { polling: 'raf' }).catch(() => {});
+  const at = `${box.top} ${box.bottom}`;
+  if (el.__at !== at) [el.__at, el.__since] = [at, performance.now()];
+  return performance.now() - el.__since >= 200 && box.top >= 0 && box.bottom <= innerHeight;
+}, await button(page, name).elementHandle(), { polling: 'raf', timeout: 5000 }).catch((e) => {
+  if (e.name !== 'TimeoutError') throw e;
+});
 
 /** Presses a button that opens the sign-in window; returns the window. */
 async function signInWindow(page, name) {

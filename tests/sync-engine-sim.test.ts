@@ -86,17 +86,20 @@ async function simulate(seed: number, steps: number, slow: boolean) {
   const ids = random(seed ^ 0x5bd1e995);
   const hex = () => Math.floor(ids() * 2 ** 32).toString(16).padStart(8, '0');
   const uuid = () => `${hex()}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex()}${hex().slice(0, 4)}`;
-  const original = globalThis.crypto.randomUUID;
-  Object.defineProperty(globalThis.crypto, 'randomUUID', { value: uuid, configurable: true, writable: true });
   // The engine cuts long work into slices of a few ms of the real clock: a machine's speed and load would
   // choose where it pauses, and so the run. Each look at the clock is a millisecond later instead.
   let ms = 0;
-  Object.defineProperty(globalThis.performance, 'now', { value: () => ++ms, configurable: true, writable: true });
+  const patches = [[globalThis.crypto, 'randomUUID', uuid], [globalThis.performance, 'now', () => ++ms]] as const;
+  const saved = patches.map(([target, key]) => Object.getOwnPropertyDescriptor(target, key));
   try {
+    for (const [target, key, value] of patches) Object.defineProperty(target, key, { value, configurable: true, writable: true });
     await run(seed, steps, rnd, slow);
   } finally {
-    Object.defineProperty(globalThis.crypto, 'randomUUID', { value: original, configurable: true, writable: true });
-    delete (globalThis.performance as { now?: unknown }).now;
+    patches.forEach(([target, key], i) => {
+      const was = saved[i];
+      if (was) Object.defineProperty(target, key, was);
+      else delete (target as unknown as Record<string, unknown>)[key];
+    });
   }
 }
 

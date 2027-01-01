@@ -420,10 +420,9 @@ test('abort stops a request in flight', () =>
       [(r) => r.method === 'DELETE', (s) => p.remove(f.id, s)],
     ];
     for (const [match, call] of calls) {
-      drive.stall(match);
       const controller = new AbortController();
+      void drive.stall(match).then(() => controller.abort());
       const pending = call(controller.signal);
-      setTimeout(() => controller.abort(), 20);
       const late = new Promise((_, reject) => setTimeout(() => reject(new Error('not aborted in time')), 2000).unref());
       await assert.rejects(Promise.race([pending, late]), (e) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError));
     }
