@@ -1522,3 +1522,38 @@ test('a disconnect during the first exchange: connect does not report a connecti
   assert.equal(state(tab), 'off');
   assert.equal(p.storage.getItem('mael:sync-account'), null);
 });
+
+test('a disconnect whose later reads fail still follows a connection another tab makes meanwhile', async () => {
+  accounts();
+  const p = profile();
+  // Sign-ins of their own: on the web the disconnect's sign-out would end B's too.
+  const [a, b] = [await p.tab(desktop()), await p.tab(desktop())];
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  b.answer(alice);
+  const other = await b.sync.preview();
+  alice.stall(upload);
+  const connecting = offer.connect();
+  connecting.catch(() => {});
+  await until('uploading', () => alice.requests.some(upload));
+  // Once A's disconnect removed the records, A's reads fail for a while, and B connects the notebook.
+  const [readSync, commitSync] = [a.backend.readSync, a.backend.commitSync];
+  let down = false;
+  let joined: Promise<unknown> = Promise.resolve();
+  // A failing read takes a moment, as a busy database does.
+  a.backend.readSync = (ids) => (down ? pause(10).then(() => Promise.reject(new Error('storage'))) : readSync(ids));
+  a.backend.commitSync = async (commit) => {
+    await commitSync(commit);
+    if (commit.removeRecords?.includes('state')) {
+      down = true;
+      joined = other.connect();
+    }
+  };
+  await a.sync.disconnect();
+  await assert.rejects(connecting, { name: 'AbortError' });
+  await joined;
+  [down, a.backend.readSync, a.backend.commitSync] = [false, readSync, commitSync];
+  // A asks storage again by itself, and follows B's connection: not "off" for good.
+  await until('a follows', () => state(a) !== 'off', 4000);
+  assert.equal(await boundTo(a), ALICE.permissionId);
+});

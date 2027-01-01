@@ -266,8 +266,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   /**
    * wake() and sync(), here or from another tab: a file read that has run longer than the plain wait goes
    * (see limits.ts), and the engine goes again at once rather than waiting out the backoff of that read.
+   * True when it ended a read and the engine then exchanged again.
    */
-  /** True when it ended a read and the engine then exchanged again. */
   function cutLongReads(): Promise<boolean> {
     if (!timing.cut() || !engine) return Promise.resolve(false);
     const target = engine;
@@ -540,6 +540,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           if (joining === made) joining = null;
         }
         await refresh();
+        // Ended by a disconnect: that is what it reports, whatever storage said after it.
+        if (disconnected) throw abortError();
         if (unknown) throw new Error('Could not read the connection on this device');
         if (bound === null) throw abortError();
         if (bound !== account.id) throw new AlreadyConnected('The notebook is connected to another account');
@@ -659,7 +661,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           if (unknown) {
             // The records are gone already, removed by the connection's own engine: nothing is left to read.
             if (!removed) throw new Error('Could not read the connection on this device');
-            answered();
+            // Off at once; the retry stays, so that a connection another tab makes meanwhile is followed.
+            unknown = false;
             if (engine) use(null);
             else changed();
           }
