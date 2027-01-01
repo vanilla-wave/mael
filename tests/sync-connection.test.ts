@@ -1202,11 +1202,11 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
     // As the app: the desktop window settles its sign-in at launch.
     const tab = await p.tab(platform, { alone: desk });
     for (const name of ['readSync', 'commitSync'] as const) {
-      const method = tab.backend[name] as (x: unknown) => Promise<unknown>;
-      (tab.backend as unknown as Record<string, unknown>)[name] = async (x: unknown) => {
+      const method = tab.backend[name] as (...args: unknown[]) => Promise<unknown>;
+      (tab.backend as unknown as Record<string, unknown>)[name] = async (...args: unknown[]) => {
         if (faulty) await pause(r() * 4);
         if (faulty && r() < rate) throw new Error('storage');
-        return method.call(tab.backend, x);
+        return method.apply(tab.backend, args);
       };
     }
     return tab;
@@ -1660,7 +1660,7 @@ test('a disconnect during the first exchange whose later reads fail ends off at 
     await commitSync(commit);
     if (commit.removeRecords?.includes('state')) broken = true;
   };
-  tab.backend.readSync = (ids) => (broken ? Promise.reject(new Error('storage')) : readSync(ids));
+  tab.backend.readSync = (ids, query) => (broken ? Promise.reject(new Error('storage')) : readSync(ids, query));
   await tab.sync.disconnect();
   assert.equal(state(tab), 'off', 'not "working"');
   tab.backend.readSync = readSync;
@@ -1711,7 +1711,7 @@ test('a disconnect whose later reads fail still follows a connection another tab
   let down = false;
   let joined: Promise<unknown> = Promise.resolve();
   // A failing read takes a moment, as a busy database does.
-  a.backend.readSync = (ids) => (down ? pause(10).then(() => Promise.reject(new Error('storage'))) : readSync(ids));
+  a.backend.readSync = (ids, query) => (down ? pause(10).then(() => Promise.reject(new Error('storage'))) : readSync(ids, query));
   a.backend.commitSync = async (commit) => {
     await commitSync(commit);
     if (commit.removeRecords?.includes('state')) {

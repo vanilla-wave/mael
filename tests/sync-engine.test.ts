@@ -2674,12 +2674,12 @@ test('a tab halted for another account goes on when the notebook is back, even i
   let fail = false;
   const tab = engineFor({
     ...d.backend,
-    readSync: async (ids) => {
+    readSync: async (ids, query) => {
       if (fail) {
         fail = false;
         throw new Error('Storage busy');
       }
-      return d.backend.readSync(ids);
+      return d.backend.readSync(ids, query);
     },
   }, c.provider);
   tab.start();

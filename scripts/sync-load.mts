@@ -203,10 +203,10 @@ try {
     d.engine.edited();
   };
   clock += 60_000;
-  await edit(a, ids[5000], 'Правка один');
+  await edit(a, ids[ids.length >> 1], 'Правка один');
   await measure('one edit: its exchange', () => a.engine.sync());
   clock += 60_000;
-  await edit(a, ids[5001], 'Правка два');
+  await edit(a, ids[(ids.length >> 1) + 1], 'Правка два');
   await measure('one more edit: its exchange', () => a.engine.sync());
 
   const b = await device('b.db', {});
