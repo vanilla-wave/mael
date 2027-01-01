@@ -1703,9 +1703,20 @@ test('a disconnect whose later reads fail still follows a connection another tab
   b.answer(alice);
   const other = await b.sync.preview();
   alice.stall(upload);
+  // B reads storage only once A's own first exchange hangs. B, signed in on its own, may otherwise follow
+  // A's binding and take the tab lock first: A's connect() then ends before any upload, as it should,
+  // the upload that hangs is B's, and no disconnect ends A's connection while it is made (#15).
+  const readB = b.backend.readSync;
+  let letB = () => {};
+  const later = new Promise<void>((resolve) => (letB = resolve));
+  b.backend.readSync = (ids, query) => later.then(() => readB(ids, query));
   const connecting = offer.connect();
-  connecting.catch(() => {});
+  let settled = false;
+  connecting.then(() => (settled = true), () => (settled = true));
   await until('uploading', () => alice.requests.some(upload));
+  b.backend.readSync = readB;
+  letB();
+  assert.equal(settled, false, 'A is still connecting');
   // Once A's disconnect removed the records, A's reads fail for a while, and B connects the notebook.
   const [readSync, commitSync] = [a.backend.readSync, a.backend.commitSync];
   let down = false;

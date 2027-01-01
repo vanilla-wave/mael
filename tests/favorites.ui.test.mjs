@@ -82,8 +82,16 @@ test('touch favorites have a direct star and a menu, including on narrow phones'
       const favorite = button(name).first();
       const more = favorite.getByRole('button', { name: 'Действия', exact: true });
       await unpin(name).waitFor();
+      // The sidebar slides in for 220 ms, and a star measured on the way can come out 39.99998 wide (#10):
+      // measure once nothing above it is moved any more.
+      await page.waitForFunction(el => {
+        for (let node = el; node; node = node.parentElement) {
+          if (!['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(getComputedStyle(node).transform)) return false;
+        }
+        return true;
+      }, await unpin(name).elementHandle(), { polling: 'raf' });
       const box = await unpin(name).boundingBox();
-      assert.ok(box.width >= 40 && box.height >= 40);
+      assert.ok(box.width >= 40 && box.height >= 40, JSON.stringify(box));
       assert.ok(await favorite.getByText(name, { exact: true }).evaluate(el => el.scrollWidth <= el.clientWidth));
       await more.tap();
       await page.getByRole('menuitem', { name: 'Новая вложенная заметка' }).waitFor();

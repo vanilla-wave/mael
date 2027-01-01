@@ -162,6 +162,11 @@ async function openSettings(page) {
   await settings(page).getByText('Синхронизация', { exact: true }).waitFor();
 }
 const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
+/** Waits until the button is wholly in the window: a scroll into sight, smooth, may run longer on a busy machine. */
+const inSight = async (page, name) => page.waitForFunction((el) => {
+  const box = el.getBoundingClientRect();
+  return box.top >= 0 && box.bottom <= innerHeight;
+}, await button(page, name).elementHandle(), { polling: 'raf' }).catch(() => {});
 
 /** Presses a button that opens the sign-in window; returns the window. */
 async function signInWindow(page, name) {
@@ -265,7 +270,7 @@ test('connect from the settings with a count, an edit reaches the second profile
   await b.page.setViewportSize({ width: 320, height: 640 });
   await sign.click();
   await settings(b.page).getByText('Нужно снова войти в Google').waitFor();
-  await b.page.waitForTimeout(300);
+  await inSight(b.page, 'Войти снова');
   const box = await button(b.page, 'Войти снова').boundingBox();
   assert.ok(box && box.y >= 0 && box.y + box.height <= 640, JSON.stringify(box));
   if (SHOTS) await b.page.screenshot({ path: path.join(SHOTS, '05-signin-opened-from-sign.320.light.png') });
@@ -338,8 +343,8 @@ test('cancel at every step leaves nothing connected; after "Подключить
   await page.setViewportSize({ width: 320, height: 640 });
   await allow(await signInWindow(page, 'Подключить Google Drive'));
   await button(page, 'Отмена').waitFor();
-  await page.waitForTimeout(500);
   for (const name of ['Подключить', 'Отмена']) {
+    await inSight(page, name);
     const box = await button(page, name).boundingBox();
     assert.ok(box && box.y >= 0 && box.y + box.height <= 640, name + ' ' + JSON.stringify(box));
   }

@@ -88,10 +88,15 @@ async function simulate(seed: number, steps: number, slow: boolean) {
   const uuid = () => `${hex()}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex()}${hex().slice(0, 4)}`;
   const original = globalThis.crypto.randomUUID;
   Object.defineProperty(globalThis.crypto, 'randomUUID', { value: uuid, configurable: true, writable: true });
+  // The engine cuts long work into slices of a few ms of the real clock: a machine's speed and load would
+  // choose where it pauses, and so the run. Each look at the clock is a millisecond later instead.
+  let ms = 0;
+  Object.defineProperty(globalThis.performance, 'now', { value: () => ++ms, configurable: true, writable: true });
   try {
     await run(seed, steps, rnd, slow);
   } finally {
     Object.defineProperty(globalThis.crypto, 'randomUUID', { value: original, configurable: true, writable: true });
+    delete (globalThis.performance as { now?: unknown }).now;
   }
 }
 
