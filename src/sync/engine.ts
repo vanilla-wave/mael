@@ -1553,7 +1553,8 @@ export class SyncEngine {
           });
         }
         const notes = new Map(read.notes);
-        const changes: Record<string, unknown> = {};
+        // Ids are data: no prototype to meet one.
+        const changes: Record<string, unknown> = Object.create(null);
         for (const id of read.pending) changes[id] = notes.has(id) ? parseRaw(notes.get(id)) : null;
         const mine = replica.commit(changes as Record<string, Note | null>, this.seed, this.earlier);
         // Own edits first, then the snapshots, as if their packets arrived together with the pulled ones.

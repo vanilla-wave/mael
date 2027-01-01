@@ -710,3 +710,28 @@ test('a page there already, moved under a new page while a join packs, goes in t
   assert.deepEqual(orphans([], await packets(provider), parents), []);
   assert.equal(shown(x).p1.parentId, 'zz');
 });
+
+test('a stored page whose id is "__proto__" is reported and stays pending, after the first connection and after a restart', async () => {
+  const provider = memoryProvider();
+  const x = device(provider, [note('a', 'A'), note('b', 'B')]);
+  x.backend.data.notes.set('__proto__', JSON.stringify(note('__proto__', 'Bad')));
+  x.backend.data.pending.add('__proto__');
+  await x.engine.connect();
+  for (let i = 0; i < 3; i++) await x.engine.sync();
+  const check = (when: string) => {
+    assert.ok(x.backend.data.pending.has('__proto__'), when + ': still pending');
+    const status = x.engine.status();
+    assert.equal(status.state, 'damaged', when + ': ' + JSON.stringify(status));
+    assert.equal(status.page, '__proto__');
+  };
+  check('after connecting');
+  x.engine.stop();
+  x.engine = x.make();
+  x.engine.start();
+  for (let i = 0; i < 3; i++) await x.engine.sync();
+  check('after a restart');
+  const z = device(provider, []);
+  await z.engine.connect();
+  for (let i = 0; i < 3; i++) await z.engine.sync();
+  assert.deepEqual(Object.keys(shown(z)).sort(), ['a', 'b']);
+});
