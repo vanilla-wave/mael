@@ -175,8 +175,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    */
   let making: {
     stop(): void;
-    /** Stops the attempt as engine.disconnect() does: records go, the tab lock stays until they are gone. */
-    disconnect(): Promise<void>;
+    /** Stops the attempt as engine.disconnect() does: records go, the tab lock stays until they are gone. True when its engine did so. */
+    disconnect(): Promise<boolean>;
     settled: Promise<unknown>;
   } | null = null;
   /** The engine of `making` while it joins: storage is not followed meanwhile, and announcements wait for its end. */
@@ -296,7 +296,13 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
   const reading = new Set<{ begun: number; long: boolean; cut(): void }>();
   const spared = new Set<string>();
   function cutLongReads() {
-    for (const read of [...reading]) if (!read.long && now() - read.begun > limits.read) read.cut();
+    let cut = 0;
+    for (const read of [...reading]) if (!read.long && now() - read.begun > limits.read) (read.cut(), cut++);
+    // The exchange it ended backs off as after any 'offline'; once that is in, the engine goes again at once.
+    if (cut && engine) {
+      const target = engine;
+      void target.sync().then(() => target.sync()).catch(() => {});
+    }
   }
   /** The least level whose read limit covers `ms`. */
   const levelFor = (ms: number) => Math.min(MAX_LEVEL, Math.max(0, Math.ceil(Math.log2(ms / limits.read))));
@@ -318,7 +324,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       ended = true;
       controller.abort();
     };
-    const plain = read ? limits.read * 2 ** level : slow(size(init?.body));
+    // At the top level a request's own time comes on top, as for an announced length.
+    const plain = read ? limits.read * 2 ** level + (level === MAX_LEVEL ? limits.request : 0) : slow(size(init?.body));
     let timeout = setTimer(expire, plain);
     const entry = {
       begun,
@@ -347,7 +354,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         : await untilAborted<ArrayBuffer | string>(read ? response.arrayBuffer() : response.text(), controller.signal);
       if (read && response.ok) {
         spared.delete(file);
-        const took = now() - begun;
+        // A clock set back counts as a fast read.
+        const took = Math.max(0, now() - begun);
         slowness = levelFor(4 * took);
         const need = needs.has(file) ? levelFor(2 * took) : 0;
         needs.delete(file);
@@ -461,7 +469,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     // only while the notebook is bound, as no other tab can be signing in for a connection then.
     const launch = !launched;
     launched = true;
-    if (due || (launch && (id !== null || options.alone))) void settleSignIn().catch(() => {});
+    if (due || (launch && (id !== null || options.alone))) void settleSignIn(launch && !due).catch(() => {});
     await learn();
   }
 
@@ -489,6 +497,9 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     if (unknown) void refresh();
     if (what === 'saved') return engine?.edited();
     if (what === 'wake' || what === 'sync') {
+      // As if pressed here: a read of this tab that runs longer than usual goes.
+      if (what === 'wake') slowness = 0;
+      cutLongReads();
       if (!engine || joining) return;
       return what === 'wake' ? engine.wake() : void engine.sync();
     }
@@ -509,10 +520,12 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    * account the notebook is bound to in storage, or none. Storage unreadable: due, for the next read.
    * Rejects with NotSignedOut when the sign-out failed.
    */
-  function settleSignIn(): Promise<void> {
+  function settleSignIn(launch = false): Promise<void> {
     const idle = () => available && !operations && !offers && !signing && !closed;
     return serial(async () => {
       if (!idle()) return;
+      // The account first, then what storage binds: a sign-in another tab makes meanwhile shows as a change.
+      const before = (await google!.account().catch(() => null))?.id;
       let id: string | null;
       try {
         id = boundAccount(await (backend as SyncBackend).readSync());
@@ -522,8 +535,10 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         return missed();
       }
       due = false;
+      // On the web a launch settles only a bound notebook: no other tab can be signing in for one then.
+      if (launch && id === null && !options.alone) return;
       const current = (await google!.account().catch(() => null))?.id;
-      if (!current || current === id || !idle()) return;
+      if (!current || current !== before || current === id || !idle()) return;
       await changing(() => google!.signOut()).catch(() => {
         throw new NotSignedOut('The Google account is still signed in on this device');
       });
@@ -584,6 +599,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     let state: 'open' | 'connecting' | 'over' = 'open';
     /** Set by cancel(), the signal or disconnect(): the attempt stops. */
     let cancelled = false;
+    /** The engine's own disconnect() that disconnect() started while this joined: it keeps the lock. */
+    let disconnecting: Promise<void> | null = null;
     let connected: Promise<void> | null = null;
     const open = {
       drop() {
@@ -618,6 +635,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           return void (await learn());
         }
         try {
+          // A disconnect between the queue and here ends it before it begins.
+          if (cancelled) throw abortError();
           await made.connect();
         } finally {
           if (joining === made) joining = null;
@@ -634,7 +653,9 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         // What other tabs wrote while this one joined; a join a cancel cut short goes on from here.
         start();
       } catch (e) {
-        made.stop();
+        // A disconnect under way owns the engine until its records are gone; otherwise it stops here.
+        if (disconnecting) await disconnecting.catch(() => {});
+        else made.stop();
         await refresh();
         // Bound to this account all the same (another tab, or storage unread): the engine is the notebook's.
         if (engine === made) start();
@@ -664,7 +685,9 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
           stop: stopAttempt,
           disconnect: () => {
             cancelled = true;
-            return joining === made ? made.disconnect() : Promise.resolve();
+            if (joining !== made) return Promise.resolve(false);
+            disconnecting = made.disconnect();
+            return disconnecting.then(() => true);
           },
           settled: run.catch(() => {}),
         };
@@ -680,7 +703,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     /** Stops the attempt: a join cut short before it wrote leaves nothing; storage decides the rest. */
     function stopAttempt() {
       cancelled = true;
-      if (joining === made) made.stop();
+      if (joining === made && !disconnecting) made.stop();
     }
     // The caller learns of a failed sign-out only from its own cancel().
     const cancel = () => void offer.cancel().catch(() => {});
@@ -721,8 +744,9 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       // the records are gone, so no other tab exchanges meanwhile; storage then says what is left.
       const made = making;
       let failed: { error: unknown } | null = null;
+      let removed = false;
       if (made) {
-        const stopping = made.disconnect().catch((error: unknown) => void (failed = { error }));
+        const stopping = made.disconnect().then((done) => void (removed = done), (error: unknown) => void (failed = { error }));
         await made.settled;
         await stopping;
       }
@@ -734,7 +758,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       try {
         await serial(async () => {
           await follow();
-          if (unknown) throw new Error('Could not read the connection on this device');
+          if (unknown) {
+            // The records are gone already, removed by the connection's own engine: nothing is left to read.
+            if (!removed) throw new Error('Could not read the connection on this device');
+            if (engine) use(null);
+          }
           const current = engine;
           if (current) {
             try {

@@ -1398,3 +1398,61 @@ test('coming back to the window ends a read that hangs longer than usual', async
   await syncing;
   assert.ok(Date.now() - begun < 300, String(Date.now() - begun));
 });
+
+test('a clock set back during a file read leaves the next reads their time', async () => {
+  accounts();
+  const other = await profile().tab();
+  await connect(other, alice);
+  const platform = desktop();
+  let skew = 0;
+  let first = true;
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
+    if (/alt=media/.test(url)) {
+      if (first) [first, skew] = [false, skew - 60_000];
+      await pause(20);
+    }
+    return fetch(url, init);
+  };
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 100 }, engine: { editDelay: 30, interval: 1e9, now: () => Date.now() + skew } });
+  await connect(tab, alice);
+  await edit(other, 'weekly', 'Раз');
+  await edit(other, 'travel', 'Два');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  await tab.sync.sync();
+  await until('both arrived', () => title(tab, 'weekly') === 'Раз' && title(tab, 'travel') === 'Два');
+});
+
+test('sync now in a tab without the lock ends a read that hangs in the tab that holds it', async () => {
+  accounts();
+  const other = await profile().tab();
+  await connect(other, alice);
+  const p = profile();
+  const platform = desktop();
+  let hang = false;
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
+    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    return fetch(url, init);
+  };
+  const limits = { request: 100, per10KB: 10, read: 50 };
+  const a = await p.tab(platform, { limits });
+  await connect(a, alice);
+  const b = await p.tab(desktop(), { limits });
+  await until('b follows', () => b.sync.view().account !== null || state(b) !== 'off');
+  hang = true;
+  await edit(other, 'weekly', 'Издалека');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  for (let n = 0; n < 3; n++) await a.sync.sync();
+  // A's next read may wait 400 ms; "sync now" in B ends it once it ran past 50 ms.
+  const reads = () => alice.requests.filter((r) => r.query.get('alt') === 'media').length;
+  const before = reads();
+  void a.sync.sync();
+  await pause(120);
+  const begun = Date.now();
+  hang = false;
+  await b.sync.sync();
+  await until('a reads again', () => reads() > before, 250);
+  await until('arrived', () => title(a, 'weekly') === 'Издалека', 2000);
+  assert.ok(Date.now() - begun < 2000);
+});
