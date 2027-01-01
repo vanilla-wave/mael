@@ -25,7 +25,7 @@ async function machineId(platform = process.platform) {
     if (platform === 'darwin') return /"IOPlatformUUID" = "([^"]+)"/.exec(await run('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice']))?.[1] ?? '';
     if (platform === 'win32') {
       const reg = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
-      return /MachineGuid\s+REG_SZ\s+(\S+)/.exec(await run(reg, ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid']))?.[1] ?? '';
+      return /MachineGuid\s+REG_SZ\s+(\S+)/.exec(await run(reg, ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid', '/reg:64']))?.[1] ?? '';
     }
   } catch {
     // Unknown, as below.

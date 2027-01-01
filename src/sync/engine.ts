@@ -448,7 +448,7 @@ export class SyncEngine {
   constructor(options: SyncOptions) {
     this.backend = options.backend;
     this.account = options.account;
-    this.place = options.place ?? null;
+    this.place = options.place || null;
     this.seed = options.seed ?? exampleSeed();
     this.editDelay = options.editDelay ?? 3000;
     this.interval = options.interval ?? 10 * 60_000;

@@ -414,3 +414,21 @@ test('two moves before anything went up: each packet goes after the one it is ma
   await settle(c, [a, b]);
   assert.ok(titles(b).includes('Третья'));
 });
+
+test('whoever copies a data folder by hand and uses both: disconnecting and connecting one again gives it a new id', async () => {
+  const c = cloud();
+  const [a, b] = await pair(c);
+  // Copied by hand within one place: nothing tells the two apart.
+  const k = await copyOf(c, a, 0, a.place);
+  assert.equal(idOf(k), idOf(a));
+  await edit(k, 'travel', 'Копия до');
+  await k.engine.sync();
+  await k.engine.disconnect();
+  await k.engine.connect();
+  assert.notEqual(idOf(k), idOf(a));
+  await edit(k, 'ideas', 'Копия после');
+  await edit(a, 'reading', 'Оригинал');
+  await packaged([k, a]);
+  await settle(c, [a, b, k]);
+  for (const t of ['Копия до', 'Копия после', 'Оригинал']) assert.ok(titles(b).includes(t), t);
+});

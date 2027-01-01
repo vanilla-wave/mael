@@ -36,6 +36,10 @@ test('the phone: the same marker on every start, a new one where the cache lost 
   assert.equal(place, 'first');
   assert.equal(markedPlace(() => kept, () => 'second'), 'first', 'read back on the next start');
   assert.equal(markedPlace(() => file(''), () => 'third'), 'third', 'an empty marker is none');
+  let written = '';
+  const unreadable: MarkerFile = { exists: true, textSync: () => { throw new Error('Not UTF-8'); }, create: () => {}, write: (t) => void (written = t) };
+  assert.equal(markedPlace(() => unreadable, () => 'again'), 'again', 'an unreadable marker is replaced');
+  assert.equal(written, 'again');
   // A marker that cannot be kept gives a place of this run alone: never none, so a copy never writes as the original.
   assert.equal(markedPlace(() => file(undefined, true), () => 'fourth'), 'fourth');
   assert.equal(markedPlace(() => { throw new Error('No cache directory'); }, () => 'fifth'), 'fifth');

@@ -14,7 +14,8 @@ export type MarkerFile = {
 export function markedPlace(open: () => MarkerFile, make: () => string): string {
   try {
     const file = open();
-    const text = file.exists ? file.textSync().trim() : '';
+    // An unreadable marker is replaced like a missing one.
+    const text = (() => { try { return file.exists ? file.textSync().trim() : ''; } catch { return ''; } })();
     if (text) return text;
     const place = make();
     file.create({ overwrite: true, intermediates: true });
