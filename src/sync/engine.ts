@@ -432,7 +432,8 @@ export class SyncEngine {
    * Stops, and forgets the connection: every note stays here and every file stays in the cloud. The tab
    * lock is let go only once the records are gone, so no other tab exchanges meanwhile. When it rejects,
    * the notebook is still connected and this engine stays stopped, still in the lock, until start() or
-   * stop(): the caller decides whether it syncs on, shows the error and offers to try again.
+   * stop(): the caller decides whether it syncs on, shows the error and offers to try again; a caller
+   * that does not start it again calls stop(), or no other tab exchanges.
    */
   async disconnect(): Promise<void> {
     this.on = false;
@@ -779,6 +780,8 @@ export class SyncEngine {
       }
     } catch (e) {
       if (signal.aborted) return false;
+      // Not connected: no place in the tab lock either (after a failed disconnect it was kept).
+      this.release();
       this.reset();
       // A halting error met on the way wins over a later one.
       const failure = halts(error) ? error : e;

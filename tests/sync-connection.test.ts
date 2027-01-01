@@ -1341,3 +1341,60 @@ test('a web reload of a bound notebook signs out another account left signed in'
   await until('signed out', () => p.storage.getItem('mael:google-account') === null, 2000);
   assert.equal(await boundTo(tab), ALICE.permissionId);
 });
+
+test('after a line that swallowed reads comes back, one fast read brings the read limit back', async () => {
+  accounts();
+  const other = await profile().tab();
+  await connect(other, alice);
+  const platform = desktop();
+  let mode: 'hang' | 'fast' = 'fast';
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
+    if (mode === 'hang' && /alt=media/.test(url)) await new Promise(() => {});
+    return fetch(url, init);
+  };
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 50 } });
+  await connect(tab, alice);
+  // Reads vanish: each try waits twice as long as the one before.
+  mode = 'hang';
+  await edit(other, 'weekly', 'Сквозь туннель');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  for (let n = 0; n < 5; n++) await tab.sync.sync();
+  // Back: the read arrives, fast.
+  mode = 'fast';
+  await tab.sync.sync();
+  await until('arrived', () => title(tab, 'weekly') === 'Сквозь туннель');
+  // A read that vanishes now ends at about the plain limit, not at 16 times it.
+  mode = 'hang';
+  await edit(other, 'weekly', 'Ещё раз');
+  await until('sent again', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  const begun = Date.now();
+  await tab.sync.sync();
+  assert.ok(Date.now() - begun < 400, String(Date.now() - begun));
+});
+
+test('coming back to the window ends a read that hangs longer than usual', async () => {
+  accounts();
+  const other = await profile().tab();
+  await connect(other, alice);
+  const platform = desktop();
+  let hang = false;
+  const fetch = platform.signIn.fetch;
+  platform.signIn.fetch = async (url, init) => {
+    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    return fetch(url, init);
+  };
+  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 50 } });
+  await connect(tab, alice);
+  hang = true;
+  await edit(other, 'weekly', 'Где-то в пути');
+  await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  // Three reads vanish: the line's slowness lets the next one wait 400 ms.
+  for (let n = 0; n < 3; n++) await tab.sync.sync();
+  const begun = Date.now();
+  const syncing = tab.sync.sync();
+  await pause(120);
+  tab.sync.wake();
+  await syncing;
+  assert.ok(Date.now() - begun < 300, String(Date.now() - begun));
+});

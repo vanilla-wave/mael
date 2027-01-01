@@ -17,7 +17,7 @@ import type { Backend, SyncBackend, Written } from '../core';
 import { SyncEngine, boundAccount, type SyncOptions, type SyncPreview, type SyncStatus } from './engine';
 import { googleDriveProvider } from './google/drive';
 import type { GoogleAccount, GoogleSignIn } from './google/signin';
-import { CloudError, abortError, type AuthorizedFetch, type CloudProvider } from './provider';
+import { CloudError, abortError, untilAborted, type AuthorizedFetch, type CloudProvider } from './provider';
 
 export type SyncView = {
   /** The engine's status; 'off' while the notebook is not connected. */
@@ -118,6 +118,8 @@ const UNKNOWN: SyncStatus = { state: 'working', synced: null, unsent: 0 };
 const ACCOUNT_KEY = 'mael:sync-account';
 /** The longest wait before storage is asked again for the binding. */
 const MAX_RETRY = 60_000;
+/** A file read waits at most `read` times 2 to this: 40 minutes by default, about 24 MB at 10 KB/s. */
+const MAX_LEVEL = 3;
 /** Statuses a Response is built without a body for. */
 const NO_BODY = new Set([204, 205, 304]);
 
@@ -276,14 +278,28 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    */
   const slow = (bytes: number) => limits.request + limits.per10KB * Math.ceil(bytes / 10_000);
   /**
-   * How slow the line has shown itself, and what each file that once ended late needed: a file read gets
-   * `read` times 2 to the larger of the two. A read that ends late raises both; a read done in a quarter
-   * of its time lowers the line's, never a file's, so a slow file keeps its time while fast ones pass.
-   * Desktop and phones answer only once the whole body is in: a long file on a slow line arrives after a
-   * try or two, also after a restart. The latest hundred slow files are kept.
+   * How slow the line has shown itself, and what each file that once ended late needs: a file read gets
+   * `read` times 2 to the larger of the two, at most 2^MAX_LEVEL. A read that ends late raises both by
+   * one. A read that arrives sets the line's to what four times its time needs, so one fast read brings
+   * it back, and its file's to what twice its time needs: a slow file keeps its time while fast ones
+   * pass. wake() forgets the line's. Desktop and phones answer only once the whole body is in, so a long
+   * file on a slow line arrives after a try or two, also after a restart. The latest hundred slow files
+   * are kept.
    */
   let slowness = 0;
   const needs = new Map<string, number>();
+  /**
+   * File reads under way. wake() and sync() end those that have run longer than the plain limit, so the
+   * network's return or "sync now" gets through; but a file only once in a row, and not one whose length
+   * says it needs long, so a long file on a slow line still gets to its end.
+   */
+  const reading = new Set<{ begun: number; long: boolean; cut(): void }>();
+  const spared = new Set<string>();
+  function cutLongReads() {
+    for (const read of [...reading]) if (!read.long && now() - read.begun > limits.read) read.cut();
+  }
+  /** The least level whose read limit covers `ms`. */
+  const levelFor = (ms: number) => Math.min(MAX_LEVEL, Math.max(0, Math.ceil(Math.log2(ms / limits.read))));
 
   async function timed(url: string, init: RequestInit | undefined): Promise<Response> {
     const outer = init?.signal ?? undefined;
@@ -296,37 +312,61 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     const stop = () => controller.abort();
     outer?.addEventListener('abort', stop);
     let ended = false;
+    /** Cut by wake() or sync(): it ends as 'offline' too, but says nothing about the line. */
+    let cut = false;
     const expire = () => {
       ended = true;
       controller.abort();
     };
     const plain = read ? limits.read * 2 ** level : slow(size(init?.body));
     let timeout = setTimer(expire, plain);
+    const entry = {
+      begun,
+      long: spared.has(file),
+      cut: () => {
+        cut = true;
+        spared.add(file);
+        if (spared.size > 100) spared.delete(spared.values().next().value!);
+        expire();
+      },
+    };
+    if (read) reading.add(entry);
     try {
-      const response = await google!.fetch(url, { ...init, signal: controller.signal });
+      // Ended also when the sign-in's fetch does not listen to the signal.
+      const response = await untilAborted(google!.fetch(url, { ...init, signal: controller.signal }), controller.signal);
       // Where the length is announced before the body (the web), a long file gets the time it needs.
       const length = Number(response.headers.get('content-length'));
       if (read && length > 0 && slow(length) > plain) {
+        entry.long = true;
         clearTimer(timeout);
         // A clock set back waits no longer than the length needs.
         timeout = setTimer(expire, Math.min(slow(length), Math.max(0, begun + slow(length) - now())));
       }
       // Files as bytes; answers as text, which every platform's Response decodes as UTF-8.
-      const body = NO_BODY.has(response.status) ? null : read ? await response.arrayBuffer() : await response.text();
-      if (read && response.ok && now() - begun < plain / 4) slowness = Math.max(0, slowness - 1);
+      const body = NO_BODY.has(response.status) ? null
+        : await untilAborted<ArrayBuffer | string>(read ? response.arrayBuffer() : response.text(), controller.signal);
+      if (read && response.ok) {
+        spared.delete(file);
+        const took = now() - begun;
+        slowness = levelFor(4 * took);
+        const need = needs.has(file) ? levelFor(2 * took) : 0;
+        needs.delete(file);
+        if (need) needs.set(file, need);
+      }
       return new Response(body, { status: response.status, headers: response.headers });
     } catch (e) {
       if (ended && !outer?.aborted) {
-        if (read) {
-          slowness = Math.min(6, Math.max(slowness, level) + 1);
+        if (read && !cut) {
+          slowness = Math.min(MAX_LEVEL, slowness + 1);
           needs.delete(file);
-          needs.set(file, Math.min(6, level + 1));
+          needs.set(file, Math.min(MAX_LEVEL, level + 1));
           if (needs.size > 100) needs.delete(needs.keys().next().value!);
         }
         throw new CloudError('offline', 'Google Drive did not answer in time');
       }
       throw e;
     } finally {
+      reading.delete(entry);
       clearTimer(timeout);
       outer?.removeEventListener('abort', stop);
     }
@@ -718,6 +758,8 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       });
     },
     async sync() {
+      // "Sync now" does not wait for a read that has run longer than usual.
+      cutLongReads();
       if (unknown) void refresh();
       await chain;
       if (!engine || joining) return;
@@ -745,6 +787,10 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       });
     },
     wake() {
+      // Back to the front, or the network is back: how slow the line was is old news, and a read that
+      // has run longer than usual goes, so the exchange starts again.
+      slowness = 0;
+      cutLongReads();
       if (unknown) void refresh();
       if (!engine || joining) return;
       engine.wake();
