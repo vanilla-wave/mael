@@ -171,7 +171,12 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    * The connection this tab is making, from connect() until it settles. It alone owns the engine that
    * joins; cancel() and disconnect() stop it here and wait for its end.
    */
-  let making: { stop(): void; settled: Promise<unknown> } | null = null;
+  let making: {
+    stop(): void;
+    /** Stops the attempt as engine.disconnect() does: records go, the tab lock stays until they are gone. */
+    disconnect(): Promise<void>;
+    settled: Promise<unknown>;
+  } | null = null;
   /** The engine of `making` while it joins: storage is not followed meanwhile, and announcements wait for its end. */
   let joining: SyncEngine | null = null;
   /** The engine of a preview still counting: a newer preview, disconnect() and close() stop it. */
@@ -271,16 +276,21 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
    */
   const slow = (bytes: number) => limits.request + limits.per10KB * Math.ceil(bytes / 10_000);
   /**
-   * How slow the line has shown itself: a file read gets `read` times 2 to this. A read that ends late
-   * doubles it, one done in a quarter of its time halves it again. Desktop and phones answer only once
-   * the whole body is in, so a long file on a slow line still arrives after a try or two.
+   * How slow the line has shown itself, and what each file that once ended late needed: a file read gets
+   * `read` times 2 to the larger of the two. A read that ends late raises both; a read done in a quarter
+   * of its time lowers the line's, never a file's, so a slow file keeps its time while fast ones pass.
+   * Desktop and phones answer only once the whole body is in: a long file on a slow line arrives after a
+   * try or two, also after a restart. The latest hundred slow files are kept.
    */
   let slowness = 0;
+  const needs = new Map<string, number>();
 
   async function timed(url: string, init: RequestInit | undefined): Promise<Response> {
     const outer = init?.signal ?? undefined;
     if (outer?.aborted) throw abortError();
     const read = /[?&]alt=media(&|$)/.test(url);
+    const file = read ? /\/files\/([^/?]+)/.exec(url)?.[1] ?? '' : '';
+    const level = Math.max(slowness, needs.get(file) ?? 0);
     const begun = now();
     const controller = new AbortController();
     const stop = () => controller.abort();
@@ -290,7 +300,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       ended = true;
       controller.abort();
     };
-    const plain = read ? limits.read * 2 ** slowness : slow(size(init?.body));
+    const plain = read ? limits.read * 2 ** level : slow(size(init?.body));
     let timeout = setTimer(expire, plain);
     try {
       const response = await google!.fetch(url, { ...init, signal: controller.signal });
@@ -307,7 +317,12 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       return new Response(body, { status: response.status, headers: response.headers });
     } catch (e) {
       if (ended && !outer?.aborted) {
-        if (read) slowness = Math.min(6, slowness + 1);
+        if (read) {
+          slowness = Math.min(6, Math.max(slowness, level) + 1);
+          needs.delete(file);
+          needs.set(file, Math.min(6, level + 1));
+          if (needs.size > 100) needs.delete(needs.keys().next().value!);
+        }
         throw new CloudError('offline', 'Google Drive did not answer in time');
       }
       throw e;
@@ -387,6 +402,7 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     [retry, retries, unknown] = [undefined, 0, false];
   }
 
+  let launched = false;
   /** Reads which account storage shows, and follows it; not while this tab joins. */
   async function follow() {
     if (joining || closed) return;
@@ -401,7 +417,11 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     answered();
     if (id !== bound) use(id);
     else changed();
-    if (due) void settleSignIn().catch(() => {});
+    // At launch, what a crash or a reload left: always where no other tab shares the sign-in; on the web
+    // only while the notebook is bound, as no other tab can be signing in for a connection then.
+    const launch = !launched;
+    launched = true;
+    if (due || (launch && (id !== null || options.alone))) void settleSignIn().catch(() => {});
     await learn();
   }
 
@@ -600,7 +620,14 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
         state = 'connecting';
         offers--;
         const run = operation(connecting);
-        const mine = { stop: stopAttempt, settled: run.catch(() => {}) };
+        const mine = {
+          stop: stopAttempt,
+          disconnect: () => {
+            cancelled = true;
+            return joining === made ? made.disconnect() : Promise.resolve();
+          },
+          settled: run.catch(() => {}),
+        };
         making = mine;
         return (connected = run.finally(() => {
           state = 'over';
@@ -630,8 +657,6 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
     unwritten = (backend as SyncBackend).written(heard);
     // Launch: a connected notebook syncs, a notebook that is not makes no request.
     void refresh();
-    // An account left signed in by a crash or a reload; on the web it may be another tab's attempt.
-    if (options.alone) void settleSignIn().catch(() => {});
   }
 
   return {
@@ -652,10 +677,20 @@ export function cloudSync(options: CloudSyncOptions): CloudSync {
       counting?.stop();
       attempt++;
       signing?.abort();
-      // The connection being made ends first; storage then says what is to remove.
+      // The connection being made ends first, in its engine's own disconnect: it keeps the tab lock until
+      // the records are gone, so no other tab exchanges meanwhile; storage then says what is left.
       const made = making;
-      made?.stop();
-      await made?.settled;
+      let failed: { error: unknown } | null = null;
+      if (made) {
+        const stopping = made.disconnect().catch((error: unknown) => void (failed = { error }));
+        await made.settled;
+        await stopping;
+      }
+      if (failed) {
+        // Its binding stays, and the connection syncs on.
+        await settleSignIn().catch(() => {});
+        throw (failed as { error: unknown }).error;
+      }
       try {
         await serial(async () => {
           await follow();

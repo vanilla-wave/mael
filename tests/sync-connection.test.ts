@@ -1274,3 +1274,70 @@ test('on the desktop a file listed before a restart still arrives on a slow line
   // How slow the line is went with the old run; each late try gives the next twice the time.
   await until('arrived', () => title(tab, 'weekly') === 'Издалека', 8000);
 });
+
+test('on the desktop a slow file keeps its time while a fast one passes, so previewing again connects', async () => {
+  accounts();
+  // Two packets of another device wait in alice's Drive.
+  const other = await profile().tab();
+  await connect(other, alice);
+  await edit(other, 'weekly', 'Первая');
+  await until('first sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  await edit(other, 'weekly', 'Вторая');
+  await until('second sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
+  // The first file read of a preview is fast, every other one slow.
+  const platform = desktop();
+  const fetch = platform.signIn.fetch;
+  const order: string[] = [];
+  platform.signIn.fetch = async (url, init) => {
+    const id = /alt=media/.test(url) ? /\/files\/([^/?]+)/.exec(url)?.[1] : undefined;
+    if (id) {
+      if (!order.includes(id)) order.push(id);
+      await pause(order.indexOf(id) === 0 ? 20 : 180);
+    }
+    return fetch(url, init);
+  };
+  const tab = await profile().tab(platform, { limits: { request: 80, per10KB: 10, read: 120 } });
+  let offer: Awaited<ReturnType<CloudSync['preview']>> | null = null;
+  const tries: string[] = [];
+  for (let n = 0; n < 5 && !offer; n++) {
+    tab.answer(alice);
+    offer = await tab.sync.preview().catch((e: Error) => (tries.push(e.message), null));
+  }
+  assert.ok(offer, tries.join());
+});
+
+test('a disconnect that fails during the first exchange keeps the lock, so a tab without a token does not ask for a sign-in', async () => {
+  accounts();
+  const p = profile();
+  const [a, b] = [await p.tab(), await p.tab()];
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  alice.stall(upload);
+  const connecting = offer.connect();
+  connecting.catch(() => {});
+  await until('uploading', () => alice.requests.some(upload));
+  // B has no token of its own; it waits for the lock.
+  await until('b follows', () => b.sync.view().account?.id === ALICE.permissionId || state(b) !== 'off');
+  const commitSync = a.backend.commitSync;
+  a.backend.commitSync = () => Promise.reject(new Error('disk full'));
+  await assert.rejects(a.sync.disconnect(), /disk full/);
+  a.backend.commitSync = commitSync;
+  assert.equal(await bound(a), true);
+  await edit(b, 'weekly', 'Из B');
+  await until('sent by a', () => [...alice.files.values()].some((f) => new TextDecoder().decode(f.data).includes('Из B')));
+  await pause(300);
+  assert.notEqual(state(b), 'signin');
+});
+
+test('a web reload of a bound notebook signs out another account left signed in', async () => {
+  accounts();
+  const p = profile();
+  let tab = await p.tab();
+  await connect(tab, alice);
+  tab.close();
+  // Bob left signed in (a refused sign-in whose settling could not read storage, then a reload).
+  p.storage.setItem('mael:google-account', JSON.stringify({ id: BOB.permissionId, email: BOB.emailAddress }));
+  tab = await p.tab();
+  await until('signed out', () => p.storage.getItem('mael:google-account') === null, 2000);
+  assert.equal(await boundTo(tab), ALICE.permissionId);
+});
