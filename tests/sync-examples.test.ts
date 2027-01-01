@@ -69,6 +69,7 @@ async function settle(provider: CloudProvider, devices: Device[]): Promise<Recor
   return first;
 }
 
+const sameBlocks = (a: Note['blocks'], b: Note['blocks']) => JSON.stringify(a) === JSON.stringify(b);
 const copies = (notes: Record<string, Note>) => Object.keys(notes).filter((id) => id.startsWith('guide~') || notes[id].conflictOf === 'guide');
 const text = (n: Note) => ({ title: n.title, blocks: n.blocks });
 
@@ -126,41 +127,79 @@ for (const { label, plan } of orders) {
 
 // The guide as each earlier version shipped it, written out here rather than taken from `earlier`, so
 // that a version missing there fails.
-const SHIPPED_BEFORE: Record<string, string[]> = {
-  '1.0': [
-    'Эти примеры можно менять и удалять. Новая заметка появляется в конце списка.',
-    'Дерево заметок',
-    'Откройте меню страницы, чтобы добавить вложенную заметку или перенести всю ветку. Звёздочка добавляет страницу в избранное.',
-    'Редактор',
-    'В пустой строке наберите /, чтобы выбрать заголовок, список, задачу или цитату.',
-    'Поиск',
-    'Нажмите Ctrl + K или ⌘ + K на Mac. Поиск учитывает и названия, и текст.',
-    'Где мои данные?',
-    'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их. Синхронизации между устройствами пока нет.',
-  ],
-};
-SHIPPED_BEFORE['1.1 to 1.3.2'] = [
-  ...SHIPPED_BEFORE['1.0'],
+const V10 = [
+  'Эти примеры можно менять и удалять. Новая заметка появляется в конце списка.',
+  'Дерево заметок',
+  'Откройте меню страницы, чтобы добавить вложенную заметку или перенести всю ветку. Звёздочка добавляет страницу в избранное.',
+  'Редактор',
+  'В пустой строке наберите /, чтобы выбрать заголовок, список, задачу или цитату.',
+  'Поиск',
+  'Нажмите Ctrl + K или ⌘ + K на Mac. Поиск учитывает и названия, и текст.',
+  'Где мои данные?',
+  'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их. Синхронизации между устройствами пока нет.',
+];
+const V11 = [
+  ...V10,
   'Для резервной копии нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.',
 ];
+const guideOf = (lines: string[]) => lines.map((line, i) => ({ id: 'guide-' + i, type: [1, 3, 5, 7].includes(i) ? 'h2' as const : 'text' as const, text: line }));
 
-for (const [version, lines] of Object.entries(SHIPPED_BEFORE)) {
-  test(`the guide as ${version} shipped it is untouched and takes the current text, joining first or last`, async () => {
-    for (const oldFirst of [true, false]) {
-      const provider = memoryProvider({ pageSize: 50 });
-      const blocks = lines.map((line, i) => ({ id: 'guide-' + i, type: [1, 3, 5, 7].includes(i) ? 'h2' as const : 'text' as const, text: line }));
-      // Made by that version and never changed since.
-      const made = (name: string, shipped: boolean, at: number) => install(provider, name, shipped ? 'old' : 'new', at, blocks);
-      const [first, second] = oldFirst ? [await made('old', true, 1), await made('new', false, 2)] : [await made('new', false, 1), await made('old', true, 2)];
-      await first.engine.connect();
-      await second.engine.connect();
-      const notes = await settle(provider, [first, second]);
-      assert.deepEqual(copies(notes), [], version);
-      assert.deepEqual(text(notes.guide), text(NEW), version);
-      assert.ok(!(await cloudText(provider)).includes(OLD_LINE), version + ': the earlier text never travels');
-    }
-  });
+/** Connects an install made by that version, never changed since, and a new one, in both orders. */
+async function meet(lines: string[], check: (notes: Record<string, Note>, provider: CloudProvider) => Promise<void>) {
+  for (const oldFirst of [true, false]) {
+    const provider = memoryProvider({ pageSize: 50 });
+    const made = (name: string, shipped: boolean, at: number) => install(provider, name, shipped ? 'old' : 'new', at, guideOf(lines));
+    const [first, second] = oldFirst ? [await made('old', true, 1), await made('new', false, 2)] : [await made('new', false, 1), await made('old', true, 2)];
+    await first.engine.connect();
+    await second.engine.connect();
+    await check(await settle(provider, [first, second]), provider);
+  }
 }
+
+test('the guide as 1.1 to 1.3.2 shipped it is untouched and takes the current text, joining first or last', async () => {
+  await meet(V11, async (notes, provider) => {
+    assert.deepEqual(copies(notes), []);
+    assert.deepEqual(text(notes.guide), text(NEW));
+    assert.ok(!(await cloudText(provider)).includes(OLD_LINE), 'the earlier text never travels');
+  });
+});
+
+test('the guide as 1.0 shipped it travels as an ordinary edit: one page, no copy, nothing lost', async () => {
+  // It is also what deleting the archive paragraph from the 1.1 guide gives: it can never count as untouched.
+  await meet(V10, async (notes) => {
+    assert.deepEqual(copies(notes), []);
+    assert.deepEqual(notes.guide.blocks.map((b) => b.text), V10);
+  });
+});
+
+test('no text in `earlier` can be made from another shipped text by deleting blocks or characters', () => {
+  // Such a text on a page may be a person's edit; taking the current text would undo it.
+  const subsequence = (a: string, b: string) => {
+    let i = 0;
+    for (const c of b) if (c === a[i]) i++;
+    return i === a.length;
+  };
+  const reachable = (older: Note['blocks'], newer: Note['blocks']) => {
+    let j = 0;
+    for (const o of older) {
+      while (j < newer.length && !(newer[j].type === o.type && subsequence(o.text, newer[j].text))) j++;
+      if (j++ >= newer.length) return false;
+    }
+    return true;
+  };
+  for (const [id, texts] of Object.entries(earlier)) {
+    const all = [...texts, seed.notes[id]];
+    for (const t of texts) {
+      for (const other of all) {
+        if (other === t) continue;
+        if (t.title !== other.title) assert.ok(!subsequence(t.title, other.title), id + ': a title reachable by deleting');
+        if (!sameBlocks(t.blocks, other.blocks)) assert.ok(!reachable(t.blocks, other.blocks), id + ': a body reachable by deleting');
+      }
+    }
+  }
+  // The check catches the 1.0 guide, which is why it is not in `earlier`.
+  assert.ok(reachable(guideOf(V10), guideOf(V11)));
+});
 
 test('deleting the archive paragraph on a 1.1 install, which gives the 1.0 text, is an edit and stays', async () => {
   for (const oldFirst of [true, false]) {
@@ -172,7 +211,7 @@ test('deleting the archive paragraph on a 1.1 install, which gives the 1.0 text,
     for (const d of oldFirst ? [old, fresh] : [fresh, old]) await d.engine.connect();
     const notes = await settle(provider, [fresh, old]);
     assert.deepEqual(copies(notes), []);
-    assert.deepEqual(notes.guide.blocks.map((b) => b.text), SHIPPED_BEFORE['1.0'], 'the deletion is not undone');
+    assert.deepEqual(notes.guide.blocks.map((b) => b.text), V10, 'the deletion is not undone');
   }
 });
 

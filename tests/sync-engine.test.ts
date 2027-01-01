@@ -727,6 +727,18 @@ test('a disconnect meant for another account than the one bound removes nothing;
   assert.equal(a.backend.data.records.size, 0);
 });
 
+test('a state record that does not read never blocks a disconnect, meant for an account or not', async () => {
+  for (const only of [undefined, 'google:1']) {
+    const c = cloud();
+    const a = await device(c);
+    await a.engine.connect();
+    await a.engine.sync();
+    a.backend.data.records.set('state', '{broken');
+    assert.equal(await a.engine.disconnect(only), true, String(only));
+    assert.equal(a.backend.data.records.size, 0, String(only));
+  }
+});
+
 test('a new device starts from the newest snapshot plus the packets it does not cover', async () => {
   const c = cloud();
   const a = await device(c, { snapshotEvery: 4 });

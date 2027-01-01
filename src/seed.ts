@@ -113,40 +113,31 @@ page('guide', null, 'Как пользоваться', 'Росток', [
   ['text', 'Резервную копию всё равно стоит сохранять: нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.'],
 ]);
 
-// The guide as 1.0 shipped it; 1.1 to 1.3.2 added the paragraph about the archive.
-const guide10: Line[] = [
-  ['text', 'Эти примеры можно менять и удалять. Новая заметка появляется в конце списка.'],
-  ['h2', 'Дерево заметок'],
-  ['text', 'Откройте меню страницы, чтобы добавить вложенную заметку или перенести всю ветку. Звёздочка добавляет страницу в избранное.'],
-  ['h2', 'Редактор'],
-  ['text', 'В пустой строке наберите /, чтобы выбрать заголовок, список, задачу или цитату.'],
-  ['h2', 'Поиск'],
-  ['text', 'Нажмите Ctrl + K или ⌘ + K на Mac. Поиск учитывает и названия, и текст.'],
-  ['h2', 'Где мои данные?'],
-  ['text', 'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их. Синхронизации между устройствами пока нет.'],
-];
-
 /**
  * Texts of example pages as earlier versions shipped them, per page. An install made before still
  * holds one: sync reads a page that shows one of them, or the current text, as untouched, so that it
  * takes the current text instead of sending the old one as an edit. When an example text changes, add
- * every text it had here: an install keeps the text of the version it was made with.
- * Check each one for this trap: can a person reach an older text from a newer one by an ordinary edit?
- * Then a page that shows it may be an edit, and taking the current text would undo it: mark it
- * `onlyUnchanged`, and it counts only on a page never changed since the install.
+ * the text it had here: an install keeps the text of the version it was made with.
+ * Only a text that no ordinary edit of a later one can produce belongs here: a page that shows such a
+ * text may be a person's edit, and taking the current text would undo it. So the 1.0 guide, which is
+ * the 1.1 guide without its archive paragraph, is not here: a 1.0 install's guide travels as an edit.
  */
 export const earlier: Record<string, ShippedText[]> = {
-  guide: [
-    {
-      title: 'Как пользоваться',
-      blocks: blocks('guide', [
-        ...guide10,
-        ['text', 'Для резервной копии нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.'],
-      ]),
-    },
-    // Deleting the archive paragraph from the 1.1 text gives exactly this one.
-    { title: 'Как пользоваться', blocks: blocks('guide', guide10), onlyUnchanged: true },
-  ],
+  guide: [{
+    title: 'Как пользоваться',
+    blocks: blocks('guide', [
+      ['text', 'Эти примеры можно менять и удалять. Новая заметка появляется в конце списка.'],
+      ['h2', 'Дерево заметок'],
+      ['text', 'Откройте меню страницы, чтобы добавить вложенную заметку или перенести всю ветку. Звёздочка добавляет страницу в избранное.'],
+      ['h2', 'Редактор'],
+      ['text', 'В пустой строке наберите /, чтобы выбрать заголовок, список, задачу или цитату.'],
+      ['h2', 'Поиск'],
+      ['text', 'Нажмите Ctrl + K или ⌘ + K на Mac. Поиск учитывает и названия, и текст.'],
+      ['h2', 'Где мои данные?'],
+      ['text', 'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их. Синхронизации между устройствами пока нет.'],
+      ['text', 'Для резервной копии нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.'],
+    ]),
+  }],
 };
 
 export const seed: Snapshot = {

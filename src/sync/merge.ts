@@ -230,11 +230,8 @@ type Tx = { prior: Map<string, Note | undefined>; edges: Set<string>; records: S
  * remote change would overwrite it in storage. Store and send the packet receive() returns like a
  * commit. If a storage transaction fails, restore the replica from what was saved.
  */
-/**
- * A text an example page shipped with before. `onlyUnchanged`: a person can also reach it by an ordinary
- * edit of a later text (a deleted paragraph, say), so it proves nothing on a page that was changed.
- */
-export type ShippedText = Pick<Note, 'title' | 'blocks'> & { onlyUnchanged?: true };
+/** A text an example page shipped with before. */
+export type ShippedText = Pick<Note, 'title' | 'blocks'>;
 
 export class Replica {
   readonly device: string;
@@ -323,8 +320,7 @@ export class Replica {
    * `seed` holds the example pages every fresh install starts with: a page from it starts from that
    * note as a root, and a change to it is measured against it. `earlier` holds texts those pages had
    * in earlier versions: a title or a body that shows one is as untouched as one that shows the seed's,
-   * and takes the seed's; only the rest is a change. A text marked `onlyUnchanged` counts only while the
-   * page was never changed at all. Returns the packet
+   * and takes the seed's; only the rest is a change. Returns the packet
    * to upload (null when nothing changed), what to store, and the ids of notes that are not valid
    * pages: those are left out, and storage keeps them as they are.
    */
@@ -364,9 +360,7 @@ export class Replica {
         add(id, { id, base: this.pageClock(id), fields: fields.sort(), note });
       } else {
         // Title and body are groups of their own: each that shows a text shipped before takes the seed's.
-        // A text a person can also reach by editing a later one counts only on a page never changed.
-        const unchanged = note.updatedAt === note.createdAt;
-        const before = (fromSeed && earlier && Object.hasOwn(earlier, id) ? earlier[id] : []).filter((t) => !t.onlyUnchanged || unchanged);
+        const before = fromSeed && earlier && Object.hasOwn(earlier, id) ? earlier[id] : [];
         const made = !fromSeed ? note : {
           ...note,
           ...(before.some((t) => same(t.title, note.title)) ? { title: fromSeed.title } : {}),
