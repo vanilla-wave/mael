@@ -353,6 +353,23 @@ function hole(clock: Clock, packets: readonly Packet[]): string | undefined {
   return undefined;
 }
 
+/** Stored packets in an order readers can apply as they come: a packet after every one it names as a base. */
+function inOrder(outbox: Array<[string, string]>) {
+  const left = outbox.map(([key, bytes]) => {
+    const [device, seq] = [key.slice(OUT.length).split('.')[0], Number(key.split('.')[1])];
+    const parsed = parsePacket(bytes);
+    const needs = joined({ [device]: seq - 1 }, ...(parsed.ok ? parsed.value.pages.map((c) => ('root' in c ? c.after ?? {} : c.base)) : []));
+    return { key, bytes, device, seq, needs };
+  }).sort((x, y) => (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
+  const order: typeof left = [];
+  while (left.length) {
+    // The first whose bases none of the rest holds; by name when all wait (which a device cannot make).
+    const i = Math.max(0, left.findIndex((p) => !left.some((q) => q !== p && (p.needs[q.device] ?? 0) >= q.seq)));
+    order.push(...left.splice(i, 1));
+  }
+  return order;
+}
+
 /**
  * One job at a time: connect, disconnect, an exchange, a look (read storage and show it), a preview.
  * Only the running job reads storage, calls the cloud, and changes the merge state, the binding and
@@ -1373,14 +1390,12 @@ export class SyncEngine {
   }
 
   /**
-   * Uploads stored packets in order, those under an id it had before first: its packets under the new one are
-   * made on them. After a disconnect in another tab the short queue still finishes: harmless files.
+   * Uploads stored packets, each after those it is made on (the ids a device had before included), so that
+   * none goes up that readers would keep waiting with. After a disconnect in another tab the short queue still
+   * finishes: harmless files.
    */
   private async upload(outbox: Array<[string, string]>, signal: AbortSignal) {
-    const own = this.replica?.device;
-    const queue = outbox.map(([key, bytes]) => ({ key, bytes, device: key.slice(OUT.length).split('.')[0], seq: Number(key.split('.')[1]) }))
-      .sort((x, y) => Number(x.device === own) - Number(y.device === own) || (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
-    for (const { key, bytes, device, seq } of queue) {
+    for (const { key, bytes, device, seq } of inOrder(outbox)) {
       if (this.sent.has(key)) continue;
       await this.cloud.create(packetName(device, seq), new TextEncoder().encode(bytes), signal);
       this.alive(signal);

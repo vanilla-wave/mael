@@ -7,8 +7,11 @@ export type MarkerFile = {
   exists: boolean; textSync(): string; create(options?: { overwrite?: boolean; intermediates?: boolean }): void; write(text: string): void;
 };
 
-/** The place the marker names, a new marker where there is none; null when the file cannot be used. */
-export function markedPlace(open: () => MarkerFile, make: () => string): string | null {
+/**
+ * The place the marker names, a new marker where there is none. When the marker cannot be kept, a place of
+ * this run alone: a new id for each such run rather than a copy that writes under the original's id.
+ */
+export function markedPlace(open: () => MarkerFile, make: () => string): string {
   try {
     const file = open();
     const text = file.exists ? file.textSync().trim() : '';
@@ -18,6 +21,6 @@ export function markedPlace(open: () => MarkerFile, make: () => string): string 
     file.write(place);
     return place;
   } catch {
-    return null;
+    return make();
   }
 }

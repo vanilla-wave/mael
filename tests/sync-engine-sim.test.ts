@@ -76,8 +76,8 @@ type Device = {
   snapshotEvery: number;
   /** Commits on their way: storage may show them before the other tabs are told. */
   committing: number;
-  /** Where it runs: a copy runs in another place. */
-  place: string;
+  /** Where it runs: a copy runs in another place; null: unknown. Tabs started from now on take it. */
+  place: string | null;
 };
 
 async function simulate(seed: number, steps: number, slow: boolean) {
@@ -131,7 +131,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
 
   let step = 0;
   let places = 0;
-  /** What each packet name was uploaded with: one name never holds two packets. */
+  /** What each packet or snapshot name was uploaded with: one name never holds two contents. */
   const contents = new Map<string, string>();
   /** Files deleted for good, and when: the end check holds the devices to what is left. */
   let deletions = 0;
@@ -212,7 +212,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         }
         const file = await inner.create(name, data, signal);
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
-        if (/^[pr]\./.test(name) && (contents.get(name) ?? new TextDecoder().decode(data)) !== new TextDecoder().decode(data)) problems.push(`${label}: ${name} uploaded with other content`);
+        if (/^[psr]\./.test(name) && (contents.get(name) ?? new TextDecoder().decode(data)) !== new TextDecoder().decode(data)) problems.push(`${label}: ${name} uploaded with other content`);
         contents.set(name, contents.get(name) ?? new TextDecoder().decode(data));
         ever.add(name);
         uploaded.add(name + '\n' + new TextDecoder().decode(data));
@@ -437,6 +437,11 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       twin.tabs.push(tabFor(twin));
       devices.push(twin);
       twin.tabs[0].engine.start();
+    } else if (roll < 0.03) {
+      // The marker that held its place is lost, or the place cannot be found out for a while: tabs started
+      // from now on take the new one.
+      what = rnd() < 0.5 ? 'marker lost' : 'place unknown';
+      d.place = what === 'marker lost' ? `place${places++}` : null;
     } else if (roll < 0.3) {
       what = 'edit';
       const ids = Object.keys(d.store.getSnapshot().notes).filter((id) => !d.store.getSnapshot().notes[id].deletedAt);

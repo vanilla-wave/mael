@@ -382,3 +382,35 @@ test('packets under the id it had go up before those under the new one, whicheve
   await settle(c, [b, k]);
   assert.ok(titles(b).includes('Вторая'));
 });
+
+test('two moves before anything went up: each packet goes after the one it is made on, whatever the ids', async () => {
+  const c = cloud();
+  const [a, b] = await pair(c);
+  const first = idOf(a);
+  // Every id made from now on sorts before the first one.
+  const { randomUUID } = globalThis.crypto;
+  let n = 0;
+  Object.defineProperty(globalThis.crypto, 'randomUUID', {
+    value: () => `00000000-0000-4000-8000-${String(n++).padStart(12, '0')}`, configurable: true, writable: true,
+  });
+  const ids: string[] = [];
+  try {
+    // Packaged under the first id, then under a second one, then under a third, with nothing sent.
+    for (const title of ['Первая', 'Вторая', 'Третья']) {
+      await edit(a, 'weekly', title);
+      await packaged([a]);
+      ids.push(idOf(a));
+      restart(c, a, newPlace());
+    }
+  } finally {
+    Object.defineProperty(globalThis.crypto, 'randomUUID', { value: randomUUID, configurable: true, writable: true });
+  }
+  assert.equal(new Set(ids).size, 3);
+  assert.equal(ids[0], first);
+  assert.ok(ids[1] < first && ids[2] < first);
+  c.fault((name) => (name === `p.${first}.2.json` ? 'refuse' : undefined));
+  await a.engine.sync();
+  assert.deepEqual((await c.files()).filter((f) => ids.slice(1).some((id) => f.name.startsWith(`p.${id}.`))), [], 'nothing made on the first packet before it');
+  await settle(c, [a, b]);
+  assert.ok(titles(b).includes('Третья'));
+});

@@ -8,7 +8,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { app, BrowserWindow, Menu, ipcMain, protocol, safeStorage, session, shell } = require('electron');
 const { fromAppFrame, googleAuth, safeStore, serveIpc } = require('./google.cjs');
-const { placeOf } = require('./place.cjs');
+const { placeWithin } = require('./place.cjs');
 
 // Keep the original origin and profile so existing IndexedDB notes remain accessible.
 const SCHEME = 'listy';
@@ -293,7 +293,8 @@ if (!app.requestSingleInstanceLock()) {
     lockDownSession();
     setUpGoogle();
     buildMenu(!app.isPackaged);
-    place = await placeOf().catch(() => null);
+    // Only sync asks for it.
+    if (google?.available) place = await placeWithin(3000, app.getPath('userData')).catch(() => null);
     createWindow();
 
     app.on('activate', () => {

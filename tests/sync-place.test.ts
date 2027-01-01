@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { markedPlace, type MarkerFile } from '../src/sync/place';
 
-const { placeOf, marker, cacheDir } = createRequire(import.meta.url)('../desktop/place.cjs') as {
+const { placeOf, placeWithin, marker, cacheDir } = createRequire(import.meta.url)('../desktop/place.cjs') as {
   placeOf: (facts?: Record<string, string>) => Promise<string | null>;
+  placeWithin: (ms: number, profile: string) => Promise<string | null>;
   marker: (dir: string) => Promise<string>;
   cacheDir: (home: string, platform?: string, env?: Record<string, string>) => string;
 };
@@ -29,14 +30,15 @@ function file(text?: string, broken = false): MarkerFile & { text?: string } {
   return f;
 }
 
-test('the phone: the same marker on every start, a new one where the cache lost it, null when it cannot be kept', () => {
+test('the phone: the same marker on every start, a new one where the cache lost it, one for the run when it cannot be kept', () => {
   const kept = file();
   const place = markedPlace(() => kept, () => 'first');
   assert.equal(place, 'first');
   assert.equal(markedPlace(() => kept, () => 'second'), 'first', 'read back on the next start');
   assert.equal(markedPlace(() => file(''), () => 'third'), 'third', 'an empty marker is none');
-  assert.equal(markedPlace(() => file(undefined, true), () => 'fourth'), null);
-  assert.equal(markedPlace(() => { throw new Error('No cache directory'); }, () => 'fifth'), null);
+  // A marker that cannot be kept gives a place of this run alone: never none, so a copy never writes as the original.
+  assert.equal(markedPlace(() => file(undefined, true), () => 'fourth'), 'fourth');
+  assert.equal(markedPlace(() => { throw new Error('No cache directory'); }, () => 'fifth'), 'fifth');
 });
 
 test('the desktop: the same hash for the same computer, user and marker; another when any of them changes', async () => {
@@ -65,4 +67,20 @@ test('the desktop marker: kept in the cache folder, made where it is missing, em
   assert.match(cacheDir('/Users/anna', 'darwin'), /Library\/Caches\/mael$/);
   assert.match(cacheDir('/home/anna', 'linux', {}), /\.cache\/mael$/);
   await rm(dir, { recursive: true });
+});
+
+test('the desktop on this computer: one place per profile folder, the same on the next launch', { skip: process.platform !== 'linux' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mael-cache-'));
+  const before = process.env.XDG_CACHE_HOME;
+  process.env.XDG_CACHE_HOME = dir;
+  try {
+    const one = await placeWithin(3000, '/home/anna/.config/Listy');
+    if (one === null) return; // No machine id here: unknown, as tested above.
+    assert.equal(await placeWithin(3000, '/home/anna/.config/Listy'), one);
+    assert.notEqual(await placeWithin(3000, '/home/anna/other/Listy'), one, 'a profile copied to another folder');
+  } finally {
+    if (before === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = before;
+    await rm(dir, { recursive: true });
+  }
 });
