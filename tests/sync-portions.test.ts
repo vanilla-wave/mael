@@ -1,10 +1,10 @@
-// A large local commit travels in portions: joining, and any large edit, package the pages a portion of
-// about `portion` bytes per storage commit and per packet; readers take packets in batches limited by bytes.
-// Whatever the number of portions, own pages meet the cloud's as concurrent versions, and every state in
-// between is a true one.
+// Pages the replica does not hold yet (joining, an import) travel in portions of about `portion` bytes, a
+// storage commit and a packet each; the pages it holds go together in the first. What the cloud holds is
+// received in one commit, with the last portion. Whatever the number of portions, own pages meet the cloud's
+// as concurrent versions, and every state in between is a true one.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { memoryBackend, type Note, type SyncCommit } from '../src/core';
+import { memoryBackend, openStoreWith, type Note, type SyncCommit } from '../src/core';
 import { SyncEngine, boundAccount } from '../src/sync/engine';
 import { parsePacket, type Packet } from '../src/sync/merge';
 import { memoryProvider, type CloudProvider } from '../src/sync/provider';
@@ -148,7 +148,7 @@ async function sameEnd(snapshot: boolean) {
   assert.equal(all.y.ya.parentId, 'yb');
 }
 
-test('a second device that reads the first portions alone answers with nothing, and ends the same', async () => {
+test('a second device takes in every portion in the commit that joins, as one packet, and ends the same', async () => {
   const provider = memoryProvider();
   // Children sort before their parents: the first portions hold pages whose parents come later.
   const pages = Array.from({ length: 30 }, (_, i) => note('p' + String(i).padStart(2, '0'), 'Страница ' + i, i < 29 ? 'p' + String(i + 1).padStart(2, '0') : null, 'т'.repeat(400)));
@@ -158,40 +158,19 @@ test('a second device that reads the first portions alone answers with nothing, 
   const sent = (await packets(provider)).length;
   assert.ok(sent >= 10, 'in portions: ' + sent);
   const y = device(provider, [], 2000);
-  const reads: number[] = [];
-  const read = provider.read;
-  provider.read = async (id, s) => {
-    const bytes = await read(id, s);
-    reads.push(bytes.length);
-    return bytes;
-  };
-  const commits: number[] = [];
+  const seen: Array<Record<string, Note>> = [];
   const commit = y.backend.commitSync;
   y.backend.commitSync = async (c: SyncCommit) => {
     await commit(c);
-    commits.push(reads.length);
+    seen.push(shown(y));
   };
   await y.engine.connect();
-  let partial = 0;
-  for (let i = 0; i < 100 && y.engine.status().state !== 'synced'; i++) {
-    const notes = shown(y);
-    const orphans = Object.values(notes).filter((n) => n.parentId !== null && !notes[n.parentId]);
-    if (orphans.length) partial++;
-    // Nothing of its own: no pending write, no packet of Y in the cloud.
-    assert.deepEqual([...y.backend.data.pending], []);
-    assert.notEqual(y.engine.status().state, 'synced');
-    await y.engine.sync();
-  }
-  assert.ok(partial > 2, 'it went through states with parents missing');
+  // The binding, then one commit with every packet: no state with a parent missing.
+  assert.deepEqual(seen[0], {});
+  for (const notes of seen.slice(1)) assert.deepEqual(notes, shown(x));
+  await settle(provider, [x, y]);
   assert.equal((await packets(provider)).length, sent, 'no packet of the reader');
   assert.deepEqual(shown(y), shown(x));
-  for (const n of Object.values(shown(y))) assert.ok(n.parentId === null || shown(y)[n.parentId], 'every parent there');
-  // Each commit took in about four portions of packets: at most one packet beyond them.
-  for (let i = 1, at = 0; i < commits.length; i++) {
-    const batch = reads.slice(at, commits[i]);
-    at = commits[i];
-    if (batch.length > 1) assert.ok(batch.slice(0, -1).reduce((a, b) => a + b, 0) < 4 * 2000, 'batch: ' + batch.join(' '));
-  }
 });
 
 test('a page larger than a portion goes in a packet of its own', async () => {
@@ -500,30 +479,63 @@ test('a large local write of moves, trash, purges and new pages ends as one comm
   assert.ok(split > 30, 'most writes went in several portions: ' + split);
 });
 
-test('a join cut after the binding or its first portion still takes in a page the cloud holds only in a snapshot', async () => {
-  for (const cut of [1, 2, Infinity]) {
-    const provider = memoryProvider();
-    const x = device(provider, [note('x', 'Only in the snapshot')], 1, 1);
-    await x.engine.connect();
-    await settle(provider, [x]);
-    x.engine.stop();
-    for (const f of (await provider.changes(null)).files) if (f.name.startsWith('p.')) await provider.remove(f.id);
-    const y = device(provider, [note('a', 'A'), note('b', 'B')], 1);
-    const commit = y.backend.commitSync;
-    let commits = 0;
-    y.backend.commitSync = async (c: SyncCommit) => {
-      if (++commits > cut) throw new Error('Crash');
-      await commit(c);
-    };
-    await y.engine.connect().catch(() => {});
-    y.backend.commitSync = commit;
+/**
+ * A cloud whose snapshot holds pages no packet has any more, and packets after it; Y joins with pages of its
+ * own, a portion each, cut after commit `cut` by `how`; then exchanges go on. What Y, a new device and the
+ * cloud end with.
+ */
+async function cutJoin(cut: number, how: 'crash' | 'stop' | 'tab') {
+  const provider = memoryProvider();
+  const x = device(provider, [1, 2, 3, 4, 5].map((i) => note('x' + i, 'X' + i)), 1, 3);
+  await x.engine.connect();
+  await settle(provider, [x]);
+  await write(x, [note('x1', 'X1 later')]);
+  await x.engine.sync();
+  x.engine.stop();
+  // The packets the snapshot covers are gone: only the snapshot holds x2..x5.
+  for (const f of (await provider.changes(null)).files) if (f.name.startsWith('p.') && Number(f.name.split('.')[2]) <= 5) await provider.remove(f.id);
+  const y = device(provider, ['a', 'b', 'c'].map((i) => note('y' + i, 'Y' + i)), 1);
+  const commit = y.backend.commitSync;
+  let commits = 0;
+  let tab: SyncEngine | null = null;
+  y.backend.commitSync = async (c: SyncCommit) => {
+    if (how === 'crash' && commits === cut) throw new Error('Crash');
+    await commit(c);
+    if (++commits !== cut) return;
+    if (how === 'stop') y.engine.stop();
+    // Another tab hears of the commit and goes on from storage.
+    if (how === 'tab') (tab = y.make()).start();
+  };
+  await y.engine.connect().catch(() => {});
+  y.backend.commitSync = commit;
+  const ended = commits;
+  if (how !== 'tab' || !tab) {
     y.engine.stop();
     y.engine = y.make();
     y.engine.start();
-    await settle(provider, [y]);
-    assert.deepEqual(Object.keys(shown(y)).sort(), ['a', 'b', 'x'], `cut after ${cut} commits`);
-    // What only the snapshot held is owed as after a loss: a recovery snapshot serves the next device.
-    assert.ok((await cloudOf(provider).names()).some((n) => n.startsWith('r.')), `a recovery snapshot (cut after ${cut})`);
+  } else y.engine = tab;
+  await settle(provider, [y]);
+  const z = device(provider, []);
+  await z.engine.connect();
+  await settle(provider, [y, z]);
+  // A packet sent again after a crash that lost the mark of its upload is a harmless second file.
+  const kinds = [...new Set(await cloudOf(provider).names())].map((n) => n[0]).sort().join('');
+  return { ended, y: shown(y), z: shown(z), kinds, state: y.engine.status().state };
+}
+
+test('a join cut at any commit, by a crash, a stop or another tab, ends as a join that was not cut', async () => {
+  const whole = await cutJoin(Infinity, 'crash');
+  assert.deepEqual(Object.keys(whole.y).sort(), ['x1', 'x2', 'x3', 'x4', 'x5', 'ya', 'yb', 'yc']);
+  assert.equal(whole.y.x1.title, 'X1 later');
+  assert.ok(whole.kinds.includes('r'), 'what only the snapshot held is owed: a recovery snapshot');
+  for (const how of ['crash', 'stop', 'tab'] as const) {
+    for (let cut = 1; cut < whole.ended; cut++) {
+      const r = await cutJoin(cut, how);
+      assert.deepEqual(r.y, whole.y, `${how} after ${cut}: Y`);
+      assert.deepEqual(r.z, whole.y, `${how} after ${cut}: a new device`);
+      assert.equal(r.kinds, whole.kinds, `${how} after ${cut}: the cloud`);
+      assert.equal(r.state, 'synced');
+    }
   }
 });
 
@@ -567,4 +579,87 @@ test('an upload stops once another tab connected the notebook to another account
   provider.create = create;
   assert.equal(made, 1, 'nothing more went to the old account');
   assert.equal(boundAccount(await x.backend.readSync()), 'google:2');
+});
+
+test("the app's own move, new title and trash, with large edits beside them: nothing lost, no copy", async () => {
+  const provider = memoryProvider();
+  const backend = memoryBackend();
+  const page = (id: string, parentId: string | null) => ({ ...note(id, id, parentId), blocks: [{ ...base.blocks[0], id: 'b-' + id, text: 'x'.repeat(10) }] });
+  const store = await openStoreWith({ notes: Object.fromEntries([page('c', null), page('p', 'c'), ...Array.from({ length: 12 }, (_, i) => page('m' + i, null))].map((n) => [n.id, n])), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
+  await store.flush();
+  const engine = new SyncEngine({ backend, provider, account: 'google:1', locks: null, seed: {}, earlier: {}, portion: 250_000, setTimer: () => ({}), clearTimer: () => {} });
+  await engine.connect();
+  await engine.sync();
+  store.move('p', null);
+  store.update('p', { title: 'Новый заголовок' });
+  store.move('c', 'p');
+  store.trash('c');
+  for (let i = 0; i < 12; i++) store.update('m' + i, { blocks: [{ ...base.blocks[0], id: 'bb' + i, text: 'y'.repeat(100_000) }] });
+  await store.flush();
+  for (let i = 0; i < 4; i++) await engine.sync();
+  const get = (id: string) => JSON.parse(backend.data.notes.get(id) as string) as Note;
+  assert.equal(get('p').title, 'Новый заголовок');
+  assert.equal(get('p').parentId, null);
+  assert.equal(get('c').parentId, 'p');
+  assert.ok(get('c').deletedAt);
+  assert.equal([...backend.data.notes.values()].filter((r) => (r as string).includes('Новый заголовок')).length, 1, 'no copy');
+  assert.equal(engine.status().state, 'synced');
+});
+
+test('a parent and its child swapped beside a large import go in one packet: both devices keep the swap', async () => {
+  const provider = memoryProvider();
+  const page = (id: string, parentId: string | null, n = 10) => ({ ...note(id, id, parentId), blocks: [{ ...base.blocks[0], id: 'b-' + id, text: 'x'.repeat(n) }] });
+  const x = device(provider, [page('a', null), page('z', 'a')], 250_000);
+  await x.engine.connect();
+  await x.engine.sync();
+  await write(x, [page('a', 'z'), page('z', null), ...Array.from({ length: 12 }, (_, i) => page('m' + i, null, 100_000))]);
+  await settle(provider, [x]);
+  const y = device(provider, []);
+  await y.engine.connect();
+  await settle(provider, [x, y]);
+  for (const d of [x, y]) {
+    assert.equal(shown(d).a.parentId, 'z');
+    assert.equal(shown(d).z.parentId, null);
+  }
+});
+
+test('connecting again with pages edited on one side since makes no copy, nor does a new device', async () => {
+  const provider = memoryProvider();
+  const ids = Array.from({ length: 120 }, (_, i) => 'n' + String(i).padStart(3, '0'));
+  const x = device(provider, ids.map((id) => note(id, 'Old', null, 'text '.repeat(200))), 4000);
+  await x.engine.connect();
+  await settle(provider, [x]);
+  // Thirty pages edited later, each exchange its own packet.
+  for (let i = 0; i < 30; i++) {
+    await write(x, [note(ids[i * 4], 'New ' + i, null, 'text '.repeat(200))]);
+    await x.engine.sync();
+  }
+  await x.engine.disconnect();
+  await x.engine.connect();
+  await settle(provider, [x]);
+  const copies = (d: Device) => Object.values(shown(d)).filter((n) => n.conflictOf).length;
+  assert.equal(copies(x), 0, 'connected again');
+  assert.equal(Object.keys(shown(x)).length, 120);
+  const z = device(provider, []);
+  await z.engine.connect();
+  await settle(provider, [x, z]);
+  assert.equal(copies(z), 0, 'a new device');
+  assert.deepEqual(shown(z), shown(x));
+});
+
+test('a commit that fails between portions leaves the notebook connected: connect() resolves, and sync goes on', async () => {
+  const provider = memoryProvider();
+  const y = device(provider, ['a', 'b', 'c'].map((i) => note('y' + i, 'Y' + i)), 1);
+  const commit = y.backend.commitSync;
+  let commits = 0;
+  y.backend.commitSync = async (c: SyncCommit) => {
+    if (++commits === 3) throw new Error('Storage full');
+    await commit(c);
+  };
+  await y.engine.connect();
+  y.backend.commitSync = commit;
+  assert.equal(boundAccount(await y.backend.readSync()), 'google:1');
+  assert.notEqual(y.engine.status().state, 'synced');
+  await settle(provider, [y]);
+  assert.equal((await packets(provider)).length, 3);
 });

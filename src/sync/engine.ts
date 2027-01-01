@@ -80,8 +80,9 @@ export type SyncOptions = {
   /** In ms: a debt waits for removals to be quiet this long, so that a deletion reported in parts is one loss. */
   quiet?: number;
   /**
-   * In bytes, about 1 MB: local pages go into packets of about this much, a storage commit each, each page whole
-   * (a larger one alone); an exchange, and joining, read about four times this much of packets.
+   * In bytes, about 1 MB: pages the replica does not hold yet (joining, an import) go into packets of about this
+   * much, a storage commit each, each page whole (a larger one alone). Pages it holds go together in the first
+   * packet, whatever its size. Receiving is not cut: joining takes in everything listed in one commit.
    */
   portion?: number;
   /** One engine per notebook across tabs. Null: no lock. */
@@ -140,11 +141,8 @@ type State = {
 /** A live recovery snapshot that was read: what it covers. */
 type Recovery = { name: string; clock: Clock };
 
-/**
- * What the reads of a pass gave: packets, recovery snapshots read (and their snapshots), housekeeping ones;
- * `room`: the bytes of packets still to read in this pass (the first packet is read whatever its size).
- */
-type Got = { packets: Map<string, Packet>; recs: Record<string, Recovery>; takes: SyncSnapshot[]; based: SyncSnapshot[]; room: number };
+/** What the reads of a pass gave: packets, recovery snapshots read (and their snapshots), housekeeping ones. */
+type Got = { packets: Map<string, Packet>; recs: Record<string, Recovery>; takes: SyncSnapshot[]; based: SyncSnapshot[] };
 
 type Pulled = {
   /** The device the pull began under: another one means another connection began meanwhile. */
@@ -228,11 +226,6 @@ const HOUR = 3600_000;
 const MAX_QUIET = 10 * 60_000;
 /** Packets read from storage at a time to upload them. */
 const UPLOAD_READ = 4;
-/**
- * A reader's batch, in portions. Each batch is a commit that changes notes, which the app's store then reloads
- * whole: larger batches are fewer reloads, and the merge of four portions still takes only milliseconds.
- */
-const READ = 4;
 
 /** The UTF-8 length of a text, without encoding it. */
 function utf8Length(text: string): number {
@@ -621,7 +614,7 @@ export class SyncEngine {
   /** Counts pages here and in the cloud without writing anything. */
   async preview(): Promise<SyncPreview> {
     const counted = await this.jobs.add(async (signal) => {
-      const cloud = await this.fetchCloud(signal, Infinity);
+      const cloud = await this.fetchCloud(signal);
       // A file that cannot be read now is not counted; the line down, access or the cloud's pace are an answer.
       if (cloud.error && (cloud.down || stops(cloud.error))) throw cloud.error;
       const { replica } = fromCloud('preview', cloud, null);
@@ -992,14 +985,12 @@ export class SyncEngine {
         const read = await this.load(signal, [], { records: [STATE], keys: ['*'], pendingNotes: false });
         this.alive(signal);
         if (readState(read)) return (this.start(), false);
-        // The binding first, with nothing received and every page here still to package as this device's own,
-        // and what the cloud holds as files still to read, the snapshot joining read included: if it stops
-        // before its last portion, the exchanges that go on from storage read them.
+        // The binding first, with nothing received and every page here still to package as this device's own.
         const gen = newId();
         const state: State = {
-          account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: cloud.cursor, files: cloud.listed, snapshot: cloud.total,
+          account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: null, files: {}, snapshot: 0,
           rejected: [], suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
-          debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: this.now() + HOUR, looked: [], own: true,
+          debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: 0, looked: [], own: true,
         };
         try {
           await this.write({
@@ -1025,14 +1016,18 @@ export class SyncEngine {
       // stores a pull: own pages meet the cloud's as concurrent versions, over one packet or many. An example
       // page that shows its shipped text, now or from an earlier version, reads as untouched (accepted): only
       // shipped text can lose.
+      // Bound now: connected, whatever follows. A failure here shows in the status, and the exchanges that
+      // follow go on from storage.
       const stored = await this.store(this.joined(device, cloud), signal, pending, true).catch((e: unknown) => {
+        if (signal.aborted) throw e;
         if (e instanceof Unbound) return null;
-        throw e;
+        error = halts(error) ? error : e;
+        return false as const;
       });
       // Another engine went on from the binding, or storage shows no connection to this account now: a look tells.
-      if (!stored) return (this.start(), false);
+      if (stored === null) return (this.start(), false);
       // What the cloud held is stored: nothing seen is left out.
-      this.behind.clear();
+      if (stored) this.behind.clear();
     } catch (e) {
       if (signal.aborted) return false;
       // Not connected: no place in the tab lock either (after a failed disconnect it was kept).
@@ -1069,7 +1064,9 @@ export class SyncEngine {
       let state = this.check(read);
       // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
       if (!this.replica || this.gen !== state.gen) state = await this.rebuild(signal);
-      const pulled = await this.pull(state, this.replica!, signal);
+      // Own pages still being packaged: joining goes on, and receives what the cloud holds as joining does,
+      // everything listed in one commit, the newest snapshot included.
+      const pulled = state.own ? await this.fetchCloud(signal).then((cloud) => ({ ...this.joined(state.device, cloud), error: cloud.error })) : await this.pull(state, this.replica!, signal);
       met = pulled.error;
       const done = await this.store(pulled, signal, read.pending, !!state.own);
       // Storage moved: the old picture goes, but an error met on the way still counts.
@@ -1219,7 +1216,7 @@ export class SyncEngine {
 
   /**
    * Reads the files still to read: a housekeeping snapshot joining could not read, the recovery snapshots
-   * (largest first), then up to `limit` packets by number, and while `got.room` lasts; every copy of a name. What reads leaves the
+   * (largest first), then up to `limit` packets by number; every copy of a name. What reads leaves the
    * list: a packet into `got`, a recovery snapshot into `recs` and `takes`, a housekeeping snapshot into
    * `based`. A name that gives nothing stays, marked, for the next full listing; one a failure of the line
    * left stays unmarked. A packet a snapshot covers, or a recovery snapshot a larger one of its maker does,
@@ -1241,7 +1238,7 @@ export class SyncEngine {
         continue;
       }
       if (entry.failed || (p && (skip.has(p[1] + '.' + p[2]) || got.packets.has(p[1] + '.' + p[2])))) continue;
-      if ((p && (got.packets.size >= limit || got.room <= 0)) || fail.stop || fail.down) break;
+      if ((p && got.packets.size >= limit) || fail.stop || fail.down) break;
       let failed: Listed['failed'] = 'missing';
       const later: string[] = [];
       let done = false;
@@ -1270,10 +1267,7 @@ export class SyncEngine {
         const value = parsed.ok ? parsed.value : null;
         // A packet must match its name. A recovery snapshot is known by what it covers; a housekeeping one is
         // taken in and forgotten.
-        if (p && value && (value as Packet).device === p[1] && (value as Packet).seq === Number(p[2])) {
-          got.packets.set(p[1] + '.' + p[2], value as Packet);
-          got.room -= utf8Length(text);
-        }
+        if (p && value && (value as Packet).device === p[1] && (value as Packet).seq === Number(p[2])) got.packets.set(p[1] + '.' + p[2], value as Packet);
         else if (!p && value && r) (got.recs[id] = { name, clock: (value as SyncSnapshot).clock }), got.takes.push(value as SyncSnapshot), dominated(got.recs);
         else if (!p && value) got.based.push(value as SyncSnapshot);
         else {
@@ -1292,7 +1286,7 @@ export class SyncEngine {
   }
 
   /** The newest snapshot listed that reads, if any. A broken one is skipped: if it leaves something missing, the hole says so. */
-  private async newestSnapshot(listed: Array<[number, CloudFile]>, signal: AbortSignal, fail: Fail, failed: CloudFile[], found: CloudFile[] = []) {
+  private async newestSnapshot(listed: Array<[number, CloudFile]>, signal: AbortSignal, fail: Fail, failed: CloudFile[]) {
     // Names newer than the one taken in that no copy of gave: what they held may be missing from the count.
     const unread = new Set<string>();
     for (const [, f] of [...listed].sort(([a], [b]) => b - a)) {
@@ -1303,7 +1297,6 @@ export class SyncEngine {
       if (fail.stop || fail.down) break;
       // One copy read: the others of its name are not needed.
       if (isSnapshot(read)) {
-        found.push(f);
         unread.delete(f.name);
         fail.unread = unread.size > 0;
         return failed.splice(0, failed.length, ...failed.filter((g) => g.name !== f.name)), read;
@@ -1399,7 +1392,7 @@ export class SyncEngine {
       }
     }
     const fail: Fail = {};
-    const got: Got = { packets: new Map(), recs, takes: [], based: [], room: READ * this.portion };
+    const got: Got = { packets: new Map(), recs, takes: [], based: [] };
     dominated(recs);
     const skip = new Set(replica.waiting().map((p) => p.device + '.' + p.seq));
     // What timed out before is read after a gap search: a snapshot may give it at once.
@@ -1448,9 +1441,10 @@ export class SyncEngine {
     };
   }
 
-  // Stores pending local edits as packets, then the pulled packets. The pages to package go a portion of about
-  // `portion` bytes per transaction, in id order, each page whole; the pulled packets come in the transaction of
-  // the last portion, so nothing received meets a local edit not packaged yet. Between two portions storage
+  // Stores pending local edits as packets, then the pulled packets. The pending pages the replica holds go
+  // together in the first portion; the pages it does not hold yet follow a portion of about `portion` bytes per
+  // transaction, in id order, each page whole. The pulled packets come, all of them, in the transaction of the
+  // last portion, so nothing received meets a local edit not packaged yet. Between two portions storage
   // shows a true state: the rest still pending, or still own, and nothing of the pull. A local write in between
   // makes an attempt stale: the replica goes back to what it was before it, as storage still holds it, and the
   // attempt repeats. `pending` and `own`: what the caller's read showed, for the first read.
@@ -1477,12 +1471,15 @@ export class SyncEngine {
       if (!ask) {
         // While own pages are packaged, nothing has been received: a page without a record is one not packaged yet.
         own = !!state.own;
-        sizes = new Map(read.pending.map((id) => [id, 0]));
+        sizes = new Map(read.pending.map((id) => [id, size(undefined)]));
         // The length of a text stands in for its size here: every note is measured only when its portion is cut.
         for (const [id, raw] of read.notes) if (sizes.has(id) || (own && !before.record(id))) sizes.set(id, typeof raw === 'string' ? raw.length : size(raw));
       }
       pending = read.pending;
       const notes = new Map(read.notes);
+      // What a read brought is measured: a page marked since the first read, and one not taken in this portion,
+      // is not asked for again with every portion.
+      if (ask) for (const id of ask) if (!bad.has(id)) sizes!.set(id, size(notes.get(id)));
       // A page found not to be valid, saved again since: it goes with a portion, before anything is received.
       for (const [id, raw] of bad) if (!same(notes.get(id), raw)) bad.delete(id);
       // Known: a note read now, or one that the read would have shown (asked for, or every pending one).
@@ -1816,7 +1813,7 @@ export class SyncEngine {
     };
   }
 
-  private async fetchCloud(signal: AbortSignal, room = READ * this.portion) {
+  private async fetchCloud(signal: AbortSignal) {
     let feed;
     for (let tries = 0; ; tries++) {
       feed = await this.drain(null, signal);
@@ -1838,13 +1835,8 @@ export class SyncEngine {
     const listed = new Set(Object.keys(files));
     const fail: Fail = {};
     const failed: CloudFile[] = [];
-    const found: CloudFile[] = [];
-    const snapshot = await this.newestSnapshot(snapshots, signal, fail, failed, found);
-    // What a new device still has to read, before any read: the snapshot taken in, and every listed file.
-    const all: Record<string, Listed> = Object.fromEntries(Object.entries(files).map(([name, f]) => [name, { ...f, ids: [...f.ids] }]));
-    for (const f of [...found, ...failed]) (all[f.name] ??= { ids: [], at: this.now() }).ids.push(f.id);
-    const got: Got = { packets: new Map(), recs: {}, takes: [], based: [], room };
-    // Packets up to `room` bytes; the rest stays listed, read by the exchanges that follow.
+    const snapshot = await this.newestSnapshot(snapshots, signal, fail, failed);
+    const got: Got = { packets: new Map(), recs: {}, takes: [], based: [] };
     if (!fail.stop) await this.readFiles(files, new Set(), snapshot?.clock ?? {}, Infinity, signal, fail, got);
     // Access or the cloud's pace met on a snapshot: no binding on a half picture.
     if (fail.stop && !PACKET.test(fail.at ?? '')) throw fail.error;
@@ -1852,7 +1844,7 @@ export class SyncEngine {
     for (const f of failed) (files[f.name] ??= { ids: [] }).ids.push(f.id);
     const owed = lone(snapshot?.clock ?? {}, paid(got.recs), (name) => listed.has(name));
     return {
-      snapshot, takes: got.takes, recs: got.recs, owed, packets: [...got.packets.values()], cursor: feed.cursor, files, listed: all,
+      snapshot, takes: got.takes, recs: got.recs, owed, packets: [...got.packets.values()], cursor: feed.cursor, files,
       error: fail.error, down: !!fail.down, total: most, racy: feed.removed.length > 0, unread: !!fail.unread,
     };
   }
