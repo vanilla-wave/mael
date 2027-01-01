@@ -87,9 +87,11 @@ async function simulate(seed: number, steps: number, slow: boolean) {
   const hex = () => Math.floor(ids() * 2 ** 32).toString(16).padStart(8, '0');
   const uuid = () => `${hex()}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex().slice(0, 4)}-${hex()}${hex().slice(0, 4)}`;
   // The engine cuts long work into slices of a few ms of the real clock: a machine's speed and load would
-  // choose where it pauses, and so the run. Each look at the clock is a millisecond later instead.
+  // choose where it pauses, and so the run. Here each look at the clock is 0-20 ms later, drawn from the
+  // seed: the pauses fall anywhere, and the same seed puts them in the same places.
+  const step = random(seed ^ 0x2545f491);
   let ms = 0;
-  const patches = [[globalThis.crypto, 'randomUUID', uuid], [globalThis.performance, 'now', () => ++ms]] as const;
+  const patches = [[globalThis.crypto, 'randomUUID', uuid], [globalThis.performance, 'now', () => (ms += Math.floor(step() * 21))]] as const;
   const saved = patches.map(([target, key]) => Object.getOwnPropertyDescriptor(target, key));
   try {
     for (const [target, key, value] of patches) Object.defineProperty(target, key, { value, configurable: true, writable: true });

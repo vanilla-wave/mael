@@ -162,18 +162,20 @@ async function openSettings(page) {
   await settings(page).getByText('Синхронизация', { exact: true }).waitFor();
 }
 const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
-/**
- * Waits until the button is wholly in the window and has stayed where it is for 200 ms: a scroll into
- * sight, smooth, may run longer on a busy machine. If it never does, the caller's check of the box says where.
- */
-const inSight = async (page, name) => page.waitForFunction((el) => {
-  const box = el.getBoundingClientRect();
-  const at = `${box.top} ${box.bottom}`;
-  if (el.__at !== at) [el.__at, el.__since] = [at, performance.now()];
-  return el.isConnected && box.height > 0 && performance.now() - el.__since >= 200 && box.top >= 0 && box.bottom <= innerHeight;
-}, await button(page, name).elementHandle(), { polling: 'raf', timeout: 5000 }).catch((e) => {
-  if (e.name !== 'TimeoutError') throw e;
-});
+/** Waits until the button has not moved for 500 ms, at most 5 s: its place is measured at rest. */
+const atRest = (page, name) => button(page, name).evaluate((el) => new Promise((resolve) => {
+  let [at, since] = ['', 0];
+  const end = performance.now() + 5000;
+  const look = (now) => {
+    const { top, bottom } = el.getBoundingClientRect();
+    if (`${top} ${bottom}` !== at) [at, since] = [`${top} ${bottom}`, now];
+    if (now - since >= 500 || now > end) resolve();
+    else requestAnimationFrame(look);
+  };
+  requestAnimationFrame(look);
+}));
+/** A phone whose window is too low for the section to be in sight unless it is scrolled there. */
+const PHONE = { width: 320, height: 480 };
 
 /** Presses a button that opens the sign-in window; returns the window. */
 async function signInWindow(page, name) {
@@ -274,12 +276,12 @@ test('connect from the settings with a count, an edit reaches the second profile
   await b.page.waitForTimeout(300);
   assert.deepEqual(b.outside.slice(asked).filter((url) => !url.includes('/gsi/client')), []);
   // On a phone the sign opens the settings scrolled to the section, its button in sight.
-  await b.page.setViewportSize({ width: 320, height: 640 });
+  await b.page.setViewportSize(PHONE);
   await sign.click();
   await settings(b.page).getByText('Нужно снова войти в Google').waitFor();
-  await inSight(b.page, 'Войти снова');
+  await atRest(b.page, 'Войти снова');
   const box = await button(b.page, 'Войти снова').boundingBox();
-  assert.ok(box && box.y >= 0 && box.y + box.height <= 640, JSON.stringify(box));
+  assert.ok(box && box.y >= 0 && box.y + box.height <= PHONE.height, JSON.stringify(box));
   if (SHOTS) await b.page.screenshot({ path: path.join(SHOTS, '05-signin-opened-from-sign.320.light.png') });
   await b.page.setViewportSize({ width: 1280, height: 850 });
   // "Войти снова" with the wrong account names the right one.
@@ -347,13 +349,12 @@ test('cancel at every step leaves nothing connected; after "Подключить
   await idle();
 
   // "Отмена" at the offer, on a phone: the offer is scrolled into sight with both its buttons.
-  await page.setViewportSize({ width: 320, height: 640 });
+  await page.setViewportSize(PHONE);
   await allow(await signInWindow(page, 'Подключить Google Drive'));
-  await button(page, 'Отмена').waitFor();
+  await atRest(page, 'Отмена');
   for (const name of ['Подключить', 'Отмена']) {
-    await inSight(page, name);
     const box = await button(page, name).boundingBox();
-    assert.ok(box && box.y >= 0 && box.y + box.height <= 640, name + ' ' + JSON.stringify(box));
+    assert.ok(box && box.y >= 0 && box.y + box.height <= PHONE.height, name + ' ' + JSON.stringify(box));
   }
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, '03-offer-scrolled.320.light.png') });
   await button(page, 'Отмена').click();
