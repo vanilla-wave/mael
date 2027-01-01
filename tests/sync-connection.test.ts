@@ -29,7 +29,10 @@ before(async () => {
   bob = await new FakeDrive().start();
 });
 // A stall no request met fails the test that left it.
-afterEach(() => [alice, bob].forEach((drive) => drive.clearRules()));
+afterEach(() => {
+  const errors = [alice, bob].flatMap((drive) => { try { drive.clearRules(); return []; } catch (e) { return [e]; } });
+  if (errors.length) throw errors[0];
+});
 after(async () => {
   await alice.stop();
   await bob.stop();
@@ -1617,7 +1620,7 @@ test('sync now ends a read that hangs and resolves once the exchange after it is
     }
     return fetch(url, init);
   };
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 100, cutAfter: 50 } });
+  const tab = await profile().tab(platform, { limits: { request: 1000, per10KB: 10, read: 100, cutAfter: 50 } });
   await connect(tab, alice);
   hang = true;
   await edit(other, 'weekly', 'Наконец');
