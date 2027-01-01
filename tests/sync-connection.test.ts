@@ -729,8 +729,8 @@ test('a disconnect meant for one account that meets another for a moment, then i
     if (stage === 0 && c.removeRecords?.length) [stage] = [1, await bindTo(BOB.permissionId)];
     return commit(c);
   };
-  a.backend.readSync = async (ids) => {
-    const read = await readSync(ids);
+  a.backend.readSync = async (ids, query) => {
+    const read = await readSync(ids, query);
     // That read shows Bob; right after it, Alice is back.
     if (stage === 1) [stage] = [2, await bindTo(ALICE.permissionId)];
     return read;
@@ -764,8 +764,8 @@ test('a disconnect meant for one account that meets another for a moment, then n
     }
     return commit(c);
   };
-  a.backend.readSync = async (ids) => {
-    const read = await readSync(ids);
+  a.backend.readSync = async (ids, query) => {
+    const read = await readSync(ids, query);
     // That read shows Bob; right after it, the other tab disconnects.
     if (stage === 1) {
       stage = 2;
@@ -820,7 +820,7 @@ test('a launch whose first read of the connection fails still syncs once storage
   const backend = indexedDbBackend(p.name, indexedDB, IDBKeyRange);
   const store = await openStoreWith(seed, backend, { saveDelay: 5 });
   const readSync = backend.readSync;
-  backend.readSync = (ids) => (failures-- > 0 ? Promise.reject(new Error('busy')) : readSync(ids));
+  backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('busy')) : readSync(ids, query));
   const platform = p.web();
   const sync = cloudSync({ backend, signIn: platform.signIn, memory: p.storage, engine: { editDelay: 30, interval: 1e9, lockName: p.name } });
   cleanups.push(() => (sync.close(), backend.close()));
@@ -1133,7 +1133,7 @@ test('a cancel whose read of the binding fails afterwards leaves no account once
   await until('joining', () => alice.requests.some((r) => r.path === '/drive/v3/changes/startPageToken'));
   const readSync = tab.backend.readSync;
   let failures = 3;
-  tab.backend.readSync = (ids) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids));
+  tab.backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids, query));
   await offer.cancel();
   await assert.rejects(connecting);
   await until('settled once storage answers', () => p.storage.getItem('mael:google-account') === null, 4000);

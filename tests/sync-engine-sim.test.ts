@@ -269,7 +269,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       tab.hang = false;
       await new Promise<void>((resolve) => late.push(resolve));
     };
-    const readSync: SyncBackend['readSync'] = async (ids) => {
+    const readSync: SyncBackend['readSync'] = async (ids, query) => {
       const slowly = tab.lateRead;
       tab.lateRead = false;
       await hold();
@@ -279,7 +279,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       }
       // Now and then storage does not answer a read.
       if (faults && rnd() < 0.03) throw new Error('Storage busy');
-      const read = await backend.readSync(ids);
+      const read = await backend.readSync(ids, query);
       if (slowly) await ticks(80);
       return read;
     };
