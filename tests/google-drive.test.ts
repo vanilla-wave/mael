@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { CloudError, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { DRIVE_SCOPE, googleDriveProvider } from '../src/sync/google/drive';
 import { FakeDrive } from './fake-drive';
+import { settled, until } from './support/until';
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
@@ -390,14 +391,18 @@ test('an already aborted call sends nothing', () =>
 test('an aborted folder lookup does not hold up the next create', () =>
   withDrive(async (drive, p) => {
     const lookup = (r: { method: string; path: string }) => r.method === 'GET' && r.path === '/drive/v3/files';
-    drive.stall(lookup);
+    let reached = false;
+    void drive.stall(lookup).then(() => (reached = true));
     const controller = new AbortController();
     const first = p.create('a', bytes('1'), controller.signal);
-    while (!drive.requests.some(lookup)) await new Promise((resolve) => setTimeout(resolve, 2));
+    const ended = settled(first);
+    await until('the lookup reaches Drive', () => reached, { gone: () => ended() && 'the create ended first' });
     controller.abort();
+    await until('the first create ends on the abort', ended, 2000);
     await assert.rejects(first, (e) => e instanceof Error && e.name === 'AbortError');
-    const late = new Promise((_, reject) => setTimeout(() => reject(new Error('still waiting on the stalled lookup')), 2000).unref());
-    await Promise.race([p.create('b', bytes('2')), late]);
+    const second = p.create('b', bytes('2'));
+    await until('the next create ends, not held up by the stalled lookup', settled(second), 2000);
+    await second;
     assert.equal(drive.tagged('sync-folder').length, 1);
   }));
 
@@ -420,12 +425,15 @@ test('abort stops a request in flight', () =>
       [(r) => r.method === 'DELETE', (s) => p.remove(f.id, s)],
     ];
     for (const [match, call] of calls) {
-      drive.stall(match);
       const controller = new AbortController();
+      let reached = false;
+      void drive.stall(match).then(() => (reached = true));
       const pending = call(controller.signal);
-      setTimeout(() => controller.abort(), 20);
-      const late = new Promise((_, reject) => setTimeout(() => reject(new Error('not aborted in time')), 2000).unref());
-      await assert.rejects(Promise.race([pending, late]), (e) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError));
+      const ended = settled(pending);
+      await until('the request reaches Drive', () => reached, { gone: () => ended() && 'the call ended first' });
+      controller.abort();
+      await until('the call ends on the abort', ended, 2000);
+      await assert.rejects(pending, (e) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError));
     }
   }));
 

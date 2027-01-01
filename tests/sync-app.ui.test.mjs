@@ -15,6 +15,7 @@ import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { webServer } from '../scripts/serve.mjs';
+import { until as holds } from './support/until.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -162,6 +163,20 @@ async function openSettings(page) {
   await settings(page).getByText('Синхронизация', { exact: true }).waitFor();
 }
 const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
+/** Waits until the button has not moved for 500 ms: its place is measured at rest. Fails if it still moves after 5 s or leaves the page. */
+const atRest = async (page, name) => {
+  const it = button(page, name);
+  let [at, since, seen] = ['', Date.now(), false];
+  await holds(`"${name}" at rest for 500 ms`, async () => {
+    const box = (await it.count()) ? await it.boundingBox() : null;
+    seen ||= box !== null;
+    const now = JSON.stringify(box);
+    if (now !== at) [at, since] = [now, Date.now()];
+    return box !== null && Date.now() - since >= 500;
+  }, { ms: 5000, gone: async () => seen && !(await it.count()) && 'it left the page' });
+};
+/** A phone whose window is too low for the section to be in sight unless it is scrolled there. */
+const PHONE = { width: 320, height: 480 };
 
 /** Presses a button that opens the sign-in window; returns the window. */
 async function signInWindow(page, name) {
@@ -191,10 +206,10 @@ async function connect(page, name) {
 }
 
 const view = (page) => page.evaluate((handle) => window[handle].view(), HANDLE);
-const until = (page, state, test = () => true) => page.waitForFunction(([handle, state]) => {
+const until = (page, state) => holds(`the status is ${state}`, () => page.evaluate(([handle, state]) => {
   const status = window[handle].view().status;
   return status.state === state && (state !== 'synced' || status.unsent === 0);
-}, [HANDLE, state], { timeout: 15000 }).then(test);
+}, [HANDLE, state]), 15000);
 const counted = (text, where) => Number(new RegExp(where + ' (\\d+) страниц').exec(text)?.[1] ?? 0);
 
 /** Edits a page title through the screen, settings closed. */
@@ -225,7 +240,9 @@ test('connect from the settings with a count, an edit reaches the second profile
   assert.doesNotMatch(first, /объединятся/, 'nothing to merge in an empty cloud');
   const here = counted(first, 'На этом устройстве');
   assert.ok(here > 0);
-  assert.match(await settings(a.page).innerText(), /Google Drive · alice@example\.com[\s\S]*Последний полный обмен: сегодня в/);
+  // Right after the first exchange the section may still say "Идёт синхронизация…" for a moment.
+  await holds('the section names the account and the full exchange', async () =>
+    /Google Drive · alice@example\.com[\s\S]*Последний полный обмен: сегодня в/.test(await settings(a.page).innerText()));
   await shot(a.page, '02-connected-synced');
   await a.page.keyboard.press('Escape');
   // Connected, the example's "only in this browser" is no longer true: it goes.
@@ -236,10 +253,7 @@ test('connect from the settings with a count, an edit reaches the second profile
 
   await rename(a.page, 'Путешествия', 'Путешествия и маршруты');
   const sent = () => [...drive.files.values()].some((f) => f.name.startsWith('p.') && Buffer.from(f.data).toString().includes('Путешествия и маршруты'));
-  for (let i = 0; !sent(); i++) {
-    assert.ok(i < 300, 'the edit reached the cloud');
-    await a.page.waitForTimeout(50);
-  }
+  await holds('the edit reaches the cloud', sent, 15000);
   await until(a.page, 'synced');
 
   const b = await profile(t);
@@ -262,12 +276,12 @@ test('connect from the settings with a count, an edit reaches the second profile
   await b.page.waitForTimeout(300);
   assert.deepEqual(b.outside.slice(asked).filter((url) => !url.includes('/gsi/client')), []);
   // On a phone the sign opens the settings scrolled to the section, its button in sight.
-  await b.page.setViewportSize({ width: 320, height: 640 });
+  await b.page.setViewportSize(PHONE);
   await sign.click();
   await settings(b.page).getByText('Нужно снова войти в Google').waitFor();
-  await b.page.waitForTimeout(300);
+  await atRest(b.page, 'Войти снова');
   const box = await button(b.page, 'Войти снова').boundingBox();
-  assert.ok(box && box.y >= 0 && box.y + box.height <= 640, JSON.stringify(box));
+  assert.ok(box && box.y >= 0 && box.y + box.height <= PHONE.height, JSON.stringify(box));
   if (SHOTS) await b.page.screenshot({ path: path.join(SHOTS, '05-signin-opened-from-sign.320.light.png') });
   await b.page.setViewportSize({ width: 1280, height: 850 });
   // "Войти снова" with the wrong account names the right one.
@@ -335,13 +349,16 @@ test('cancel at every step leaves nothing connected; after "Подключить
   await idle();
 
   // "Отмена" at the offer, on a phone: the offer is scrolled into sight with both its buttons.
-  await page.setViewportSize({ width: 320, height: 640 });
-  await allow(await signInWindow(page, 'Подключить Google Drive'));
-  await button(page, 'Отмена').waitFor();
-  await page.waitForTimeout(500);
+  await page.setViewportSize(PHONE);
+  const consent = await signInWindow(page, 'Подключить Google Drive');
+  // The click scrolled the dialog to its button: back to the top, so that only the offer's own scroll brings it in sight.
+  await settings(page).evaluate((root) => { for (const el of [root, ...root.querySelectorAll('*')]) el.scrollTop = 0; });
+  await allow(consent);
+  // "Подключить", not "Отмена": the sign-in's progress has an "Отмена" of its own before the offer comes.
+  await atRest(page, 'Подключить');
   for (const name of ['Подключить', 'Отмена']) {
     const box = await button(page, name).boundingBox();
-    assert.ok(box && box.y >= 0 && box.y + box.height <= 640, name + ' ' + JSON.stringify(box));
+    assert.ok(box && box.y >= 0 && box.y + box.height <= PHONE.height, name + ' ' + JSON.stringify(box));
   }
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, '03-offer-scrolled.320.light.png') });
   await button(page, 'Отмена').click();
@@ -351,9 +368,10 @@ test('cancel at every step leaves nothing connected; after "Подключить
   await button(page, 'Подключить').waitFor();
   await page.keyboard.press('Escape');
   await settings(page).waitFor({ state: 'detached' });
+  // The sign-out follows a read of storage after the offer was cancelled: waited for.
+  await holds('signed out again', async () => (await page.evaluate(() => localStorage.getItem('mael:google-account'))) === null);
   await page.waitForTimeout(300);
   assert.equal((await view(page)).status.state, 'off');
-  assert.equal(await page.evaluate(() => localStorage.getItem('mael:google-account')), null, 'signed out again');
   assert.equal([...drive.files.values()].filter((f) => f.name.startsWith('p.') || f.name.startsWith('s.')).length, 0, 'nothing written');
 
   // Confirmed with a double press, then the settings close at once: the connection goes on.
@@ -365,6 +383,32 @@ test('cancel at every step leaves nothing connected; after "Подключить
   await openSettings(page);
   await button(page, 'Отключить').waitFor();
   assert.equal(await button(page, 'Отмена').count(), 0, 'after "Подключить" the way back is "Отключить"');
+});
+
+test('confirmed on a low window with the offer scrolled to its end, the connected card\'s heading takes the focus in sight', async (t) => {
+  // A cloud with pages: the offer says more, and its end lies further down.
+  freshCloud();
+  await connect((await profile(t)).page);
+  const { page } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await page.setViewportSize({ width: 568, height: 320 });
+  await atRest(page, 'Подключить');
+  await settings(page).evaluate((root) => { for (const el of [root, ...root.querySelectorAll('*')]) el.scrollTop = el.scrollHeight; });
+  await button(page, 'Подключить').click();
+  await holds('the connected card\'s heading has the focus', () => page.evaluate(() =>
+    document.activeElement?.getAttribute('role') === 'heading' && /^Google Drive/.test(document.activeElement.textContent ?? '')));
+  // Within the part of the settings that scrolls, not hidden above or below it.
+  const out = await page.evaluate(() => {
+    const at = document.activeElement;
+    const { top, bottom } = at.getBoundingClientRect();
+    let view = { top: 0, bottom: innerHeight };
+    for (let el = at.parentElement; el; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight && getComputedStyle(el).overflowY !== 'visible') { view = el.getBoundingClientRect(); break; }
+    }
+    return top >= view.top && bottom <= view.bottom ? null : { heading: [top, bottom], view: [view.top, view.bottom] };
+  });
+  assert.equal(out, null, JSON.stringify(out));
 });
 
 test('every status has its words and its next step, and the sign shows only when the person must act', async (t) => {
@@ -541,6 +585,8 @@ test('a disconnect that fails after the settings closed says so in a toast; one 
   await button(other, 'Подключить').click();
   await until(other, 'synced');
   await settings(page).getByText('Google Drive · bob@example.com').waitFor({ timeout: 15000 });
+  // The account shows before this page's engine read storage: synced is waited for, not read later.
+  await until(page, 'synced');
   await page.evaluate(() => window.failDisconnect());
   await page.waitForTimeout(500);
   assert.equal(await settings(page).getByRole('alert').count(), 0);

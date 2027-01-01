@@ -3,7 +3,7 @@
 // of what is below them: Google's token client on the web, the main process on desktop, the native layer
 // on the phone. A browser profile is one IndexedDB name plus one localStorage; tabs share both.
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
 import { openStoreWith, type Store, type SyncBackend, type SyncRead } from '../src/core';
 import { indexedDbBackend } from '../src/core/storage';
@@ -15,6 +15,7 @@ import { nativeGoogleSignIn, type NativeGoogle } from '../src/sync/google/native
 import type { GoogleSignIn } from '../src/sync/google/signin';
 import { webGoogleSignIn, type GoogleOAuth2, type TokenResponse } from '../src/sync/google/webSignIn';
 import { FakeDrive } from './fake-drive';
+import { settled, until } from './support/until';
 import { CloudError } from '../src/sync/provider';
 
 const ORIGIN = 'https://www.googleapis.com';
@@ -93,6 +94,11 @@ const cleanups: Array<() => void> = [];
 test.afterEach(() => {
   for (const clean of cleanups.splice(0)) clean();
 });
+// After the tabs closed: a stall no request met fails the test that left it.
+afterEach(() => {
+  const errors = [alice, bob].flatMap((drive) => { try { drive.clearRules(); return []; } catch (e) { return [e]; } });
+  if (errors.length) throw errors[0];
+});
 
 type Tab = {
   backend: SyncBackend;
@@ -166,13 +172,6 @@ function profile() {
   };
 }
 
-async function until(what: string, check: () => boolean | Promise<boolean>, ms = 4000) {
-  const end = Date.now() + ms;
-  while (!(await check())) {
-    if (Date.now() > end) assert.fail('timed out: ' + what);
-    await new Promise((r) => setTimeout(r, 10));
-  }
-}
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const state = (tab: Tab) => tab.sync.view().status.state;
 const bound = async (tab: Tab) => (await tab.backend.readSync()).records.some(([key]) => key === 'state');
@@ -570,7 +569,7 @@ for (const [name, make] of platforms) {
     await platform.signIn.signIn();
     assert.equal((await platform.signIn.account())?.id, BOB.permissionId);
     await edit(a, 'weekly', `Не для Боба с ${name}`);
-    await until('the edit was due', () => state(a) !== 'working', 2000).catch(() => {});
+    await until('the edit asks for a sign-in', () => state(a) === 'signin', 2000);
     await pause(200);
     assert.equal(exchanges(bob), 0);
     assert.equal(state(a), 'signin');
@@ -657,10 +656,12 @@ test('disconnect and cancel stop a connection that is being made at once; cancel
   tab = await p.tab();
   tab.answer(alice);
   offer = await tab.sync.preview();
-  alice.stall((r) => r.path === '/drive/v3/files');
+  let listing = false;
+  void alice.stall((r) => r.path === '/drive/v3/files').then(() => (listing = true));
   connecting = offer.connect();
   connecting.catch(() => {});
-  await pause(100);
+  const ended = settled(connecting);
+  await until('the join reaches its listing', () => listing, { gone: () => ended() && 'connect() ended first' });
   assert.equal(await outcome(offer.cancel()), 'resolved');
   assert.equal(await outcome(connecting), 'AbortError');
   assert.equal(await outcome(tab.sync.sync()), 'resolved');
@@ -693,10 +694,12 @@ test('a disconnect meant for one account removes nothing once another tab bound 
   const a = await p.tab();
   a.answer(alice);
   const offer = await a.sync.preview();
-  alice.stall((r) => r.path === '/drive/v3/files');
+  let listing = false;
+  void alice.stall((r) => r.path === '/drive/v3/files').then(() => (listing = true));
   const connecting = offer.connect();
   connecting.catch(() => {});
-  await pause(100);
+  const ended = settled(connecting);
+  await until('the join reaches its listing', () => listing, { gone: () => ended() && 'connect() ended first' });
   const b = await p.tab();
   await connect(b, bob);
   assert.equal(await boundTo(b), BOB.permissionId);
@@ -828,7 +831,7 @@ test('a launch whose first read of the connection fails still syncs once storage
   const platform = p.web();
   const sync = cloudSync({ backend, signIn: platform.signIn, memory: p.storage, engine: { editDelay: 30, interval: 1e9, lockName: p.name } });
   cleanups.push(() => (sync.close(), backend.close()));
-  await pause(50);
+  await until('the first read failed', () => failures < 1);
   assert.notEqual(sync.view().status.state, 'off', 'not known is not "not connected"');
   store.update('weekly', { title: 'После сбоя' });
   await store.flush();
@@ -1131,18 +1134,24 @@ test('a cancel whose read of the binding fails afterwards leaves no account once
   const tab = await p.tab();
   tab.answer(alice);
   const offer = await tab.sync.preview();
-  alice.stall((r) => r.path === '/drive/v3/changes/startPageToken');
+  // The stall itself: preview() asked for a start token already.
+  let joining = false;
+  void alice.stall((r) => r.path === '/drive/v3/changes/startPageToken').then(() => (joining = true));
   const connecting = offer.connect();
   connecting.catch(() => {});
-  await until('joining', () => alice.requests.some((r) => r.path === '/drive/v3/changes/startPageToken'));
+  const ended = settled(connecting);
+  await until('the join asks for its start token', () => joining, { gone: () => ended() && 'connect() ended first' });
+  // Storage is down until the cancel has ended, whatever reads come meanwhile: the sign-out it owes waits.
   const readSync = tab.backend.readSync;
-  let failures = 3;
-  tab.backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids, query));
+  let down = true;
+  tab.backend.readSync = (ids, query) => (down ? Promise.reject(new Error('storage')) : readSync(ids, query));
   await offer.cancel();
   await assert.rejects(connecting);
-  await until('settled once storage answers', () => p.storage.getItem('mael:google-account') === null, 4000);
+  assert.notEqual(p.storage.getItem('mael:google-account'), null, 'not settled while storage is down');
+  down = false;
+  // Signed out and off are two steps that run side by side: both are waited for.
+  await until('signed out and off once storage answers', () => p.storage.getItem('mael:google-account') === null && state(tab) === 'off', 4000);
   assert.equal(await bound(tab), false);
-  assert.equal(state(tab), 'off');
 });
 
 // ---- Random sequences ----
@@ -1467,20 +1476,27 @@ test('coming back to the window ends a read that hangs longer than usual', async
   await connect(other, alice);
   const platform = desktop();
   let hang = false;
+  let hanging = false;
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    if (hang && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     return fetch(url, init);
   };
   // A read may take 2 s; one that ran past 50 ms goes on wake().
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 2000, cutAfter: 50 } });
+  const tab = await profile().tab(platform, { limits: { request: 1000, per10KB: 10, read: 2000, cutAfter: 50 } });
   await connect(tab, alice);
   hang = true;
   await edit(other, 'weekly', 'Где-то в пути');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   const begun = Date.now();
   const syncing = tab.sync.sync();
-  await pause(120);
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  const synced = settled(syncing);
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
+  await pause(60);
   hang = false;
   tab.sync.wake();
   await syncing;
@@ -1495,10 +1511,13 @@ test('after a long read was cut, the status is no longer offline while the same 
   await connect(other, alice);
   const platform = desktop();
   let mode: 'hang' | 'slow' | null = null;
-  let reading = false;
+  let [hanging, reading] = [false, false];
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (mode === 'hang' && /alt=media/.test(url)) await new Promise(() => {});
+    if (mode === 'hang' && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     if (mode === 'slow' && /alt=media/.test(url)) {
       reading = true;
       await pause(600);
@@ -1506,13 +1525,15 @@ test('after a long read was cut, the status is no longer offline while the same 
     }
     return fetch(url, init);
   };
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 5000, cutAfter: 50 } });
+  const tab = await profile().tab(platform, { limits: { request: 1000, per10KB: 10, read: 5000, cutAfter: 50 } });
   await connect(tab, alice);
   mode = 'hang';
   await edit(other, 'weekly', 'Долгая дорога');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
-  void tab.sync.sync();
-  await pause(120);
+  const synced = settled(tab.sync.sync());
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
+  await pause(60);
   // The read is cut: offline for a moment, and the same file is read again, slowly this time.
   mode = 'slow';
   tab.sync.wake();
@@ -1553,12 +1574,16 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
   const p = profile();
   const platform = desktop();
   let hang = false;
+  let hanging = false;
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    if (hang && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     return fetch(url, init);
   };
-  const limits = { request: 100, per10KB: 10, read: 5000, cutAfter: 50 };
+  const limits = { request: 1000, per10KB: 10, read: 5000, cutAfter: 50 };
   const a = await p.tab(platform, { limits });
   await connect(a, alice);
   const b = await p.tab(desktop(), { limits });
@@ -1567,8 +1592,10 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
   await edit(other, 'weekly', 'Издалека');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   // A's read hangs and may wait 5 s; "sync now" in B ends it once it ran past 50 ms.
-  void a.sync.sync();
-  await pause(120);
+  const synced = settled(a.sync.sync());
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
+  await pause(60);
   hang = false;
   await b.sync.sync();
   await until('arrived', () => title(a, 'weekly') === 'Издалека', 1500);
@@ -1580,24 +1607,35 @@ test('sync now ends a read that hangs and resolves once the exchange after it is
   await connect(other, alice);
   const platform = desktop();
   let hang = false;
+  let hanging = false;
   const fetch = platform.signIn.fetch;
   platform.signIn.fetch = async (url, init) => {
-    if (hang && /alt=media/.test(url)) await new Promise(() => {});
+    if (hang && /alt=media/.test(url)) {
+      hanging = true;
+      await new Promise(() => {});
+    }
     return fetch(url, init);
   };
-  const tab = await profile().tab(platform, { limits: { request: 100, per10KB: 10, read: 100, cutAfter: 50 } });
+  const tab = await profile().tab(platform, { limits: { request: 1000, per10KB: 10, read: 100, cutAfter: 50 } });
   await connect(tab, alice);
   hang = true;
   await edit(other, 'weekly', 'Наконец');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   // Reads vanish a few times: the engine backs off longer each time.
   for (let n = 0; n < 3; n++) await tab.sync.sync();
+  hanging = false;
   const reading = tab.sync.sync();
   reading.catch(() => {});
-  await pause(70);
+  // The read hangs and has run past cutAfter: measured from its start, as the product does.
+  const synced = settled(reading);
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
+  await pause(60);
   hang = false;
   await tab.sync.sync();
-  assert.equal(title(tab, 'weekly'), 'Наконец');
+  // sync() resolves once the exchange is in storage; the store reads it from there on its own.
+  const stored = (await tab.backend.readSync(['weekly'])).notes.find(([id]) => id === 'weekly')?.[1];
+  assert.equal((typeof stored === 'string' ? JSON.parse(stored) : stored as { title?: string })?.title, 'Наконец');
+  await until('the store shows it', () => title(tab, 'weekly') === 'Наконец');
 });
 
 test('a read of storage that fails after a disconnect during the first exchange keeps the lock', async () => {
@@ -1639,7 +1677,7 @@ test('on the phone a launch settles a left account also when a second look at it
   };
   const platform = phone(kept);
   await p.tab(platform, { alone: true });
-  await pause(200);
+  await until('signed out', () => !kept.map.has('mael:google-account'), 2000);
   kept.getItem = getItem;
   assert.equal(await platform.signIn.account(), null);
 });
@@ -1703,9 +1741,20 @@ test('a disconnect whose later reads fail still follows a connection another tab
   b.answer(alice);
   const other = await b.sync.preview();
   alice.stall(upload);
+  // B reads storage only once A's own first exchange hangs. B, signed in on its own, may otherwise follow
+  // A's binding and take the tab lock first: A's connect() then ends before any upload, as it should,
+  // the upload that hangs is B's, and no disconnect ends A's connection while it is made (#15).
+  const readB = b.backend.readSync;
+  let letB = () => {};
+  const later = new Promise<void>((resolve) => (letB = resolve));
+  b.backend.readSync = (ids, query) => later.then(() => readB(ids, query));
   const connecting = offer.connect();
   connecting.catch(() => {});
-  await until('uploading', () => alice.requests.some(upload));
+  const ended = settled(connecting);
+  await until('A uploads', () => alice.requests.some(upload), { gone: () => ended() && "A's connect() ended first" });
+  b.backend.readSync = readB;
+  letB();
+  assert.equal(ended(), false, 'A is still connecting');
   // Once A's disconnect removed the records, A's reads fail for a while, and B connects the notebook.
   const [readSync, commitSync] = [a.backend.readSync, a.backend.commitSync];
   let down = false;
@@ -1724,6 +1773,7 @@ test('a disconnect whose later reads fail still follows a connection another tab
   await joined;
   [down, a.backend.readSync, a.backend.commitSync] = [false, readSync, commitSync];
   // A asks storage again by itself, and follows B's connection: not "off" for good.
-  await until('a follows', () => state(a) !== 'off', 4000);
+  // Synced, not the "working" of a binding it could not read yet.
+  await until('a follows', () => state(a) === 'synced', 4000);
   assert.equal(await boundTo(a), ALICE.permissionId);
 });
