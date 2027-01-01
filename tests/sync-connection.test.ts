@@ -28,11 +28,6 @@ before(async () => {
   alice = await new FakeDrive().start();
   bob = await new FakeDrive().start();
 });
-// A stall no request met fails the test that left it.
-afterEach(() => {
-  const errors = [alice, bob].flatMap((drive) => { try { drive.clearRules(); return []; } catch (e) { return [e]; } });
-  if (errors.length) throw errors[0];
-});
 after(async () => {
   await alice.stop();
   await bob.stop();
@@ -98,6 +93,11 @@ let profiles = 0;
 const cleanups: Array<() => void> = [];
 test.afterEach(() => {
   for (const clean of cleanups.splice(0)) clean();
+});
+// After the tabs closed: a stall no request met fails the test that left it.
+afterEach(() => {
+  const errors = [alice, bob].flatMap((drive) => { try { drive.clearRules(); return []; } catch (e) { return [e]; } });
+  if (errors.length) throw errors[0];
 });
 
 type Tab = {
@@ -1141,11 +1141,14 @@ test('a cancel whose read of the binding fails afterwards leaves no account once
   connecting.catch(() => {});
   const ended = settled(connecting);
   await until('the join asks for its start token', () => joining, { gone: () => ended() && 'connect() ended first' });
+  // Storage is down until the cancel has ended, whatever reads come meanwhile: the sign-out it owes waits.
   const readSync = tab.backend.readSync;
-  let failures = 3;
-  tab.backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids, query));
+  let down = true;
+  tab.backend.readSync = (ids, query) => (down ? Promise.reject(new Error('storage')) : readSync(ids, query));
   await offer.cancel();
   await assert.rejects(connecting);
+  assert.notEqual(p.storage.getItem('mael:google-account'), null, 'not settled while storage is down');
+  down = false;
   // Signed out and off are two steps that run side by side: both are waited for.
   await until('signed out and off once storage answers', () => p.storage.getItem('mael:google-account') === null && state(tab) === 'off', 4000);
   assert.equal(await bound(tab), false);
@@ -1330,6 +1333,8 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
     left = false;
   }
   // What wake() settles runs on its own: the rule has to hold once it is done, within 2 s; if not, what breaks it is recorded.
+  // A look after 200 ms first, as before: a wrong state that comes late is seen too.
+  await pause(200);
   await until('the sign-ins follow the binding at the end', async () => !(await violations()).length, 2000).catch(() => rule('at the end'));
 
   // One tab alone, as after closing the others.
