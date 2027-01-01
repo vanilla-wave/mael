@@ -34,6 +34,10 @@ async function run(seed: number, steps: number) {
   Object.defineProperty(globalThis.crypto, 'randomUUID', { configurable: true, value: () => `${hex()}${hex()}-${hex()}-4${hex().slice(1)}-a${hex().slice(1)}-${hex()}${hex()}${hex()}` });
   const pick = <T>(xs: T[]) => xs[Math.floor(rnd() * xs.length)];
   const clock = { now: 1e12 };
+  const devices: Device[] = [];
+  const poke = () => {
+    for (const d of devices) d.engine.wake();
+  };
   const inner = memoryProvider({ pageSize: 7 });
   const files = new Map<string, CloudFile>();
   /** When a listing starts to show a file, and until when it still shows one removed. */
@@ -68,7 +72,11 @@ async function run(seed: number, steps: number) {
     },
     async read(id, signal) {
       await tick();
-      if (maybe(0.05)) throw new CloudError('offline', 'No network');
+      // A read that fails offline; now and then a wake() of every device comes with it, as when the app returns.
+      if (maybe(E('H_ROFF', 0.05))) {
+        if (rnd() < E('H_POKE', 0)) poke();
+        throw new CloudError('offline', 'No network');
+      }
       if (maybe(0.03)) throw new CloudError('other', 'Refused');
       if (maybe(0.02)) await removeSome();
       return inner.read(id, signal);
@@ -109,7 +117,7 @@ async function run(seed: number, steps: number) {
   };
   const stored = (d: Device) => JSON.stringify([...d.backend.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)));
 
-  const devices = [await device('a'), await device('b'), await device('c')];
+  devices.push(await device('a'), await device('b'), await device('c'));
   let made = 0;
   for (let step = 0; step < steps; step++) {
     const roll = rnd();
@@ -196,7 +204,7 @@ test('recovery: whatever is deleted when, and however the listing lags, every de
   const first = Number(process.env.RECOVERY_FIRST ?? 1);
   const failures: string[] = [];
   // Seeds that once failed (a device that joined from a snapshot whose packets had gone) run always.
-  const known = process.env.RECOVERY_FIRST ? [] : [101049, 200338, 300038, 300182, 300711, 301243, 401327];
+  const known = process.env.RECOVERY_FIRST ? [] : [101049, 200338, 300038, 300182, 300711, 301243, 401327, 165, 1017];
   for (const seed of [...known, ...Array.from({ length: seeds }, (_, i) => first + i)]) {
     try {
       await run(seed, Number(process.env.RECOVERY_STEPS ?? 120));

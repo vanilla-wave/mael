@@ -3448,7 +3448,8 @@ test('a snapshot whose read failed once is read again: the notes only it holds a
   await putSnapshot(c, x);
   c.fault((call) => (call.op === 'read' ? new CloudError('other', 'Refused once') : undefined));
   await d.engine.sync();
-  assert.equal(d.engine.status().state, 'working', 'a snapshot not read yet may hold more');
+  // Refused like a packet: named as damaged until the full listing that tries it again.
+  assert.equal(d.engine.status().state, 'damaged', 'a snapshot not read yet may hold more');
   await hours(d);
   assert.deepEqual(namesOf(d), ['one']);
   assert.equal(d.engine.status().state, 'synced');
@@ -4959,7 +4960,8 @@ test('every upload answer of a recovery snapshot lost and its reads timing out: 
     clock.now += 600_000;
     await b.engine.sync();
   }
-  assert.ok(written.size <= 2, `${written.size} recovery snapshots`);
+  // One that never reads holds off another for an hour: at most one an hour, not one an exchange.
+  assert.ok(written.size <= 25, `${written.size} recovery snapshots`);
 });
 
 test('a device switched off for a month: one that joined with a timeout on its snapshot has its notes', async () => {
@@ -4991,14 +4993,14 @@ test('a device switched off for a month: one that joined with a timeout on its s
   for (const t of ['x1', 'x2', 'x3']) assert.ok(titles(b).includes(t), t);
 });
 
-test('a read cut short by sync() does not count as the line being down', async () => {
+test('a read cut short by sync() lands at the end of the line: the next exchange reads the rest first', async () => {
   const c = cloud();
   const d = await newcomer(c);
   const x = Replica.create('X');
   for (const id of ['x1', 'x2', 'x3']) await putPacket(c, made(x, id));
   const read = c.provider.read;
   let reads = 0;
-  // The first two reads are cut short by the person's sync(), as the connection does: the third is tried.
+  // The first two reads are cut short by the person's sync(), as the connection does.
   c.provider.read = async (id, signal) => {
     if (++reads <= 2) {
       void d.engine.sync();
@@ -5007,7 +5009,8 @@ test('a read cut short by sync() does not count as the line being down', async (
     return read(id, signal);
   };
   await d.engine.sync();
-  assert.ok(reads >= 3, `${reads} reads`);
+  await d.engine.sync();
+  assert.deepEqual(namesOf(d), ['x1', 'x2', 'x3']);
 });
 
 
@@ -5080,7 +5083,8 @@ test('lost upload answers and cut downloads of a recovery snapshot: not one an e
   };
   c.provider.read = async (id,signal) => (await read(id,signal)).slice(0,-5);
   await hours(d,10);
-  assert.equal(await snapshotsIn(c),1);
+  // One that never reads holds off another for an hour: at most one an hour, not one an exchange.
+  assert.ok(await snapshotsIn(c) <= 11);
 });
 
 test('two files that keep timing out do not starve a readable one', async () => {
@@ -5143,4 +5147,84 @@ test('its own recovery snapshot gone while a stale listing still shows it: writt
   clock.now += 60_000;
   await d.engine.sync();
   assert.equal((await inner.changes(null)).files.length,1);
+});
+
+// ---- Round 5c of review, Neon ----
+
+test('a snapshot joining could not read survives the expired cursor of the next exchange', async () => {
+  const c = cloud();
+  const x = Replica.create('X');
+  for (const t of ['x1', 'x2', 'x3']) await putPacket(c, made(x, t));
+  const s = await putSnapshot(c, x, 's');
+  await lose(c, (f) => f.name.startsWith('p.X.'));
+  const read = c.provider.read;
+  let n = 0;
+  c.provider.read = (id, signal) => (id === s.id && n++ === 0 ? Promise.reject(new CloudError('offline', 'Timeout')) : read(id, signal));
+  const b = await device(c, {}, { b: plain('b') });
+  await b.engine.connect().catch(() => {});
+  const changes = c.provider.changes;
+  let once = true;
+  c.provider.changes = (cursor, signal) => (cursor !== null && once ? ((once = false), Promise.reject(new CloudError('cursor', 'Expired'))) : changes(cursor, signal));
+  await hours(b, 3);
+  assert.deepEqual(namesOf(b), ['b', 'x1', 'x2', 'x3']);
+});
+
+test('on a device long connected, a packet that keeps timing out leaves its gap to the snapshot that covers it', async () => {
+  const c = cloud();
+  const d = await device(c, {}, { d: plain('d') });
+  await d.engine.connect();
+  await hours(d, 2);
+  const x = Replica.create('X');
+  const first = await putPacket(c, made(x, 'x1'));
+  await putSnapshot(c, x, 's');
+  await putPacket(c, made(x, 'x2'));
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === first.id ? Promise.reject(new CloudError('offline', 'Timeout')) : read(id, signal));
+  await hours(d, 4);
+  assert.deepEqual(namesOf(d), ['d', 'x1', 'x2']);
+});
+
+test('a snapshot taken in over packets that search lists and that read as missing: what only it holds is paid', async () => {
+  const { c, ghosts } = lagCloud();
+  const x = Replica.create('X');
+  const y = Replica.create('Y');
+  const x1 = made(x, 'x1');
+  const y1 = made(y, 'y1');
+  const px1 = await putPacket(c, x1);
+  y.receive([x1]);
+  await putPacket(c, made(x, 'x2'));
+  const py1 = await putPacket(c, y1);
+  await putSnapshot(c, y, 's');
+  await lose(c, (f) => ['p.X.1.json', 'p.Y.1.json'].includes(f.name));
+  const read = c.provider.read;
+  let once = true;
+  c.provider.read = (id, signal) => (once ? ((once = false), Promise.reject(new CloudError('offline', 'Once'))) : read(id, signal));
+  const d = await newcomer(c);
+  ghosts.push(px1, py1);
+  await hours(d, 3);
+  ghosts.length = 0;
+  assert.deepEqual(namesOf(d), ['x1', 'x2', 'y1']);
+  await c.inner.remove((await c.files()).find((f) => f.name.startsWith('s.'))!.id);
+  assert.deepEqual(namesOf(await newcomer(c)), ['x1', 'x2', 'y1']);
+});
+
+test('a recovery snapshot that went while an expired cursor was replaced, the listing still showing it: the check listing finds it gone and it is paid again', async () => {
+  const { c, inner, ghosts } = lagCloud();
+  const a = await device(c, {}, { a: plain('a') });
+  await a.engine.connect();
+  await hours(a, 2);
+  await lose(c);
+  await a.engine.sync();
+  const r = (await c.files()).find((f) => f.name.startsWith('r.'))!;
+  // It goes, and the cursor expires before the feed tells; the listing that replaces it still shows it.
+  await inner.remove(r.id);
+  ghosts.push({ id: r.id, name: r.name, size: 1 });
+  const changes = c.provider.changes;
+  let once = true;
+  c.provider.changes = (cursor, signal) => (cursor !== null && once ? ((once = false), Promise.reject(new CloudError('cursor', 'Expired'))) : changes(cursor, signal));
+  await a.engine.sync();
+  ghosts.length = 0;
+  await hours(a, 2);
+  assert.equal(await snapshotsIn(c), 1);
+  assert.deepEqual(namesOf(await newcomer(c)), ['a']);
 });
