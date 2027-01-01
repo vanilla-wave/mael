@@ -1,7 +1,9 @@
 import { fold, pathMatcher, searchFields } from './search';
 import { isId, parseArchive, validBlock, validIndent } from './archive';
-import { StaleWrite, type Backend, type WriteBatch } from './backend';
-import { children, compareNotes, deletionGroup, descendantIds, isWithin, parentOf, reconcileParents, replaceContent } from './tree';
+import { StaleWrite, type Backend, type NotesChange, type WriteBatch } from './backend';
+import {
+  carryIndex, children, compareNotes, copyNotes, deletionGroup, descendantIds, isWithin, parentOf, reconcileParents, replaceContent,
+} from './tree';
 import type { Block, Note, NotePatch, SaveStatus, Snapshot, Store } from './types';
 
 export type StoreOptions = {
@@ -175,14 +177,101 @@ class LocalStore implements Store {
 
   // ---- loading ---------------------------------------------------------------------------
 
+  /** Reads every note. */
   load(): Promise<void> {
-    if (!this.loading) {
-      this.loading = this.doLoad().finally(() => {
-        this.loading = null;
-        this.changed(false);
-      });
-    }
+    return this.read(null);
+  }
+
+  /** The running read reads every note (false: only some, after a sync commit). */
+  private loadingAll = false;
+
+  /** `heard`: the changes of sync commits to take in; null reads every note. */
+  private read(heard: NotesChange[] | null): Promise<void> {
+    // A take-in does not read what other writers changed meanwhile: a full read follows it.
+    if (this.loading) return this.loadingAll ? this.loading : this.loading.then(() => this.read(heard));
+    this.loadingAll = !heard;
+    this.loading = (heard ? this.takeIn(heard) : this.doLoad()).finally(() => {
+      this.loading = null;
+      this.changed(false);
+    });
     return this.loading;
+  }
+
+  /**
+   * Reads only the notes that sync commits changed, when they follow on from this snapshot one after
+   * another; otherwise, or when the read finds a later revision, every note.
+   */
+  private async takeIn(heard: NotesChange[]): Promise<void> {
+    const base = this.base;
+    let revision = this.revision;
+    if (!base || !this.loaded || !this.backend.loadNotes || revision === undefined) return this.doLoad();
+    // Revisions this snapshot already holds: a change that made one of them is in it, and so is its own base.
+    const known = new Set([revision]);
+    const ids = new Set<string>();
+    /** Follows the changes on from `revision`, in any order; returns those that do not follow. */
+    const follow = (changes: NotesChange[]) => {
+      for (let progress = true; progress && changes.length;) {
+        progress = false;
+        changes = changes.filter((c) => {
+          if (known.has(c.nextRevision)) known.add(c.revision);
+          else if (c.revision === revision) {
+            for (const id of c.put) ids.add(id);
+            for (const id of c.remove) ids.add(id);
+            known.add((revision = c.nextRevision));
+          } else return true;
+          progress = true;
+          return false;
+        });
+      }
+      return changes;
+    };
+    // A change from another base: one was missed or comes later, or another tab wrote notes.
+    if (follow(heard).length) return this.doLoad();
+    if (!ids.size) return;
+    let read;
+    for (let again = false; ; again = true) {
+      try {
+        read = await this.backend.loadNotes([...ids]);
+      } catch {
+        return this.doLoad();
+      }
+      if (read.revision === revision) break;
+      if (again) return this.doLoad();
+      // A later commit came first. Its change is heard at once in this tab; from another, wait for it a moment.
+      for (let wait = false; this.heard && revision !== read.revision; wait = true) {
+        if (wait) await new Promise((resolve) => setTimeout(resolve, 0));
+        this.heard = follow(this.heard);
+        if (wait) break;
+      }
+      if (revision !== read.revision) return this.doLoad();
+    }
+    if (this.base !== base || !this.loaded) return this.doLoad();
+    const t = this.now();
+    const stored = copyNotes(base);
+    const unreadable = new Set(this.unreadable);
+    const damaged: Array<[string, unknown]> = this.damaged.filter(([id]) => !ids.has(id));
+    const found = new Set(read.notes.map(([id]) => id));
+    for (const id of ids) {
+      if (!found.has(id)) delete stored[id];
+      unreadable.delete(id);
+    }
+    for (const [key, raw] of read.notes) {
+      const note = readNote(key, raw, t);
+      if (note) {
+        const old = base[key];
+        stored[key] = old && JSON.stringify(old) === JSON.stringify(note) ? old : note;
+        this.lastTrashTime = Math.max(this.lastTrashTime, note.deletedAt ?? 0);
+      } else {
+        delete stored[key];
+        unreadable.add(key);
+        damaged.push([key, raw]);
+      }
+    }
+    this.unreadable = unreadable;
+    this.damaged = damaged;
+    this.revision = read.revision;
+    this.merge(stored, unreadable, null, ids);
+    this.loadedTail();
   }
 
   private async doLoad(): Promise<void> {
@@ -211,7 +300,6 @@ class LocalStore implements Store {
     }
     this.unreadable = unreadable;
     this.damaged = [...data.notes.filter(([id]) => unreadable.has(id)), ...data.unreadableJournals ?? []];
-    const current = this.snap;
     this.recoveryFailed = !!data.recoveryFailed;
     this.revision = data.revision;
     this.needInit = !this.base && !data.initialized && data.notes.length === 0;
@@ -226,44 +314,70 @@ class LocalStore implements Store {
       this.firstLaunch = true;
       // Keep provisional seed records separate from actual edits until initialization commits.
       this.removed.clear();
-    } else {
-      const notes = { ...stored };
-      const remap = new Map<string, string>();
-      const base = this.base;
-      const unchanged = (id: string) =>
-        base && hasOwn(base, id) && hasOwn(stored, id) && JSON.stringify(base[id]) === JSON.stringify(stored[id]);
+    } else this.merge(stored, unreadable, data.ui);
+    this.loadedTail();
+  }
 
-      // Stale deletes can only apply to the exact record we saw before deleting.
-      for (const id of this.removed) {
-        if (unchanged(id)) delete notes[id];
-        else this.removed.delete(id);
+  /**
+   * Puts unsaved edits on notes just read, as after StaleWrite. `ui`: the stored selection, for a first
+   * load. `read`: the only ids whose stored note can differ from the base.
+   */
+  private merge(stored: Record<string, Note>, unreadable: Set<string>, ui: unknown, read?: Set<string>) {
+    const current = this.snap;
+    let notes: Record<string, Note>;
+    let candidates: Set<string> | undefined;
+    if (read) {
+      // The snapshot shows the base except where it has unsaved edits: start from it, as it is indexed.
+      candidates = new Set([...read, ...this.dirty, ...this.removed]);
+      notes = copyNotes(current.notes);
+      for (const id of candidates) {
+        if (hasOwn(stored, id)) notes[id] = stored[id];
+        else delete notes[id];
       }
-      // Never replace a different saved or unreadable note with a provisional edit.
-      // Assign all new ids up front so local children follow their recovered parent.
-      for (const id of this.dirty) {
-        if (hasOwn(stored, id) && JSON.stringify(current.notes[id]) === JSON.stringify(stored[id])) {
-          this.dirty.delete(id);
-          continue;
-        }
-        const exists = hasOwn(stored, id) || (base && hasOwn(base, id));
-        if (unreadable.has(id) || (exists && !unchanged(id))) {
-          remap.set(id, this.fork(id));
-        }
-      }
-      const mapId = (id: string) => remap.get(id) ?? id;
-      for (const id of this.dirty) {
-        const note = current.notes[id];
-        const parentId = note.parentId === null ? null : mapId(note.parentId);
-        notes[mapId(id)] = { ...note, id: mapId(id), parentId, ...(remap.has(id) ? { conflictOf: id } : {}) };
-      }
-      const ui = this.uiDirty || this.base || remap.size ? current : readUi(data.ui) ?? current;
-      this.base = stored;
-      this.dirty = new Set([...this.dirty].map(mapId));
-      reconcileParents(notes, stored, this.dirty);
-      const selectedId = ui.selectedId === null ? null : mapId(ui.selectedId);
-      this.snap = this.withUi(notes, selectedId, ui.expanded.map(mapId));
-      if (remap.size) this.uiDirty = true;
+    } else {
+      // Shared with the base when there is nothing to put on it: neither is ever changed in place.
+      notes = this.dirty.size || this.removed.size ? copyNotes(stored) : stored;
     }
+    const remap = new Map<string, string>();
+    const base = this.base;
+    const unchanged = (id: string) =>
+      base && hasOwn(base, id) && hasOwn(stored, id) && (base[id] === stored[id] || JSON.stringify(base[id]) === JSON.stringify(stored[id]));
+
+    // Stale deletes can only apply to the exact record we saw before deleting.
+    for (const id of this.removed) {
+      if (unchanged(id)) delete notes[id];
+      else this.removed.delete(id);
+    }
+    // Never replace a different saved or unreadable note with a provisional edit.
+    // Assign all new ids up front so local children follow their recovered parent.
+    for (const id of this.dirty) {
+      if (hasOwn(stored, id) && JSON.stringify(current.notes[id]) === JSON.stringify(stored[id])) {
+        this.dirty.delete(id);
+        continue;
+      }
+      const exists = hasOwn(stored, id) || (base && hasOwn(base, id));
+      if (unreadable.has(id) || (exists && !unchanged(id))) {
+        remap.set(id, this.fork(id));
+      }
+    }
+    const mapId = (id: string) => remap.get(id) ?? id;
+    for (const id of this.dirty) {
+      const note = current.notes[id];
+      const parentId = note.parentId === null ? null : mapId(note.parentId);
+      notes[mapId(id)] = { ...note, id: mapId(id), parentId, ...(remap.has(id) ? { conflictOf: id } : {}) };
+    }
+    const shown = this.uiDirty || this.base || remap.size ? current : readUi(ui) ?? current;
+    this.base = stored;
+    this.dirty = new Set([...this.dirty].map(mapId));
+    if (candidates) for (const id of this.dirty) candidates.add(id);
+    carryIndex(current.notes, notes, candidates);
+    reconcileParents(notes, stored, this.dirty);
+    const selectedId = shown.selectedId === null ? null : mapId(shown.selectedId);
+    this.snap = this.withUi(notes, selectedId, shown.expanded.map(mapId));
+    if (remap.size) this.uiDirty = true;
+  }
+
+  private loadedTail() {
     this.loaded = !this.recoveryFailed;
     // The close journal follows the merge. Its old revision may already be stored by a tab that
     // replayed it, so it is never reused: a rewritten journal reserves a new one.
@@ -277,15 +391,25 @@ class LocalStore implements Store {
   }
 
   private outdated = false;
-  /** A sync commit changed notes: reload them, merging unsaved edits as after StaleWrite. */
-  private refresh = () => {
+  /** Changes of sync commits not taken in yet, in the order heard; null when one came without saying what it changed. */
+  private heard: NotesChange[] | null = [];
+  /** A sync commit changed notes: read them, merging unsaved edits as after StaleWrite. */
+  private refresh = (change?: NotesChange) => {
+    if (this.heard) {
+      if (change) this.heard.push(change);
+      else this.heard = null;
+    }
     if (this.outdated) return;
     this.outdated = true;
     void (async () => {
+      // Changes heard together are taken in together, in whatever order they came.
+      await null;
       // Let a running write settle first, so it cannot restore an older base afterwards.
       while (this.flushing || this.loading) await (this.flushing ?? this.loading);
       this.outdated = false;
-      await this.load();
+      const heard = this.heard;
+      this.heard = [];
+      await this.read(heard);
     })();
   };
 
@@ -731,15 +855,11 @@ class LocalStore implements Store {
       this.removed.add(x);
     }
     const gone = new Set(ids);
-    // Earlier deletion groups stay independent, with valid parent links even in an export.
-    const detached: string[] = [];
+    // Earlier deletion groups stay independent, with valid parent links even in an export. In the order
+    // of the tree, not of the records, which a reload may change.
+    const detached = Object.values(notes).filter((n) => n.parentId !== null && gone.has(n.parentId)).sort(compareNotes).map((n) => n.id);
     let order = this.endOrder(null);
-    for (const note of Object.values(notes)) {
-      if (note.parentId !== null && gone.has(note.parentId)) {
-        notes[note.id] = { ...note, parentId: null, order: order++ };
-        detached.push(note.id);
-      }
-    }
+    for (const id of detached) notes[id] = { ...notes[id], parentId: null, order: order++ };
     const expanded = this.snap.expanded.some((x) => gone.has(x))
       ? this.snap.expanded.filter((x) => !gone.has(x))
       : this.snap.expanded;

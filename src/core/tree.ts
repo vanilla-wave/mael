@@ -10,6 +10,10 @@ type Index = {
   parent: Map<string, string | null>;
   /** Live (not trashed) children per parent, in display order. */
   kids: Map<string | null, string[]>;
+  /** A stored parent link was dropped to break a cycle. */
+  cyclic: boolean;
+  /** Notes whose stored parent does not exist (yet). */
+  orphans: Set<string>;
 };
 
 // The sidebar is independent of body text and the edit timestamp. Its token is
@@ -34,6 +38,8 @@ function build(notes: Notes, moved?: Set<string>): Index {
   const ids = Object.keys(notes);
   // 0 = unvisited, 1 = on the current path, 2 = resolved.
   const state = new Map<string, number>();
+  let cyclic = false;
+  const orphans = new Set<string>();
   for (const start of ids) {
     if (state.get(start) === 2) continue;
     const path: string[] = [];
@@ -52,10 +58,12 @@ function build(notes: Notes, moved?: Set<string>): Index {
     for (const id of path) {
       const p = notes[id].parentId;
       const ok = p !== null && p !== id && Object.prototype.hasOwnProperty.call(notes, p);
+      if (!ok && p !== null && p !== id) orphans.add(id);
       parent.set(id, ok ? p : null);
       state.set(id, 2);
     }
     if (cycleAt !== null) {
+      cyclic = true;
       // A previously valid move can close a cycle after another tab reparents a
       // different branch. Drop the local move in preference to a saved edge.
       const local = moved && path.slice(path.indexOf(cycleAt)).find((id) => moved.has(id));
@@ -77,14 +85,108 @@ function build(notes: Notes, moved?: Set<string>): Index {
     list.push(id);
   }
   for (const list of kids.values()) list.sort((a, b) => compareNotes(notes[a], notes[b]));
-  return { ids, parent, kids };
+  return { ids, parent, kids, cyclic, orphans };
+}
+
+const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+/** The fields that place a note in the tree. */
+const samePlace = (a: Note, b: Note) =>
+  a.parentId === b.parentId && a.order === b.order && a.createdAt === b.createdAt && a.deletedAt === b.deletedAt;
+/** The fields the sidebar shows, when the place is the same. */
+const sameLabel = (a: Note, b: Note) => a.title === b.title && a.icon === b.icon && a.favorite === b.favorite &&
+  a.conflictOf === b.conflictOf && (b.title.trim() !== '' || firstLine(a) === firstLine(b));
+
+/** A copy of a notes record: faster than a spread when its keys are known. */
+export function copyNotes(notes: Notes): Notes {
+  const next: Notes = {};
+  const ids = indexes.get(notes)?.ids;
+  if (ids) for (const id of ids) next[id] = notes[id];
+  else for (const id in notes) next[id] = notes[id];
+  return next;
+}
+
+/**
+ * Gives `next` the index `build` would, worked out from the index of `prev` with work that grows with
+ * the notes that differ, not with the notebook. It shares the sidebar token when no name, icon,
+ * favorite or place changed. `candidates`: every id whose note may differ; without them the records are
+ * compared. Does nothing when `prev` has no index, or had a cycle or gets one: `next` is then indexed in
+ * full when first asked.
+ */
+export function carryIndex(prev: Notes, next: Notes, candidates?: Iterable<string>): void {
+  const old = indexes.get(prev);
+  if (!old || old.cyclic || indexes.has(next)) return;
+  let changed: string[] = [];
+  if (candidates) changed = [...new Set(candidates)].filter((id) => next[id] !== prev[id]);
+  else {
+    for (const id in next) if (next[id] !== prev[id]) changed.push(id);
+    for (const id of old.ids) if (!hasOwn(next, id)) changed.push(id);
+  }
+  const removed = changed.filter((id) => !hasOwn(next, id));
+  const added = changed.filter((id) => !hasOwn(prev, id));
+  const moved = changed.filter((id) => !hasOwn(prev, id) || !hasOwn(next, id) || !samePlace(prev[id], next[id]));
+  if (!moved.length) {
+    indexes.set(next, old);
+    if (changed.every((id) => sameLabel(prev[id], next[id]))) navigationKeys.set(next, navigationKey(prev));
+    return;
+  }
+  // Notes that appear, go or change trash state also move their children, whose links point at them.
+  const affected = new Set(moved.filter((id) => hasOwn(next, id)));
+  const gone = new Set(moved.filter((id) => hasOwn(prev, id) && (!hasOwn(next, id) || prev[id].deletedAt !== next[id].deletedAt)));
+  if (gone.size) for (const id in next) if (gone.has(next[id].parentId as string)) affected.add(id);
+  const arrived = new Set(added);
+  for (const id of old.orphans) if (hasOwn(next, id) && arrived.has(next[id].parentId as string)) affected.add(id);
+  const link = (id: string) => {
+    const p = next[id].parentId;
+    return p !== null && p !== id && hasOwn(next, p) ? p : null;
+  };
+  // A new link may close a cycle, and it passes through the note that got it.
+  const limit = old.ids.length + changed.length;
+  for (const id of affected) {
+    let steps = 0;
+    for (let cur = link(id); cur !== null; cur = link(cur)) if (cur === id || ++steps > limit) return;
+  }
+  const parent = new Map(old.parent);
+  const orphans = new Set(old.orphans);
+  for (const id of removed) {
+    parent.delete(id);
+    orphans.delete(id);
+  }
+  for (const id of affected) {
+    let p = link(id);
+    const raw = next[id].parentId;
+    if (p === null && raw !== null && raw !== id) orphans.add(id);
+    else orphans.delete(id);
+    // A live child of a trashed parent is shown at the root, as in build.
+    if (p !== null && next[id].deletedAt === null && next[p].deletedAt !== null) p = null;
+    parent.set(id, p);
+  }
+  const kids = new Map(old.kids);
+  const lists = new Set<string | null>();
+  const place = (notes: Notes, index: Map<string, string | null>, id: string) => {
+    if (hasOwn(notes, id) && notes[id].deletedAt === null) lists.add(index.get(id) ?? null);
+  };
+  const touched = new Set([...affected, ...removed]);
+  for (const id of touched) {
+    place(prev, old.parent, id);
+    place(next, parent, id);
+  }
+  for (const key of lists) {
+    const list = (old.kids.get(key) ?? []).filter((id) => !touched.has(id));
+    for (const id of affected) if (next[id].deletedAt === null && (parent.get(id) ?? null) === key) list.push(id);
+    list.sort((a, b) => compareNotes(next[a], next[b]));
+    if (list.length) kids.set(key, list);
+    else kids.delete(key);
+  }
+  const ids = removed.length || added.length ? [...(removed.length ? old.ids.filter((id) => hasOwn(next, id)) : old.ids), ...added] : old.ids;
+  indexes.set(next, { ids, parent, kids, cyclic: false, orphans });
 }
 
 /** Normalize local edges on a fresh merge before saving or exposing the new snapshot. */
 export function reconcileParents(notes: Notes, stored: Notes, dirty: Set<string>): void {
   if (!dirty.size) return;
   const moved = new Set([...dirty].filter((id) => notes[id].parentId !== stored[id]?.parentId));
-  const index = build(notes, moved);
+  // A carried index has no cycle, so which link a cycle would lose does not arise.
+  const index = indexes.get(notes) ?? build(notes, moved);
   for (const id of dirty) {
     const parentId = index.parent.get(id) ?? null;
     if (notes[id].parentId !== parentId) notes[id] = { ...notes[id], parentId };

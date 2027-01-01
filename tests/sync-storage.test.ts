@@ -67,7 +67,9 @@ async function until(condition: () => boolean) {
 /** Plays the engine: takes every mark, optionally with more changes. */
 async function commit(backend: SyncBackend, extra: Partial<Parameters<SyncBackend['commitSync']>[0]> = {}) {
   const read = await backend.readSync();
-  await backend.commitSync({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(), clear: read.pending, ...extra });
+  const nextRevision = newId();
+  await backend.commitSync({ revision: read.revision, syncRevision: read.syncRevision, nextRevision, clear: read.pending, ...extra });
+  return nextRevision;
 }
 const pending = async (backend: SyncBackend) => sorted((await backend.readSync()).pending);
 
@@ -222,6 +224,23 @@ for (const [name, kit] of Object.entries(kits)) {
       const reopened = (await openStoreWith(seed(), kit.make('open'), options)).getSnapshot();
       assert.equal(reopened.notes.a.title, 'Набираю');
       assert.equal(reopened.notes.b.title, 'Из облака');
+    });
+
+    test('a sync commit that changes notes says which, and those notes are read alone with their revision', async () => {
+      const backend = kit.make('change');
+      const store = await openStoreWith(seed(), backend, options);
+      await store.flush();
+      const heard: unknown[] = [];
+      const stop = backend.watch((change) => heard.push(change));
+      const before = (await backend.readSync()).revision;
+      await commit(backend, { putRecords: [['seq', '1']] });
+      const revision = await commit(backend, { put: [['b', json(page('b', null, 1, 'Из облака'))]], remove: ['c'] });
+      stop();
+      assert.deepEqual(heard, [{ revision: before, nextRevision: revision, put: ['b'], remove: ['c'] }], 'records alone change no note');
+      const read = await backend.loadNotes(['b', 'c', 'a']);
+      assert.equal(read.revision, revision);
+      assert.deepEqual(read.notes.map(([id, raw]) => [id, JSON.parse(raw as string).title]).sort(), [['a', 'a'], ['b', 'Из облака']]);
+      assert.deepEqual((await backend.loadNotes([])).notes, []);
     });
 
     test('a page changed on both sides keeps both versions and the editor of the local one', async () => {
@@ -520,6 +539,7 @@ test('a save that comes due while a sync commit reloads the store keeps the type
   const backend: SyncBackend = {
     ...inner,
     load: async () => (await gate, inner.load()),
+    loadNotes: async (ids) => (await gate, inner.loadNotes(ids)),
     write: async (batch) => (await gate, inner.write(batch)),
   };
   const store = await openStoreWith(seed(), backend, { saveDelay: 1, retryDelay: 60000 });
@@ -549,6 +569,11 @@ test('a sync commit whose reload fails once is shown after the retry', async () 
       fail = false;
       throw new Error('Read failed');
     },
+    loadNotes: async (ids) => {
+      if (!fail) return inner.loadNotes(ids);
+      fail = false;
+      throw new Error('Read failed');
+    },
   };
   const store = await openStoreWith(seed(), backend, { saveDelay: 60000, retryDelay: 1 });
   await store.flush();
@@ -565,6 +590,10 @@ test('while a reload after a sync commit keeps failing, the store reports an err
     load: async () => {
       if (failing) throw new Error('Read failed');
       return inner.load();
+    },
+    loadNotes: async (ids) => {
+      if (failing) throw new Error('Read failed');
+      return inner.loadNotes(ids);
     },
   };
   const store = await openStoreWith(seed(), backend, { saveDelay: 1, retryDelay: 1, maxRetryDelay: 5 });
@@ -589,6 +618,7 @@ test('leaving the page while a sync commit reloads the store backs up the typed 
   const backend: SyncBackend = {
     ...inner,
     load: async () => (await gate, inner.load()),
+    loadNotes: async (ids) => (await gate, inner.loadNotes(ids)),
     checkpoint: (batches) => ((backup = batches), true),
   };
   const store = await openStoreWith(seed(), backend, options);
@@ -616,6 +646,10 @@ test('a reload never reuses the revision of a journal another tab replayed', asy
     load: async () => {
       if (failing) throw new Error('Read failed');
       return inner.load();
+    },
+    loadNotes: async (ids) => {
+      if (failing) throw new Error('Read failed');
+      return inner.loadNotes(ids);
     },
     checkpoint: (batches) => ((backup = batches), true),
   };
@@ -646,6 +680,10 @@ test('a reload that clears every unsaved edit drops the close journal and its re
     load: async () => {
       if (failing) throw new Error('Read failed');
       return inner.load();
+    },
+    loadNotes: async (ids) => {
+      if (failing) throw new Error('Read failed');
+      return inner.loadNotes(ids);
     },
     checkpoint: (batches) => ((backup = batches), true),
   };
@@ -700,6 +738,10 @@ function journaling() {
     load: async () => {
       if (state.failing) throw new Error('Read failed');
       return inner.load();
+    },
+    loadNotes: async (ids) => {
+      if (state.failing) throw new Error('Read failed');
+      return inner.loadNotes(ids);
     },
     checkpoint: (batches) => ((state.journal = batches), state.history.push(batches), true),
   };

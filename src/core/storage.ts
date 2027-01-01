@@ -1,8 +1,8 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
 import { recoverEdits } from './recovery';
 import {
-  StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
-  type Written,
+  StaleWrite, changesNotes, listeners, notesChange, readChange, syncToken, touched, type Loaded, type LoadedNotes, type NotesChange,
+  type SyncBackend, type SyncRead, type WriteBatch, type Written,
 } from './backend';
 
 const DB_NAME = 'listy';
@@ -295,13 +295,27 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     };
   }
 
-  // Other tabs learn about sync commits here. Their own note writes reach a tab as StaleWrite.
-  const watchers = listeners();
+  async function loadNotes(ids: readonly string[]): Promise<LoadedNotes> {
+    const d = await open();
+    const tx = d.transaction([NOTES, META], 'readonly');
+    const notesStore = tx.objectStore(NOTES);
+    const revision = tx.objectStore(META).get(REVISION_KEY);
+    const reads = ids.map((id) => [id, notesStore.get(id)] as const);
+    await done(tx);
+    return {
+      revision: revision.result ?? '',
+      notes: reads.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]),
+    };
+  }
+
+  // Other tabs learn about sync commits here, and what they changed. Their own note writes reach a tab
+  // as StaleWrite. A message that says no change (an older version's revision) means anything may have changed.
+  const watchers = listeners<[NotesChange?]>();
   let channel: BroadcastChannel | null = null;
-  function watch(changed: () => void): () => void {
+  function watch(changed: (change?: NotesChange) => void): () => void {
     if (!channel && typeof BroadcastChannel === 'function') {
       channel = new BroadcastChannel(name + ':sync');
-      channel.onmessage = () => watchers.notify();
+      channel.onmessage = (event) => watchers.notify(readChange(event.data));
       (channel as { unref?: () => void }).unref?.();
     }
     const stop = watchers.add(changed);
@@ -343,8 +357,9 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     if (stale) throw new StaleWrite();
     tell('synced');
     if (!changesNotes(commit)) return;
-    watchers.notify();
-    announce(commit.nextRevision);
+    const change = notesChange(commit);
+    watchers.notify(change);
+    announce(change);
   };
 
   // Other tabs' engines learn about every write here, on a channel of its own: stores listen only to
@@ -377,8 +392,8 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     }
   }
 
-  /** Tells other tabs that notes changed outside their own writes. */
-  function announce(revision: string) {
+  /** Tells other tabs that notes changed outside their own writes: what changed, or a bare revision when anything may have. */
+  function announce(revision: string | NotesChange) {
     try {
       const sender = channel ?? new BroadcastChannel(name + ':sync');
       sender.postMessage(revision);
@@ -393,6 +408,7 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     write,
     readSync,
     commitSync,
+    loadNotes,
     watch,
     written: listen,
     nudge: (what) => tell(what),

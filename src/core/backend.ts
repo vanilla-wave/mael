@@ -35,17 +35,36 @@ export type WriteBatch = {
 };
 
 /**
+ * What a sync commit did to the notes, as storage announces it: the notebook revision it was made on,
+ * the one it made, and the ids it put and removed.
+ */
+export type NotesChange = { revision: string; nextRevision: string; put: string[]; remove: string[] };
+
+/** Some notes, read together with the notebook revision they belong to. */
+export type LoadedNotes = {
+  revision: string;
+  /** Raw records of the ids asked for. A missing id has no record. */
+  notes: Array<[string, unknown]>;
+};
+
+/**
  * Persistence used by the store. `write` must apply a batch atomically or fail without
- * applying it. Both methods may reject; the store keeps working in memory and retries.
+ * applying it. Every method may reject; the store keeps working in memory and retries.
  */
 export type Backend = {
   load(): Promise<Loaded>;
+  /** Reads only these notes, in one read. No journal is replayed. */
+  loadNotes?(ids: readonly string[]): Promise<LoadedNotes>;
   /** Also marks every put and removed id as pending, in the same transaction. */
   write(batch: WriteBatch): Promise<void>;
   /** Best-effort synchronous backup when the host may exit before flush resolves. */
   checkpoint?(batches: WriteBatch[]): boolean | void;
-  /** Calls back after a sync commit changed notes, here or in another tab. Returns an unsubscribe. */
-  watch?(changed: () => void): () => void;
+  /**
+   * Calls back after a sync commit changed notes, here or in another tab, with what it changed. Without
+   * a change (another tab of an older version, a replayed journal) anything may have changed.
+   * Returns an unsubscribe.
+   */
+  watch?(changed: (change?: NotesChange) => void): () => void;
 };
 
 /** One consistent read for the sync engine. */
@@ -94,7 +113,8 @@ export type SyncBackend = Backend & {
   readSync(ids?: readonly string[] | 'all'): Promise<SyncRead>;
   /** Applies the whole commit atomically or nothing. */
   commitSync(commit: SyncCommit): Promise<void>;
-  watch(changed: () => void): () => void;
+  loadNotes(ids: readonly string[]): Promise<LoadedNotes>;
+  watch(changed: (change?: NotesChange) => void): () => void;
   /**
    * Calls back once per write the engine of this tab did not make; never for this tab's sync commits,
    * so an engine that answers with a look hears no echo. Stores do not listen: a write of another tab
@@ -116,6 +136,24 @@ export const touched = (batch: WriteBatch) => [...batch.put.map(([id]) => id), .
 export const syncToken = (syncRevision: string, localWrites: number) => `${syncRevision}#${localWrites}`;
 
 export const changesNotes = (commit: SyncCommit) => !!(commit.put?.length || commit.remove?.length);
+
+/** What a commit that changes notes announces. */
+export const notesChange = (commit: SyncCommit): NotesChange => ({
+  revision: commit.revision,
+  nextRevision: commit.nextRevision,
+  put: (commit.put ?? []).map(([id]) => id),
+  remove: commit.remove ?? [],
+});
+
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+/** A change heard from another tab, or undefined when the message does not say one (an older version's). */
+export function readChange(data: unknown): NotesChange | undefined {
+  const c = data as Partial<NotesChange> | null;
+  if (typeof c !== 'object' || c === null || typeof c.revision !== 'string' || typeof c.nextRevision !== 'string' ||
+    !strings(c.put) || !strings(c.remove)) return undefined;
+  return { revision: c.revision, nextRevision: c.nextRevision, put: c.put, remove: c.remove };
+}
 
 /** Subscriptions to sync commits, or to writes. */
 export function listeners<T extends unknown[] = []>() {
@@ -166,13 +204,18 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
     records: new Map<string, string>(),
   };
   const writes: WriteBatch[] = [];
-  const watchers = listeners();
+  const watchers = listeners<[NotesChange?]>();
   const written = listeners<[Written]>();
   return {
     data,
     writes,
     async load() {
       return { revision: data.revision, initialized: data.initialized, notes: [...data.notes], ui: data.ui };
+    },
+    async loadNotes(ids) {
+      const notes: Array<[string, unknown]> = [];
+      for (const id of ids) if (data.notes.has(id)) notes.push([id, data.notes.get(id)]);
+      return { revision: data.revision, notes };
     },
     async write(batch) {
       if (batch.revision !== undefined && batch.revision !== data.revision) throw new StaleWrite();
@@ -204,7 +247,7 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       data.syncRevision = commit.nextRevision;
       if (changesNotes(commit)) {
         data.revision = commit.nextRevision;
-        watchers.notify();
+        watchers.notify(notesChange(commit));
       }
     },
     watch: watchers.add,
