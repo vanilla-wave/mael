@@ -5509,9 +5509,10 @@ for (const minutes of [1, 5, 20]) {
   });
 }
 
-test('a tab that follows another tab\'s new binding forgets what it saw of the old one: no "working" or old time for good', async () => {
+for (const locked of [true, false]) {
+  test(`a tab that follows another tab's new binding forgets what it saw of the old one${locked ? '' : ', also without a lock manager'}: no "working" or old time for good`, async () => {
   const c = cloud();
-  const locks = webLocks();
+  const locks = locked ? webLocks() : null;
   const x = await device(c);
   await x.engine.connect();
   const a = await device(c);
@@ -5553,18 +5554,82 @@ test('a tab that follows another tab\'s new binding forgets what it saw of the o
   await spin();
   heard = true;
   go();
+  await spin();
+  // What T kept of the old binding is gone at once: the time of its own exchange, and the packet it saw listed.
+  assert.equal(t['full'], null);
+  assert.equal(t['behind'].size, 0);
   await connected;
   for (let i = 0; i < 6; i++) await advance(EDIT * 4);
   t.start();
   await spin();
   assert.equal(d.status().state, 'synced');
   assert.equal(t.status().state, 'synced');
-  // What T kept of the old binding is gone: the time of its own exchange, and the packet it saw listed.
-  assert.equal(t['full'], null);
-  assert.equal(t['behind'].size, 0);
+  // With the lock, T has not exchanged since: nothing of it came back.
+  if (locked) assert.equal(t['full'], null);
   d.stop();
   t.stop();
   x.engine.stop();
+});
+}
+
+test('a tab waiting for an app update still waits for it after another tab connected again, unheard', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const a = await device(c);
+  const d = engineFor(a.backend, c.provider, { locks });
+  let newer = false;
+  const t = engineFor(a.backend, { ...c.provider, changes: (cursor, signal) => (newer ? Promise.reject(new UpdateNeeded()) : c.provider.changes(cursor, signal)) }, { locks });
+  await d.connect();
+  t.start();
+  await spin();
+  d.stop();
+  newer = true;
+  await spin();
+  await t.sync();
+  assert.equal(t.status().state, 'update');
+  d.start();
+  await spin();
+  // D disconnects and connects again; T hears only of the new binding. The cloud still holds what T cannot read.
+  await d.disconnect();
+  void d.connect();
+  await spin();
+  t.start();
+  for (let i = 0; i < 8; i++) await advance(5000);
+  assert.equal(t.status().state, 'update');
+  d.stop();
+  t.stop();
+});
+
+test('a tab that follows another tab\'s new binding forgets its old backoff: once it holds the lock, it exchanges at once', async () => {
+  const c = cloud();
+  const locks = webLocks();
+  const a = await device(c);
+  let down = false;
+  const t = engineFor(a.backend, { ...c.provider, changes: (cursor, signal) => (down ? Promise.reject(new CloudError('offline', 'Down')) : c.provider.changes(cursor, signal)) }, { locks });
+  const d = engineFor(a.backend, c.provider, { locks });
+  await d.connect();
+  t.start();
+  await spin();
+  // T takes over and fails a few times: its backoff grows to minutes.
+  d.stop();
+  await spin();
+  down = true;
+  for (let i = 0; i < 8; i++) await t.sync();
+  assert.ok(t['backoffAt'] - clock.now > 60_000, 'T waits minutes');
+  // D connects again; T hears of it, follows, and D takes the lock. Then D closes, and the line is back.
+  d.start();
+  await d.disconnect();
+  await d.connect();
+  t.start();
+  for (let i = 0; i < 3; i++) await advance(EDIT);
+  assert.equal(d['held'], true);
+  down = false;
+  d.stop();
+  c.calls.length = 0;
+  for (let i = 0; i < 3; i++) await advance(0);
+  assert.equal(t['held'], true);
+  assert.ok(c.calls.some((call) => call.op === 'changes'), 'T exchanges at once');
+  t.stop();
 });
 
 test('an exchange that halts a tab on "sign in" and cannot read storage after it reads again later', async () => {
