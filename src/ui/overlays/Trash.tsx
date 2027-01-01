@@ -10,14 +10,18 @@ import { IconButton, Tap } from '../primitives';
 import { themed, untitled, useTheme } from '../theme';
 import { head, pathLabel, plural, relativeTime, trashRoots } from '../tree';
 import { Dialog, useDialogStyles } from './Dialog';
+import type { CloudSync } from '../../sync/connection';
+import { useCloudSync } from '../useSync';
 
 const name = (note: Note) => head(note).title || untitled;
 
 /** Both entry points show the exact group the store would remove. */
-export function confirmPurge(ui: Ui, id: string) {
+export function confirmPurge(ui: Ui, id: string, sync: CloudSync | null) {
   const snapshot = ui.store.getSnapshot();
   const ids = deletionGroup(snapshot, id);
   if (!ids.length) return;
+  // What it says of the other devices is true only for the connection as it is now.
+  const connected = !!sync && sync.view().status.state !== 'off';
   const path = pathLabel(snapshot, id, untitled);
   const names = ids.map((key) => name(snapshot.notes[key]));
   const count = plural(ids.length, 'заметка будет удалена', 'заметки будут удалены', 'заметок будут удалены');
@@ -27,6 +31,7 @@ export function confirmPurge(ui: Ui, id: string) {
     `${ids.length} ${count} без возможности восстановления.`,
     names.map((title) => `• ${title}`).join('\n'),
     excerpt && `«${excerpt}»`,
+    connected && (ids.length === 1 ? 'Эта заметка удалится' : 'Эти заметки удалятся') + ' и на других устройствах, подключённых к синхронизации.',
     'Заметки, удалённые отдельно, останутся в корзине.',
   ].filter(Boolean).join('\n\n');
 
@@ -45,6 +50,10 @@ export function confirmPurge(ui: Ui, id: string) {
         ui.toast('Корзина изменилась. Проверьте список ещё раз.');
         return;
       }
+      // Connected or disconnected meanwhile: what the confirmation said of the other devices is not true
+      // any more. Nothing is deleted; the person looks again and presses again.
+      const connectedNow = !!sync && sync.view().status.state !== 'off';
+      if (connectedNow !== connected) return ui.toast('Синхронизация изменилась. Проверьте ещё раз.');
       ui.store.purge(id);
     }, 'Не удалось удалить заметку'),
   });
@@ -52,6 +61,7 @@ export function confirmPurge(ui: Ui, id: string) {
 
 export default function Trash() {
   const ui = useUi();
+  const sync = useCloudSync();
   const { color, dark } = useTheme();
   const styles = useStyles();
   const dialogStyles = useDialogStyles();
@@ -119,7 +129,7 @@ export default function Trash() {
               <IconButton label="Восстановить" size={ui.compact ? 40 : 32} onPress={() => restore(item)}>
                 <RotateCcw size={16} color={color.textMuted} strokeWidth={1.9} />
               </IconButton>
-              <IconButton label="Удалить навсегда" size={ui.compact ? 40 : 32} hoverColor={color.dangerSoft} onPress={() => confirmPurge(ui, item.id)}>
+              <IconButton label="Удалить навсегда" size={ui.compact ? 40 : 32} hoverColor={color.dangerSoft} onPress={() => confirmPurge(ui, item.id, sync)}>
                 <TrashIcon size={16} color={color.textMuted} strokeWidth={1.9} />
               </IconButton>
             </Tap>

@@ -257,7 +257,7 @@ const deadlines = new WeakMap<CloudProvider, { at: number }>();
 // The only way to the cloud: refuses every request before the cloud's retryAfter, and records a
 // retryAfter the moment it arrives, whatever the caller then does with the error. Only time clears it.
 // A call settles at once when its signal aborts, even if the provider never answers.
-function paced(provider: CloudProvider, now: () => number) {
+function paced(provider: CloudProvider, now: () => number, answered: () => void) {
   const deadline = deadlines.get(provider) ?? { at: 0 };
   deadlines.set(provider, deadline);
   const call = async <T>(run: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
@@ -273,7 +273,7 @@ function paced(provider: CloudProvider, now: () => number) {
         sent = Promise.reject(e);
       }
       // Recorded on the provider's own answer, the moment it arrives (also when the caller stopped waiting).
-      sent.catch((e: unknown) => {
+      sent.then(answered, (e: unknown) => {
         if (e instanceof CloudError && e.retryAfter) deadline.at = Math.max(deadline.at, now() + e.retryAfter * 1000);
       });
       return sent;
@@ -429,7 +429,7 @@ export class SyncEngine {
     this.locks = options.locks === undefined ? nav?.locks ?? null : options.locks;
     this.lockName = options.lockName ?? 'mael-sync';
     this.now = options.now ?? Date.now;
-    ({ cloud: this.cloud, deadline: this.deadline } = paced(options.provider, this.now));
+    ({ cloud: this.cloud, deadline: this.deadline } = paced(options.provider, this.now, () => this.answered()));
     this.random = options.random ?? Math.random;
     this.setTimer = options.setTimer ?? ((run, ms) => setTimeout(run, ms));
     this.clearTimer = options.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
@@ -813,6 +813,16 @@ export class SyncEngine {
     this.report();
   }
 
+
+  /**
+   * The cloud answered: it is reachable, so 'offline' goes at once, not when the exchange ends (a long
+   * file read after a cut one can take minutes). Still working until an exchange succeeds.
+   */
+  private answered() {
+    if (this.error !== 'offline') return;
+    this.error = 'other';
+    this.report();
+  }
 
   private alive(signal: AbortSignal) {
     if (signal.aborted) throw abortError();

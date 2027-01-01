@@ -16,7 +16,7 @@ export type Overlay =
   | { type: 'menu'; anchor: Rect | null; items: (MenuItem | 'divider')[] }
   | { type: 'search' }
   | { type: 'archive' }
-  | { type: 'settings' }
+  | { type: 'settings'; section?: 'sync' }
   | { type: 'versions'; id: string }
   | { type: 'move'; id: string }
   | { type: 'icon'; id: string }

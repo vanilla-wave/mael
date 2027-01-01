@@ -1,4 +1,5 @@
 import { useOffline } from './useOffline';
+import { SyncSign } from './SyncSign';
 import { Fragment, memo, useMemo, useRef } from 'react';
 import { StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Check, House, ChevronLeft, ChevronRight, CloudOff, Ellipsis, LoaderCircle, Menu, PanelLeft, Star } from '../icons';
@@ -96,17 +97,16 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
         ))}
       </View>
 
-      {!current && (
-        <View style={styles.right}>
-          <SaveState compact={ui.compact} />
+      {/* One place for the sign and the save state, so that moving between pages keeps them, and their timers. */}
+      <View style={styles.right}>
+        <SyncSign />
+        <SaveState compact={ui.compact} />
+        {!current && (
           <IconButton label="Настройки рабочего пространства" onPress={() => ui.open({type:'settings'})}>
             <Ellipsis size={19} color={color.textSoft} strokeWidth={1.9} />
           </IconButton>
-        </View>
-      )}
-      {current && (
-        <View style={styles.right}>
-          <SaveState compact={ui.compact} />
+        )}
+        {current && <>
           <IconButton label={favorite ? 'Убрать из избранного' : 'Добавить в избранное'}
             onPress={() => ui.attempt(() => ui.store.update(current.id, { favorite: !favorite }), 'Не удалось изменить избранное')}>
             <Star size={17} color={favorite ? color.star : color.textMuted} fill={favorite ? color.star : 'none'} strokeWidth={1.7} />
@@ -114,8 +114,8 @@ export default memo(function TopBar({ sidebarHidden, onShowSidebar, canBack, can
           <IconButton ref={more} label="Действия со страницей" onPress={openMenu}>
             <Ellipsis size={19} color={color.textSoft} strokeWidth={1.9} />
           </IconButton>
-        </View>
-      )}
+        </>}
+      </View>
     </View>
   );
 });
@@ -179,6 +179,8 @@ const useStyles = themed(({ color }) => StyleSheet.create({
     paddingHorizontal: 10,
     gap: 2,
     backgroundColor: color.canvas,
+    // Above the page, so that the sync sign's words are not covered by a page cover.
+    zIndex: 5,
     ...web({ userSelect: 'none' }),
   },
   crumbs: { flex: 1, flexDirection: 'row', alignItems: 'center', minWidth: 0, marginLeft: 6, overflow: 'hidden' },

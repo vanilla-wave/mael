@@ -12,6 +12,7 @@ import { themed, useTheme, font, isWeb, metrics, untitled } from './theme';
 import { head, pathLabel } from './tree';
 import WorkspaceHome from './WorkspaceHome';
 import { confirmPurge } from './overlays/Trash';
+import { useCloudSync } from './useSync';
 
 // Reading positions are session-only and independent for each open notebook.
 const readingPositions = new WeakMap<Store, Map<string, number>>();
@@ -228,10 +229,11 @@ function Trashed({ id }: { id: string }) {
   const styles = useStyles();
   const { color, text } = useTheme();
   const ui = useUi();
+  const sync = useCloudSync();
   const note = useSnapshot(s => s.notes[id]);
   const path = useSnapshot(s => pathLabel(s, id, untitled));
   const title = note ? head(note).title : '';
-  const purge = () => confirmPurge(ui, id);
+  const purge = () => confirmPurge(ui, id, sync);
   return (
     <ScrollView contentContainerStyle={styles.notice}>
       <Trash size={28} color={color.textFaint} strokeWidth={1.6} />

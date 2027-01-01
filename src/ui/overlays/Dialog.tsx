@@ -4,7 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { X } from '../../icons';
 import { useDialogLayer } from './useDialogLayer';
 import { useUi, type MenuItem, type Rect } from '../context';
-import { Button, IconButton, Tap } from '../primitives';
+import { Button, DESTRUCTIVE, IconButton, Tap } from '../primitives';
 import { font, isWeb, themed, useTheme, web } from '../theme';
 
 function useFadeIn() {
@@ -164,6 +164,7 @@ function MenuRow({ item, onPress, tall }: { item: MenuItem; onPress: () => void;
   const tint = item.destructive ? color.danger : color.textSoft;
   return (
     <Tap
+      {...(item.destructive ? DESTRUCTIVE : null)}
       accessibilityRole="menuitem"
       disabled={item.disabled}
       onPress={onPress}
