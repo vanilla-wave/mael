@@ -134,6 +134,15 @@ class LocalStore implements Store {
   /** Last committed notes. Null while the user is working on the provisional seed. */
   private base: Snapshot['notes'] | null = null;
   private revision?: string;
+  /**
+   * The last revisions this snapshot contained, the current one last. A change that made one of them is
+   * in it, such as a sync commit that landed before a save of this tab and made it reload.
+   */
+  private held: string[] = [];
+  private hold(revision: string | undefined) {
+    this.revision = revision;
+    if (revision !== undefined && this.held.at(-1) !== revision) this.held = [...this.held.slice(-7), revision];
+  }
   private inFlight?: WriteBatch;
   private lastTrashTime = 0;
   // The actively edited version keeps its React key when a collision gives it a new page id.
@@ -190,7 +199,8 @@ class LocalStore implements Store {
     // A take-in does not read what other writers changed meanwhile: a full read follows it.
     if (this.loading) return this.loadingAll ? this.loading : this.loading.then(() => this.read(heard));
     this.loadingAll = !heard;
-    this.loading = (heard ? this.takeIn(heard) : this.doLoad()).finally(() => {
+    // A take-in that fails for any reason reads every note: what write() and flush() wait for never rejects.
+    this.loading = (heard ? this.takeIn(heard).catch(() => this.doLoad()) : this.doLoad()).finally(() => {
       this.loading = null;
       this.changed(false);
     });
@@ -206,7 +216,7 @@ class LocalStore implements Store {
     let revision = this.revision;
     if (!base || !this.loaded || !this.backend.loadNotes || revision === undefined) return this.doLoad();
     // Revisions this snapshot already holds: a change that made one of them is in it, and so is its own base.
-    const known = new Set([revision]);
+    const known = new Set(this.held);
     const ids = new Set<string>();
     /** Follows the changes on from `revision`, in any order; returns those that do not follow. */
     const follow = (changes: NotesChange[]) => {
@@ -235,15 +245,18 @@ class LocalStore implements Store {
       } catch {
         return this.doLoad();
       }
+      if (read.stale) return this.doLoad();
       if (read.revision === revision) break;
       if (again) return this.doLoad();
       // A later commit came first. Its change is heard at once in this tab; from another, wait for it a moment.
-      for (let wait = false; this.heard && revision !== read.revision; wait = true) {
-        if (wait) await new Promise((resolve) => setTimeout(resolve, 0));
-        this.heard = follow(this.heard);
-        if (wait) break;
+      // Once the read's revision is followed, one more read takes in every change heard so far.
+      if (this.heard) this.heard = follow(this.heard);
+      if (!known.has(read.revision)) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        // A message that says no change may have come meanwhile.
+        if (this.heard) this.heard = follow(this.heard);
       }
-      if (revision !== read.revision) return this.doLoad();
+      if (!known.has(read.revision)) return this.doLoad();
     }
     if (this.base !== base || !this.loaded) return this.doLoad();
     const t = this.now();
@@ -269,7 +282,7 @@ class LocalStore implements Store {
     }
     this.unreadable = unreadable;
     this.damaged = damaged;
-    this.revision = read.revision;
+    this.hold(read.revision);
     this.merge(stored, unreadable, null, ids);
     this.loadedTail();
   }
@@ -301,7 +314,7 @@ class LocalStore implements Store {
     this.unreadable = unreadable;
     this.damaged = [...data.notes.filter(([id]) => unreadable.has(id)), ...data.unreadableJournals ?? []];
     this.recoveryFailed = !!data.recoveryFailed;
-    this.revision = data.revision;
+    this.hold(data.revision);
     this.needInit = !this.base && !data.initialized && data.notes.length === 0;
     if (this.needInit && this.recoveryFailed) {
       // With no saved version there is nothing to display until recovery succeeds.
@@ -328,8 +341,9 @@ class LocalStore implements Store {
     let candidates: Set<string> | undefined;
     if (read) {
       // The snapshot shows the base except where it has unsaved edits: start from it, as it is indexed.
+      // Without any, it is the base, and the notes just read are it.
       candidates = new Set([...read, ...this.dirty, ...this.removed]);
-      notes = copyNotes(current.notes);
+      notes = this.dirty.size || this.removed.size ? copyNotes(current.notes) : stored;
       for (const id of candidates) {
         if (hasOwn(stored, id)) notes[id] = stored[id];
         else delete notes[id];
@@ -364,7 +378,10 @@ class LocalStore implements Store {
     for (const id of this.dirty) {
       const note = current.notes[id];
       const parentId = note.parentId === null ? null : mapId(note.parentId);
-      notes[mapId(id)] = { ...note, id: mapId(id), parentId, ...(remap.has(id) ? { conflictOf: id } : {}) };
+      // An edit that stays as it is keeps its object, and with it the caches keyed by it.
+      notes[mapId(id)] = remap.has(id) || parentId !== note.parentId
+        ? { ...note, id: mapId(id), parentId, ...(remap.has(id) ? { conflictOf: id } : {}) }
+        : note;
     }
     const shown = this.uiDirty || this.base || remap.size ? current : readUi(ui) ?? current;
     this.base = stored;
@@ -402,11 +419,15 @@ class LocalStore implements Store {
     if (this.outdated) return;
     this.outdated = true;
     void (async () => {
-      // Changes heard together are taken in together, in whatever order they came.
-      await null;
-      // Let a running write settle first, so it cannot restore an older base afterwards.
-      while (this.flushing || this.loading) await (this.flushing ?? this.loading);
-      this.outdated = false;
+      try {
+        // Changes heard together are taken in together, in whatever order they came.
+        await null;
+        // Let a running write settle first, so it cannot restore an older base afterwards.
+        while (this.flushing || this.loading) await (this.flushing ?? this.loading)!.catch(() => {});
+      } finally {
+        // Whatever happened, the next commit is heard: a tab that stays deaf shows old notes for good.
+        this.outdated = false;
+      }
       const heard = this.heard;
       this.heard = [];
       await this.read(heard);
@@ -549,7 +570,7 @@ class LocalStore implements Store {
         try {
           await this.backend.write(batch);
           this.base = notes;
-          this.revision = batch.nextRevision ?? this.revision;
+          this.hold(batch.nextRevision ?? this.revision);
         } catch (error) {
           // Put everything back, unless it changed meanwhile in a way that supersedes it.
           for (const id of changedIds) if (!this.removed.has(id) && hasOwn(this.snap.notes, id)) this.dirty.add(id);

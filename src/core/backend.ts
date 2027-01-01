@@ -43,8 +43,10 @@ export type NotesChange = { revision: string; nextRevision: string; put: string[
 /** Some notes, read together with the notebook revision they belong to. */
 export type LoadedNotes = {
   revision: string;
-  /** Raw records of the ids asked for. A missing id has no record. */
+  /** Raw records of the ids asked for, each once. A missing id has no record. */
   notes: Array<[string, unknown]>;
+  /** Storage holds something only `load` takes in, such as the journal of a tab closed meanwhile: load everything. */
+  stale?: boolean;
 };
 
 /**
@@ -55,7 +57,10 @@ export type Backend = {
   load(): Promise<Loaded>;
   /** Reads only these notes, in one read. No journal is replayed. */
   loadNotes?(ids: readonly string[]): Promise<LoadedNotes>;
-  /** Also marks every put and removed id as pending, in the same transaction. */
+  /**
+   * Also marks every put and removed id as pending, in the same transaction. A batch that puts or removes
+   * notes names a `nextRevision`: stores take in sync commits only while the revision changes with every note write.
+   */
   write(batch: WriteBatch): Promise<void>;
   /** Best-effort synchronous backup when the host may exit before flush resolves. */
   checkpoint?(batches: WriteBatch[]): boolean | void;
@@ -214,7 +219,7 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
     },
     async loadNotes(ids) {
       const notes: Array<[string, unknown]> = [];
-      for (const id of ids) if (data.notes.has(id)) notes.push([id, data.notes.get(id)]);
+      for (const id of new Set(ids)) if (data.notes.has(id)) notes.push([id, data.notes.get(id)]);
       return { revision: data.revision, notes };
     },
     async write(batch) {

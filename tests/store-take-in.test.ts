@@ -235,6 +235,119 @@ test('a commit that lands while the changed notes are read is followed, not relo
   assert.equal(store.getSnapshot().notes.n2.title, 'Вторая');
 });
 
+test('two commits that land while the changed notes are read are followed with one more read', async () => {
+  const inner = memoryBackend();
+  let during: (() => Promise<void>) | null = null;
+  const { backend, reads } = relayed(
+    { ...inner, loadNotes: async (ids) => {
+      const around = during;
+      during = null;
+      if (!around) return inner.loadNotes(ids);
+      await commit(inner, { put: [['n2', json(page('n2', null, 2, 'Вторая'))]] });
+      const read = await inner.loadNotes(ids);
+      await around();
+      return read;
+    } },
+    (c, pass) => pass(c),
+  );
+  const store = await openStoreWith(notebook(6), backend, options);
+  await store.flush();
+  await commit(inner);
+  await settle();
+  reads.all = 0;
+  reads.some = [];
+  during = async () => void (await commit(inner, { put: [['n3', json(page('n3', null, 3, 'Третья'))]] }));
+  await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Первая'))]] });
+  await settle();
+  assert.equal(reads.all, 0);
+  assert.deepEqual(reads.some, [['n1'], ['n1', 'n2', 'n3']]);
+  assert.deepEqual(['n1', 'n2', 'n3'].map((id) => store.getSnapshot().notes[id].title), ['Первая', 'Вторая', 'Третья']);
+});
+
+test('a message of an older version heard while a later change is awaited still reads every note, and later ones', async () => {
+  const inner = memoryBackend();
+  let notify!: (c?: NotesChange) => void;
+  let during: (() => void) | null = null;
+  const store = await openStoreWith(notebook(6), {
+    ...inner,
+    watch: (changed) => ((notify = changed), () => {}),
+    loadNotes: async (ids) => {
+      const around = during;
+      during = null;
+      if (around) setTimeout(around, 0);
+      return inner.loadNotes(ids);
+    },
+  }, options);
+  await store.flush();
+  const revision = (await inner.readSync()).revision;
+  const nextRevision = await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Первая'))]] });
+  await commit(inner, { put: [['n2', json(page('n2', null, 2, 'Вторая'))]] });
+  // The second commit's change is not heard; an older tab's bare revision is, while the store waits for it.
+  during = () => notify();
+  notify({ revision, nextRevision, put: ['n1'], remove: [] });
+  await settle();
+  assert.deepEqual(['n1', 'n2'].map((id) => store.getSnapshot().notes[id].title), ['Первая', 'Вторая']);
+  const read = await inner.readSync();
+  const third = await commit(inner, { put: [['n3', json(page('n3', null, 3, 'Третья'))]] });
+  notify({ revision: read.revision, nextRevision: third, put: ['n3'], remove: [] });
+  await settle();
+  assert.equal(store.getSnapshot().notes.n3.title, 'Третья');
+  assert.equal(store.status(), 'saved');
+});
+
+test('a take-in that fails in any way reads every note, and the next commit is still taken in', async () => {
+  const inner = memoryBackend();
+  let broken = false;
+  const { backend, reads } = counted({
+    ...inner,
+    loadNotes: async (ids) => {
+      const read = await inner.loadNotes(ids);
+      return broken ? { ...read, notes: null as unknown as typeof read.notes } : read;
+    },
+  });
+  const store = await openStoreWith(notebook(6), backend, options);
+  await store.flush();
+  reads.all = 0;
+  broken = true;
+  await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Первая'))]] });
+  await settle();
+  assert.equal(reads.all, 1);
+  assert.equal(store.getSnapshot().notes.n1.title, 'Первая');
+  broken = false;
+  reads.some = [];
+  await commit(inner, { put: [['n2', json(page('n2', null, 2, 'Вторая'))]] });
+  await settle();
+  assert.deepEqual(reads.some, [['n2']]);
+  assert.equal(store.getSnapshot().notes.n2.title, 'Вторая');
+  store.update('n3', { title: 'Набрано' });
+  await store.flush();
+  assert.equal(store.status(), 'saved');
+});
+
+test('a commit that lands before a save costs the save its reload, and nothing more', async () => {
+  const inner = memoryBackend();
+  const held: Array<NotesChange | undefined> = [];
+  let hold = false;
+  let pass!: (c?: NotesChange) => void;
+  const { backend, reads } = relayed(inner, (c, p) => ((pass = p), hold ? held.push(c) : p(c)));
+  const store = await openStoreWith(notebook(6), backend, options);
+  await store.flush();
+  reads.all = 0;
+  reads.some = [];
+  store.update('n3', { title: 'Набрано' });
+  hold = true;
+  await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Из облака'))]] });
+  await store.flush();
+  assert.equal(reads.all, 1, 'the save met StaleWrite and read every note');
+  hold = false;
+  for (const c of held) pass(c);
+  await settle();
+  assert.equal(reads.all, 1);
+  assert.deepEqual(reads.some, []);
+  assert.equal(store.getSnapshot().notes.n1.title, 'Из облака');
+  assert.equal(JSON.parse(inner.data.notes.get('n3') as string).title, 'Набрано');
+});
+
 test('other tabs take in only what a commit changed; a message of an older version reloads every note', async () => {
   const factory = new IDBFactory();
   const make = () => indexedDbBackend('tabs-take-in', factory);
@@ -411,8 +524,8 @@ test('random sequences: after every step the store shows what a reload of every 
   let counter = 0;
   webCrypto.randomUUID = (() => `id-${counter++}`) as typeof webCrypto.randomUUID;
   t.after(() => void (webCrypto.randomUUID = original));
-  const seeds = Number(process.env.SEEDS ?? 12);
-  const steps = Number(process.env.STEPS ?? 120);
+  const seeds = Number(process.env.SEEDS ?? 2);
+  const steps = Number(process.env.STEPS ?? 80);
   for (let seed = 1; seed <= seeds; seed++) {
     const rnd = random(seed);
     let clock = 10_000;

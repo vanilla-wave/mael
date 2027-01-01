@@ -561,23 +561,24 @@ test('a save that comes due while a sync commit reloads the store keeps the type
 
 test('a sync commit whose reload fails once is shown after the retry', async () => {
   const inner = memoryBackend();
-  let fail = false;
+  // The read of the changed notes fails, and so does the reload of every note that follows it.
+  let fail = 0;
   const backend: SyncBackend = {
     ...inner,
     load: async () => {
       if (!fail) return inner.load();
-      fail = false;
+      fail--;
       throw new Error('Read failed');
     },
     loadNotes: async (ids) => {
       if (!fail) return inner.loadNotes(ids);
-      fail = false;
+      fail--;
       throw new Error('Read failed');
     },
   };
   const store = await openStoreWith(seed(), backend, { saveDelay: 60000, retryDelay: 1 });
   await store.flush();
-  fail = true;
+  fail = 2;
   await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
   await until(() => store.getSnapshot().notes.b.title === 'Из облака');
 });
@@ -904,6 +905,24 @@ test('a journal skipped while another tab held its lock is replayed once the loc
   assert.equal(store.getSnapshot().notes.a.title, 'a');
   die();
   await until(() => store.getSnapshot().notes.a.title === 'Черновик');
+});
+
+test('a journal left by a tab that closed while this one was open is taken in at the next sync commit', async (t) => {
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('late-journal', indexedDB);
+  const backend = make();
+  const store = await openStoreWith(seed(), backend, options);
+  await store.flush();
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, watch: undefined }, options);
+  closing.update('a', { title: 'Черновик' });
+  assert.ok(closing.prepareClose());
+  closingTab.close();
+  await commit(backend, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+  await until(() => store.getSnapshot().notes.a.title === 'Черновик');
+  assert.ok((await pending(backend)).includes('a'));
+  assert.deepEqual(Object.keys(localStorage).filter((key) => key.startsWith('late-journal:pending:')), []);
 });
 
 test('a reload that leaves only the selection unsaved drops the close journal of a purged page', async () => {

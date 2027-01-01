@@ -133,6 +133,19 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     }
   }
 
+  /** Journals of other tabs the last full read looked at. Only a full read replays one. */
+  let seen = new Set<string>();
+  /** A journal of another tab that no full read has looked at, such as one left by a tab closed since. */
+  function unseenJournal(): boolean {
+    if (!journal) return false;
+    try {
+      // Without locks a journal is replayed on every full read, as its tab may have closed any time.
+      return Object.keys(journal).some((id) => id.startsWith(prefix) && id !== key && (!locks || !seen.has(id)));
+    } catch {
+      return false;
+    }
+  }
+
   const awaited = new Set<string>();
   function awaitLock(id: string) {
     if (!locks || awaited.has(id)) return;
@@ -151,6 +164,8 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     } catch {
       return data;
     }
+    // A journal whose lock is held is heard of when it is freed (awaitLock); one replayed is gone.
+    seen = new Set(keys);
     let failed = false;
     const unreadableJournals: Array<[string, string]> = [];
     const storage = journal;
@@ -300,11 +315,12 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     const tx = d.transaction([NOTES, META], 'readonly');
     const notesStore = tx.objectStore(NOTES);
     const revision = tx.objectStore(META).get(REVISION_KEY);
-    const reads = ids.map((id) => [id, notesStore.get(id)] as const);
+    const reads = [...new Set(ids)].map((id) => [id, notesStore.get(id)] as const);
     await done(tx);
     return {
       revision: revision.result ?? '',
       notes: reads.filter(([, req]) => req.result !== undefined).map(([id, req]) => [id, req.result]),
+      stale: unseenJournal(),
     };
   }
 

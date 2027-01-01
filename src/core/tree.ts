@@ -139,11 +139,18 @@ export function carryIndex(prev: Notes, next: Notes, candidates?: Iterable<strin
     const p = next[id].parentId;
     return p !== null && p !== id && hasOwn(next, p) ? p : null;
   };
-  // A new link may close a cycle, and it passes through the note that got it.
+  // A new link may close a cycle, and it passes through the note that got it. A note whose ancestors were
+  // walked to the root already ends a walk: the work grows with the notes walked, not with their depth.
   const limit = old.ids.length + changed.length;
+  const rooted = new Set<string>();
   for (const id of affected) {
-    let steps = 0;
-    for (let cur = link(id); cur !== null; cur = link(cur)) if (cur === id || ++steps > limit) return;
+    if (rooted.has(id)) continue;
+    const path = [id];
+    for (let cur = link(id); cur !== null && !rooted.has(cur); cur = link(cur)) {
+      if (cur === id || path.length > limit) return;
+      path.push(cur);
+    }
+    for (const x of path) rooted.add(x);
   }
   const parent = new Map(old.parent);
   const orphans = new Set(old.orphans);
@@ -170,9 +177,17 @@ export function carryIndex(prev: Notes, next: Notes, candidates?: Iterable<strin
     place(prev, old.parent, id);
     place(next, parent, id);
   }
+  const joining = new Map<string | null, string[]>();
+  for (const id of affected) {
+    if (next[id].deletedAt !== null) continue;
+    const key = parent.get(id) ?? null;
+    const list = joining.get(key);
+    if (list) list.push(id);
+    else joining.set(key, [id]);
+  }
   for (const key of lists) {
     const list = (old.kids.get(key) ?? []).filter((id) => !touched.has(id));
-    for (const id of affected) if (next[id].deletedAt === null && (parent.get(id) ?? null) === key) list.push(id);
+    for (const id of joining.get(key) ?? []) list.push(id);
     list.sort((a, b) => compareNotes(next[a], next[b]));
     if (list.length) kids.set(key, list);
     else kids.delete(key);
