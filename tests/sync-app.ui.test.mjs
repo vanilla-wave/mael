@@ -15,6 +15,7 @@ import { promisify } from 'node:util';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { webServer } from '../scripts/serve.mjs';
+import { until as holds } from './support/until.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -163,19 +164,17 @@ async function openSettings(page) {
 }
 const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
 /** Waits until the button has not moved for 500 ms: its place is measured at rest. Fails if it still moves after 5 s or leaves the page. */
-const atRest = (page, name) => button(page, name).evaluate((el) => new Promise((resolve, reject) => {
-  let [at, since] = ['', 0];
-  const end = performance.now() + 5000;
-  const look = (now) => {
-    if (!el.isConnected) return reject(new Error('the button left the page'));
-    const { top, bottom } = el.getBoundingClientRect();
-    if (`${top} ${bottom}` !== at) [at, since] = [`${top} ${bottom}`, now];
-    if (now - since >= 500) resolve();
-    else if (now > end) reject(new Error(`still moving after 5 s, now at ${at}`));
-    else requestAnimationFrame(look);
-  };
-  requestAnimationFrame(look);
-}));
+const atRest = async (page, name) => {
+  const it = button(page, name);
+  let [at, since, seen] = ['', Date.now(), false];
+  await holds(`"${name}" at rest for 500 ms`, async () => {
+    const box = (await it.count()) ? await it.boundingBox() : null;
+    seen ||= box !== null;
+    const now = JSON.stringify(box);
+    if (now !== at) [at, since] = [now, Date.now()];
+    return box !== null && Date.now() - since >= 500;
+  }, { ms: 5000, gone: async () => seen && !(await it.count()) && 'it left the page' });
+};
 /** A phone whose window is too low for the section to be in sight unless it is scrolled there. */
 const PHONE = { width: 320, height: 480 };
 

@@ -11,6 +11,7 @@ import {
   type Snapshot,
   type Store,
 } from '../src/core/index';
+import { until } from './support/until';
 
 let clock = 1000;
 const now = () => ++clock;
@@ -302,12 +303,7 @@ describe('persistence', () => {
     };
     const s = await openStoreWith(seed(), flaky, { saveDelay: 1, retryDelay: 5, maxRetryDelay: 10, now });
     // Each retry is timed after the failure before it: on a busy machine a fixed wait can end first.
-    await new Promise<void>((resolve, reject) => {
-      const limit = setTimeout(() => reject(new Error(`still ${s.status()}`)), 2000);
-      const check = () => s.status() === 'saved' && (clearTimeout(limit), off(), resolve());
-      const off = s.subscribe(check);
-      check();
-    });
+    await until('saved after two failed writes', () => s.status() === 'saved', 2000);
     assert.equal(failures, -1, 'saved on the third write');
     assert.equal(backend.data.notes.size, 5);
   });

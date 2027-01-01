@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { CloudError, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { DRIVE_SCOPE, googleDriveProvider } from '../src/sync/google/drive';
 import { FakeDrive } from './fake-drive';
+import { settled, until } from './support/until';
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
@@ -421,10 +422,14 @@ test('abort stops a request in flight', () =>
     ];
     for (const [match, call] of calls) {
       const controller = new AbortController();
-      void drive.stall(match).then(() => controller.abort());
+      let reached = false;
+      void drive.stall(match).then(() => (reached = true));
       const pending = call(controller.signal);
-      const late = new Promise((_, reject) => setTimeout(() => reject(new Error('not aborted in time')), 2000).unref());
-      await assert.rejects(Promise.race([pending, late]), (e) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError));
+      const ended = settled(pending);
+      await until('the request reaches Drive', () => reached, { gone: () => ended() && 'the call ended first' });
+      controller.abort();
+      await until('the call ends on the abort', ended, 2000);
+      await assert.rejects(pending, (e) => e instanceof Error && e.name === 'AbortError' && !(e instanceof CloudError));
     }
   }));
 

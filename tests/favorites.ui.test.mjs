@@ -3,6 +3,7 @@ import { after, before, test } from 'node:test';
 import { once } from 'node:events';
 import { chromium } from 'playwright';
 import { webServer } from '../scripts/serve.mjs';
+import { until } from './support/until.ts';
 
 let browser, server;
 before(async () => {
@@ -84,13 +85,13 @@ test('touch favorites have a direct star and a menu, including on narrow phones'
       await unpin(name).waitFor();
       // The sidebar slides in for 220 ms, and a star measured on the way can come out 39.99998 wide (#10):
       // measure once nothing above it is moved any more.
-      await page.waitForFunction(el => {
+      await until('nothing above the star moved', () => unpin(name).evaluate(el => {
         for (let node = el; node; node = node.parentElement) {
           const { transform } = getComputedStyle(node);
           if (transform !== 'none' && !new DOMMatrixReadOnly(transform).isIdentity) return false;
         }
         return true;
-      }, await unpin(name).elementHandle(), { polling: 'raf' });
+      }));
       const box = await unpin(name).boundingBox();
       assert.ok(box.width >= 40 && box.height >= 40, JSON.stringify(box));
       assert.ok(await favorite.getByText(name, { exact: true }).evaluate(el => el.scrollWidth <= el.clientWidth));

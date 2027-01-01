@@ -15,6 +15,7 @@ import { nativeGoogleSignIn, type NativeGoogle } from '../src/sync/google/native
 import type { GoogleSignIn } from '../src/sync/google/signin';
 import { webGoogleSignIn, type GoogleOAuth2, type TokenResponse } from '../src/sync/google/webSignIn';
 import { FakeDrive } from './fake-drive';
+import { settled, until } from './support/until';
 import { CloudError } from '../src/sync/provider';
 
 const ORIGIN = 'https://www.googleapis.com';
@@ -167,13 +168,6 @@ function profile() {
   };
 }
 
-async function until(what: string, check: () => boolean | Promise<boolean>, ms = 4000) {
-  const end = Date.now() + ms;
-  while (!(await check())) {
-    if (Date.now() > end) assert.fail('timed out: ' + what);
-    await new Promise((r) => setTimeout(r, 10));
-  }
-}
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const state = (tab: Tab) => tab.sync.view().status.state;
 const bound = async (tab: Tab) => (await tab.backend.readSync()).records.some(([key]) => key === 'state');
@@ -662,8 +656,8 @@ test('disconnect and cancel stop a connection that is being made at once; cancel
   void alice.stall((r) => r.path === '/drive/v3/files').then(() => (listing = true));
   connecting = offer.connect();
   connecting.catch(() => {});
-  await until('listing', async () => listing || (await outcome(connecting, 0)) !== 'pending');
-  assert.ok(listing, 'the join reached its listing');
+  const ended = settled(connecting);
+  await until('the join reaches its listing', () => listing, { gone: () => ended() && 'connect() ended first' });
   assert.equal(await outcome(offer.cancel()), 'resolved');
   assert.equal(await outcome(connecting), 'AbortError');
   assert.equal(await outcome(tab.sync.sync()), 'resolved');
@@ -700,8 +694,8 @@ test('a disconnect meant for one account removes nothing once another tab bound 
   void alice.stall((r) => r.path === '/drive/v3/files').then(() => (listing = true));
   const connecting = offer.connect();
   connecting.catch(() => {});
-  await until('listing', async () => listing || (await outcome(connecting, 0)) !== 'pending');
-  assert.ok(listing, 'the join reached its listing');
+  const ended = settled(connecting);
+  await until('the join reaches its listing', () => listing, { gone: () => ended() && 'connect() ended first' });
   const b = await p.tab();
   await connect(b, bob);
   assert.equal(await boundTo(b), BOB.permissionId);
@@ -1490,7 +1484,8 @@ test('coming back to the window ends a read that hangs longer than usual', async
   const begun = Date.now();
   const syncing = tab.sync.sync();
   // The read hangs and has run past cutAfter: measured from its start, as the product does.
-  await until('hanging', () => hanging);
+  const synced = settled(syncing);
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
   await pause(60);
   hang = false;
   tab.sync.wake();
@@ -1525,9 +1520,9 @@ test('after a long read was cut, the status is no longer offline while the same 
   mode = 'hang';
   await edit(other, 'weekly', 'Долгая дорога');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
-  void tab.sync.sync();
+  const synced = settled(tab.sync.sync());
   // The read hangs and has run past cutAfter: measured from its start, as the product does.
-  await until('hanging', () => hanging);
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
   await pause(60);
   // The read is cut: offline for a moment, and the same file is read again, slowly this time.
   mode = 'slow';
@@ -1587,9 +1582,9 @@ test('sync now in a tab without the lock ends a read that hangs in the tab that 
   await edit(other, 'weekly', 'Издалека');
   await until('sent', () => state(other) === 'synced' && other.sync.view().status.unsent === 0);
   // A's read hangs and may wait 5 s; "sync now" in B ends it once it ran past 50 ms.
-  void a.sync.sync();
+  const synced = settled(a.sync.sync());
   // The read hangs and has run past cutAfter: measured from its start, as the product does.
-  await until('hanging', () => hanging);
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
   await pause(60);
   hang = false;
   await b.sync.sync();
@@ -1622,7 +1617,8 @@ test('sync now ends a read that hangs and resolves once the exchange after it is
   const reading = tab.sync.sync();
   reading.catch(() => {});
   // The read hangs and has run past cutAfter: measured from its start, as the product does.
-  await until('hanging', () => hanging);
+  const synced = settled(reading);
+  await until('a read hangs', () => hanging, { gone: () => synced() && 'the sync ended without it' });
   await pause(60);
   hang = false;
   await tab.sync.sync();
@@ -1740,12 +1736,12 @@ test('a disconnect whose later reads fail still follows a connection another tab
   const later = new Promise<void>((resolve) => (letB = resolve));
   b.backend.readSync = (ids, query) => later.then(() => readB(ids, query));
   const connecting = offer.connect();
-  let settled = false;
-  connecting.then(() => (settled = true), () => (settled = true));
-  await until('uploading', () => alice.requests.some(upload));
+  connecting.catch(() => {});
+  const ended = settled(connecting);
+  await until('A uploads', () => alice.requests.some(upload), { gone: () => ended() && "A's connect() ended first" });
   b.backend.readSync = readB;
   letB();
-  assert.equal(settled, false, 'A is still connecting');
+  assert.equal(ended(), false, 'A is still connecting');
   // Once A's disconnect removed the records, A's reads fail for a while, and B connects the notebook.
   const [readSync, commitSync] = [a.backend.readSync, a.backend.commitSync];
   let down = false;
