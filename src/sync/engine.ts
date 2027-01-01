@@ -353,14 +353,18 @@ function hole(clock: Clock, packets: readonly Packet[]): string | undefined {
   return undefined;
 }
 
-/** Stored packets in an order readers can apply as they come: a packet after every one it names as a base. */
-function inOrder(outbox: Array<[string, string]>) {
-  const left = outbox.map(([key, bytes]) => {
-    const [device, seq] = [key.slice(OUT.length).split('.')[0], Number(key.split('.')[1])];
-    const parsed = parsePacket(bytes);
-    const needs = joined({ [device]: seq - 1 }, ...(parsed.ok ? parsed.value.pages.map((c) => ('root' in c ? c.after ?? {} : c.base)) : []));
-    return { key, bytes, device, seq, needs };
-  }).sort((x, y) => (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
+/**
+ * Stored packets in an order readers can apply as they come: a packet after every one it names as a base.
+ * Under one id that is the order of its numbers, and nothing is read; only ids it had before need the bases.
+ */
+export function inOrder(outbox: Array<[string, string]>, parse: typeof parsePacket = parsePacket) {
+  const stored = outbox.map(([key, bytes]) => ({ key, bytes, device: key.slice(OUT.length).split('.')[0], seq: Number(key.split('.')[1]) }))
+    .sort((x, y) => (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
+  if (new Set(stored.map((p) => p.device)).size < 2) return stored;
+  const left = stored.map((p) => {
+    const parsed = parse(p.bytes);
+    return { ...p, needs: joined({ [p.device]: p.seq - 1 }, ...(parsed.ok ? parsed.value.pages.map((c) => ('root' in c ? c.after ?? {} : c.base)) : [])) };
+  });
   const order: typeof left = [];
   while (left.length) {
     // The first whose bases none of the rest holds; by name when all wait (which a device cannot make).

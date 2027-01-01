@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type Store } from '../src/core';
-import { SyncEngine } from '../src/sync/engine';
+import { SyncEngine, inOrder } from '../src/sync/engine';
+import { parsePacket } from '../src/sync/merge';
 import { CloudError, memoryProvider, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
 
@@ -431,4 +432,16 @@ test('whoever copies a data folder by hand and uses both: disconnecting and conn
   await packaged([k, a]);
   await settle(c, [a, b, k]);
   for (const t of ['Копия до', 'Копия после', 'Оригинал']) assert.ok(titles(b).includes(t), t);
+});
+
+test('the upload order reads no packet when the outbox holds one id, and each once when it holds more', () => {
+  let parses = 0;
+  const parse = (text: string) => (parses++, parsePacket(text));
+  const packet = (device: string, seq: number, base: Record<string, number> = {}) => [`out:${device}.${seq}`, JSON.stringify({
+    format: 1, kind: 'packet', device, seq, pages: [{ id: 'weekly', base, fields: ['title'], note: { ...seedNotes(1).weekly, title: device + seq } }],
+  })] as [string, string];
+  const one = inOrder([packet('b', 10), packet('b', 2), packet('b', 9)], parse);
+  assert.deepEqual([one.map((p) => p.seq), parses], [[2, 9, 10], 0]);
+  const two = inOrder([packet('a', 1, { z: 2 }), packet('z', 2), packet('z', 1)], parse);
+  assert.deepEqual([two.map((p) => p.device + p.seq), parses], [['z1', 'z2', 'a1'], 3]);
 });
