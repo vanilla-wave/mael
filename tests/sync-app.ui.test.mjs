@@ -837,7 +837,7 @@ test('a count that could not read every cloud file says so, and connecting still
   const none = await settings(a.page).innerText();
   assert.match(none, /а сколько их в Google Drive, сейчас посчитать не удалось/);
   assert.doesNotMatch(none, /страниц пока нет/, 'an incomplete count never reads as an empty cloud');
-  assert.match(none, /посчитаны не все страницы\. Подключить можно и так\./);
+  assert.match(none, /точное число страниц там неизвестно\. Подключить можно и так\./);
   assert.match(none, /если страница здесь и в облаке различается, может появиться её копия/);
   await shot(a.page, '17-offer-uncounted');
   const here = counted(none, 'На этом устройстве');
@@ -850,10 +850,11 @@ test('a count that could not read every cloud file says so, and connecting still
   await allow(await signInWindow(b.page, 'Подключить Google Drive'));
   await button(b.page, 'Подключить').waitFor({ timeout: 15000 });
   const some = await settings(b.page).innerText();
-  assert.equal(Number(/в Google Drive не меньше (\d+) страниц/.exec(some)?.[1]), here, some);
+  assert.equal(Number(/в Google Drive по прочитанным файлам (\d+) страниц/.exec(some)?.[1]), here, some);
   assert.doesNotMatch(some, /в Google Drive \d+ страниц/, 'never shown as the whole count');
-  assert.match(some, /посчитаны не все страницы/);
-  await shot(b.page, '18-offer-at-least');
+  assert.match(some, /точное число страниц там неизвестно/);
+  assert.doesNotMatch(some, /не меньше/, 'an incomplete count is no lower bound');
+  await shot(b.page, '18-offer-as-read');
   await button(b.page, 'Отмена').click();
   await button(b.page, 'Подключить Google Drive').waitFor();
 });
@@ -894,6 +895,48 @@ test('"Отключить" pressed while connecting asks about that account: onc
   await shot(page, '20-disconnect-other-account');
   await page.waitForTimeout(500);
   assert.equal((await view(page)).account?.email, 'bob@example.com', 'Bob stays connected');
+  assert.notEqual((await view(other)).status.state, 'off');
+});
+
+for (const reopen of [false, true]) test(`"Отключить" confirmed while this tab still connects${reopen ? ', in settings opened again' : ''}: another tab's connection to another account stays`, async (t) => {
+  freshCloud();
+  const { page, context } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await button(page, 'Подключить').waitFor({ timeout: 15000 });
+  // This tab's listing hangs until the end: its join to Alice is under way all along.
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  await page.route('https://www.googleapis.com/drive/v3/**', async (route) => {
+    const at = new URL(route.request().url()).pathname;
+    if (route.request().method() === 'OPTIONS' || !(at.startsWith('/drive/v3/files') || at.startsWith('/drive/v3/changes'))) return route.fallback();
+    await held;
+    return route.abort('internetdisconnected').catch(() => {});
+  });
+  await button(page, 'Подключить').click();
+  if (reopen) {
+    // Connecting goes on with the settings closed; opened again, they still know which attempt it is.
+    await button(page, 'Отключить').waitFor();
+    await page.keyboard.press('Escape');
+    await openSettings(page);
+  }
+  await button(page, 'Отключить').click();
+  const asked = page.getByRole('dialog', { name: 'Отключить синхронизацию?' });
+  await asked.waitFor();
+
+  const other = await context.newPage();
+  await other.goto(base);
+  await other.getByText('Сохранено', { exact: true }).waitFor();
+  drive.user = { ...BOB };
+  await connect(other);
+  await other.waitForFunction((handle) => window[handle].view().account?.email === 'bob@example.com', HANDLE, { timeout: 15000 });
+
+  await asked.getByRole('button', { name: 'Отключить' }).click();
+  await page.getByText('Пространство теперь подключено к bob@example.com. Чтобы отключить его, нажмите «Отключить» ещё раз.').first().waitFor({ timeout: 15000 });
+  await page.waitForTimeout(500);
+  assert.equal((await view(page)).account?.email, 'bob@example.com', 'Bob stays connected here');
+  assert.equal((await view(other)).account?.email, 'bob@example.com', 'and in the other tab');
   assert.notEqual((await view(other)).status.state, 'off');
 });
 

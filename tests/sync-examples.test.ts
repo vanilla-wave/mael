@@ -124,6 +124,47 @@ for (const { label, plan } of orders) {
   });
 }
 
+// The guide as each earlier version shipped it, written out here rather than taken from `earlier`, so
+// that a version missing there fails.
+const SHIPPED_BEFORE: Record<string, string[]> = {
+  '1.0': [
+    'Эти примеры можно менять и удалять. Новая заметка появляется в конце списка.',
+    'Дерево заметок',
+    'Откройте меню страницы, чтобы добавить вложенную заметку или перенести всю ветку. Звёздочка добавляет страницу в избранное.',
+    'Редактор',
+    'В пустой строке наберите /, чтобы выбрать заголовок, список, задачу или цитату.',
+    'Поиск',
+    'Нажмите Ctrl + K или ⌘ + K на Mac. Поиск учитывает и названия, и текст.',
+    'Где мои данные?',
+    'Заметки хранятся в этом приложении или браузере на этом устройстве. Удаление приложения или очистка данных сайта может стереть их. Синхронизации между устройствами пока нет.',
+  ],
+};
+SHIPPED_BEFORE['1.1 to 1.3.2'] = [
+  ...SHIPPED_BEFORE['1.0'],
+  'Для резервной копии нажмите «Архив заметок» внизу боковой панели и выберите «Сохранить архив». При восстановлении записи добавляются как копии.',
+];
+
+for (const [version, lines] of Object.entries(SHIPPED_BEFORE)) {
+  test(`the guide as ${version} shipped it is untouched and takes the current text, joining first or last`, async () => {
+    for (const oldFirst of [true, false]) {
+      const provider = memoryProvider({ pageSize: 50 });
+      const blocks = lines.map((line, i) => ({ id: 'guide-' + i, type: [1, 3, 5, 7].includes(i) ? 'h2' as const : 'text' as const, text: line }));
+      const made = async (name: string, shipped: boolean, at: number) => {
+        const d = await install(provider, name, 'new', at);
+        if (shipped) await edit(d, (s) => s.update('guide', { blocks }));
+        return d;
+      };
+      const [first, second] = oldFirst ? [await made('old', true, 1), await made('new', false, 2)] : [await made('new', false, 1), await made('old', true, 2)];
+      await first.engine.connect();
+      await second.engine.connect();
+      const notes = await settle(provider, [first, second]);
+      assert.deepEqual(copies(notes), [], version);
+      assert.deepEqual(text(notes.guide), text(NEW), version);
+      assert.ok(!(await cloudText(provider)).includes(OLD_LINE), version + ': the earlier text never travels');
+    }
+  });
+}
+
 test('edits on a connected device win over an old install that joins between them, with no copy', async () => {
   const provider = memoryProvider({ pageSize: 50 });
   const a = await install(provider, 'a', 'new', 1);
@@ -154,7 +195,7 @@ test('an old install that moved, starred or trashed the example page keeps that 
   }
 });
 
-test('an example page an old install purged stays purged, and one renamed there keeps its old body', async () => {
+test('an example page an old install purged stays purged, and one renamed there keeps the rename', async () => {
   const provider = memoryProvider({ pageSize: 50 });
   const fresh = await install(provider, 'new', 'new', 1);
   await fresh.engine.connect();
@@ -173,7 +214,22 @@ test('an example page an old install purged stays purged, and one renamed there 
   await renamed.engine.connect();
   notes = await settle(provider2, [other, renamed]);
   assert.deepEqual(copies(notes), []);
-  assert.deepEqual(text(notes.guide), { title: 'Справка', blocks: OLD.blocks }, 'an edited page keeps its whole text');
+  assert.deepEqual(text(notes.guide), { title: 'Справка', blocks: NEW.blocks }, 'the rename stays, the untouched body takes the current text');
+});
+
+test('a rename on an old install and a body edit on a new one both stay, with no copy', async () => {
+  const provider = memoryProvider({ pageSize: 50 });
+  const fresh = await install(provider, 'new', 'new', 1);
+  const body = NEW.blocks.map((b, i) => (i === 0 ? { ...b, text: 'Моя правка' } : b));
+  await edit(fresh, (s) => s.update('guide', { blocks: body }));
+  await fresh.engine.connect();
+  const old = await install(provider, 'old', 'old', 2);
+  await edit(old, (s) => s.update('guide', { title: 'Справка' }));
+  await old.engine.connect();
+  const notes = await settle(provider, [fresh, old]);
+  assert.deepEqual(copies(notes), []);
+  assert.deepEqual(text(notes.guide), { title: 'Справка', blocks: body });
+  assert.ok(!(await cloudText(provider)).includes(OLD_LINE), 'the earlier text never travels');
 });
 
 test('example pages restored from an archive are ordinary pages and keep the text they had', async () => {

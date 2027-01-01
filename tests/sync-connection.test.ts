@@ -649,6 +649,35 @@ test('disconnect and cancel stop a connection that is being made at once; cancel
   assert.equal(p.storage.getItem('mael:sync-account'), null);
 });
 
+test('a disconnect meant for one account removes nothing once another tab bound another, also while this tab joins', async () => {
+  // This tab's join to Alice hangs on its listing; meanwhile another tab connects Bob.
+  accounts();
+  const p = profile();
+  const a = await p.tab();
+  a.answer(alice);
+  const offer = await a.sync.preview();
+  alice.stall((r) => r.path === '/drive/v3/files');
+  const connecting = offer.connect();
+  connecting.catch(() => {});
+  await pause(100);
+  const b = await p.tab();
+  await connect(b, bob);
+  assert.equal(await boundTo(b), BOB.permissionId);
+  assert.equal(await outcome(a.sync.disconnect(ALICE.permissionId)), 'AlreadyConnected');
+  assert.equal(await boundTo(b), BOB.permissionId, 'Bob stays');
+  assert.notEqual(await outcome(connecting), 'pending', 'this tab\'s attempt ended');
+  await until('a shows Bob', () => a.sync.view().account?.email === BOB.emailAddress && state(a) !== 'off');
+  assert.notEqual(state(b), 'off');
+
+  // Connected, not joining: the same.
+  assert.equal(await outcome(b.sync.disconnect(ALICE.permissionId)), 'AlreadyConnected');
+  assert.equal(await boundTo(b), BOB.permissionId);
+  // Meant for the account bound, or for none: it disconnects.
+  assert.equal(await outcome(a.sync.disconnect(BOB.permissionId)), 'resolved');
+  assert.equal(await bound(a), false);
+  await until('b off', () => state(b) === 'off');
+});
+
 test('a request that never answers ends, and sync, signing in again and another tab\'s disconnect come through', async () => {
   accounts();
   const p = profile();

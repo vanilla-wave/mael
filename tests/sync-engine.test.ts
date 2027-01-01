@@ -712,6 +712,21 @@ test('another account is left alone, and answers after a disconnect are ignored'
   assert.ok(!(await c.files()).some((f) => f.text.includes('Перед отключением')));
 });
 
+test('a disconnect meant for another account than the one bound removes nothing; meant for it, everything', async () => {
+  const c = cloud();
+  const a = await device(c);
+  await a.engine.connect();
+  await a.engine.sync();
+  const records = a.backend.data.records.size;
+  // Another engine of this notebook, as a tab that joined another account and lost: storage shows google:1.
+  const other = engineFor(a.backend, c.provider, { account: 'google:2' });
+  assert.equal(await other.disconnect('google:2'), false);
+  assert.equal(await a.engine.disconnect('google:2'), false);
+  assert.equal(a.backend.data.records.size, records, 'the binding stays');
+  assert.equal(await a.engine.disconnect('google:1'), true);
+  assert.equal(a.backend.data.records.size, 0);
+});
+
 test('a new device starts from the newest snapshot plus the packets it does not cover', async () => {
   const c = cloud();
   const a = await device(c, { snapshotEvery: 4 });
@@ -5363,6 +5378,35 @@ test('a preview counts what it can read: one snapshot that times out does not re
   c.provider.read = (id, signal) => (id === s.id ? Promise.reject(new CloudError('offline', 'Timeout')) : read(id, signal));
   const d = await device(c, {}, {});
   assert.deepEqual(await d.engine.preview(), { here: 0, cloud: 2, partial: true });
+});
+
+test('a preview whose listing lacks a packet another one waits for says the count is incomplete', async () => {
+  const c = cloud();
+  const x = Replica.create('X');
+  const first = await putPacket(c, made(x, 'x1'));
+  await putPacket(c, made(x, 'x2'));
+  // A listing may lag: the first packet is not shown yet, and the second waits for it.
+  const changes = c.provider.changes;
+  c.provider.changes = async (cursor, signal) => {
+    const got = await changes(cursor, signal);
+    return { ...got, files: got.files.filter((f) => f.id !== first.id) };
+  };
+  const d = await device(c, {}, {});
+  assert.deepEqual(await d.engine.preview(), { here: 0, cloud: 0, partial: true });
+});
+
+test('a preview says the count is incomplete when a snapshot does not read or the listing saw removals', async () => {
+  // Only a snapshot, and it does not read: its pages are nowhere else to count.
+  const c = cloud();
+  await c.inner.create('s.5.X.json', bytes('{"not":"a snapshot"}'));
+  assert.deepEqual(await (await device(c, {}, {})).engine.preview(), { here: 0, cloud: 0, partial: true });
+
+  // Every full listing reports a removal: it may have missed files.
+  const c2 = cloud();
+  await putPacket(c2, made(Replica.create('X'), 'x1'));
+  const changes = c2.provider.changes;
+  c2.provider.changes = async (cursor, signal) => ({ ...(await changes(cursor, signal)), ...(cursor === null ? { removed: ['gone-file'] } : {}) });
+  assert.deepEqual(await (await device(c2, {}, {})).engine.preview(), { here: 0, cloud: 1, partial: true });
 });
 
 // ---- Round 6b of review, Opus: a bad line for a while on a device that joins, then a good one ----

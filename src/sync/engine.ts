@@ -48,7 +48,7 @@ export type SyncStatus = {
   unsent: number;
 };
 
-/** Pages not in the trash, here and in the cloud, before connecting; `partial`: a file could not be read, so the cloud may hold more. */
+/** Pages not in the trash, here and in the cloud, before connecting; `partial`: not everything listed could be taken in, so the cloud count may be off either way. */
 export type SyncPreview = { here: number; cloud: number; partial?: true };
 
 type Timer = unknown;
@@ -297,7 +297,8 @@ const stops = (e: unknown) => e instanceof CloudError && (e.kind === 'auth' || e
  * What failed for the line: the first error, whether it stops the exchange (access, the cloud's pace), whether
  * the line is down (two files in a row offline: the reader stops; a gap search counts afresh).
  */
-type Fail = { error?: unknown; stop?: boolean; at?: string; down?: boolean; offline?: number };
+/** `unread`: a snapshot newer than the one taken in did not read. */
+type Fail = { error?: unknown; stop?: boolean; at?: string; down?: boolean; offline?: number; unread?: boolean };
 /**
  * What a housekeeping snapshot holds that neither a listed packet nor a read recovery snapshot does: whoever
  * takes it in owes it, as it never saw those packets go.
@@ -507,8 +508,12 @@ export class SyncEngine {
       return {
         here: read.notes.filter(([, raw]) => live(parseRaw(raw))).length,
         cloud: Object.values(replica.materialize()).filter(live).length,
-        // A packet read stays listed until stored; any other entry left was not read.
-        ...(cloud.error || Object.entries(cloud.files).some(([n, f]) => f.failed || f.late || !PACKET.test(n)) ? { partial: true as const } : {}),
+        // Complete only when everything listed was taken in. A packet read stays listed until stored; any
+        // other entry left was not read. A packet that waits for one not listed yet counts for nothing. A
+        // snapshot that does not read may hold packets nobody lists any more, and a listing that saw
+        // removals may have missed files.
+        ...(cloud.error || cloud.racy || cloud.unread || replica.waiting().length
+          || Object.entries(cloud.files).some(([n, f]) => f.failed || f.late || !PACKET.test(n)) ? { partial: true as const } : {}),
       };
     });
     if (!counted) throw abortError();
@@ -540,16 +545,25 @@ export class SyncEngine {
    * the notebook is still connected and this engine stays stopped, still in the lock, until start() or
    * stop(): the caller decides whether it syncs on, shows the error and offers to try again; a caller
    * that does not start it again calls stop(), or no other tab exchanges.
+   * `only`: the account the disconnect is meant for. When storage shows the notebook bound to another
+   * one, nothing is removed, in the same guarded write, and it resolves false; stopped as after a
+   * disconnect. Without it, whatever binding there is goes.
    */
-  async disconnect(): Promise<void> {
+  async disconnect(only?: string): Promise<boolean> {
     this.on = false;
     this.abort();
     // A scheduled exchange goes; the lock stays until the records are gone.
     this.clear();
+    let removed = true;
     await this.jobs.add(async () => {
       for (let attempt = 1; ; attempt++) {
         const read = await this.load();
         if (!read.records.length) break;
+        const bound = boundAccount(read);
+        if (only !== undefined && bound !== null && bound !== only) {
+          removed = false;
+          break;
+        }
         try {
           await this.write({
             revision: read.revision, syncRevision: read.syncRevision, nextRevision: newId(),
@@ -567,6 +581,7 @@ export class SyncEngine {
       void this.look();
       throw e;
     });
+    return removed;
   }
 
 
@@ -1135,6 +1150,7 @@ export class SyncEngine {
       // Copies of one name count once toward the line being down.
       const read = await this.trySnapshot(f.id, signal, fail, failed.some((g) => g.name === f.name));
       if (read === null) failed.push(f);
+      if (read === 'broken') fail.unread = true;
       if (fail.stop || fail.down) break;
       // One copy read: the others of its name are not needed.
       if (isSnapshot(read)) return failed.splice(0, failed.length, ...failed.filter((g) => g.name !== f.name)), read;
@@ -1521,7 +1537,7 @@ export class SyncEngine {
     const owed = lone(snapshot?.clock ?? {}, paid(got.recs), (name) => listed.has(name));
     return {
       snapshot, takes: got.takes, recs: got.recs, owed, packets: [...got.packets.values()], cursor: feed.cursor, files,
-      error: fail.error, down: !!fail.down, total: most, racy: feed.removed.length > 0,
+      error: fail.error, down: !!fail.down, total: most, racy: feed.removed.length > 0, unread: !!fail.unread,
     };
   }
 

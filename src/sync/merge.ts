@@ -316,8 +316,8 @@ export class Replica {
    * Packages local changes: id → the note as stored now, or null when it was deleted permanently.
    * `seed` holds the example pages every fresh install starts with: a page from it starts from that
    * note as a root, and a change to it is measured against it. `earlier` holds texts those pages had
-   * in earlier versions: a page that shows one, title and body alike, is as untouched as one that shows
-   * the seed's text, and takes the seed's text; only its other fields are a change. Returns the packet
+   * in earlier versions: a title or a body that shows one is as untouched as one that shows the seed's,
+   * and takes the seed's; only the rest is a change. Returns the packet
    * to upload (null when nothing changed), what to store, and the ids of notes that are not valid
    * pages: those are left out, and storage keeps them as they are.
    */
@@ -356,9 +356,13 @@ export class Replica {
         if (shown.deletedAt !== null) for (const g of TEXT) if (!fields.includes(g)) fields.push(g);
         add(id, { id, base: this.pageClock(id), fields: fields.sort(), note });
       } else {
-        const shipped = fromSeed && (earlier && Object.hasOwn(earlier, id) ? earlier[id] : [])
-          .some((t) => same(t.title, note.title) && same(t.blocks, note.blocks));
-        const made = shipped ? { ...note, title: fromSeed.title, blocks: fromSeed.blocks } : note;
+        // Title and body are groups of their own: each that shows a text shipped before takes the seed's.
+        const before = fromSeed && earlier && Object.hasOwn(earlier, id) ? earlier[id] : [];
+        const made = !fromSeed ? note : {
+          ...note,
+          ...(before.some((t) => same(t.title, note.title)) ? { title: fromSeed.title } : {}),
+          ...(before.some((t) => same(t.blocks, note.blocks)) ? { blocks: fromSeed.blocks } : {}),
+        };
         const fields = changedKeys(made, fromSeed ?? ({} as Note), ['id', 'updatedAt']);
         add(id, ...root, ...(fields.length || !fromSeed ? [{ id, base: known ? this.pageClock(id) : {}, fields, note: made }] : []));
       }
