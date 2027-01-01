@@ -166,7 +166,7 @@ export const notesChange = (commit: SyncCommit): NotesChange => ({
   revision: commit.revision,
   nextRevision: commit.nextRevision,
   put: (commit.put ?? []).map(([id]) => id),
-  remove: commit.remove ?? [],
+  remove: [...(commit.remove ?? [])],
 });
 
 const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');

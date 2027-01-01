@@ -885,6 +885,25 @@ test('a journal rewritten under the same revision after it was replayed is repla
   assert.ok(Object.values(second.notes).some((n) => n.title === 'Черновик А, потом Б'), 'the newer draft is kept');
 });
 
+test('a journal rewritten under the same key after it was replayed is taken in at the next sync commit', async (t) => {
+  const localStorage = journalStorage(t);
+  const make = () => indexedDbBackend('legacy-journal-take-in', indexedDB);
+  await (await openStoreWith(seed(), { ...make(), watch: undefined }, options)).flush();
+  const { revision } = await make().load();
+  const legacy = 'legacy-journal-take-in:pending:v1tab';
+  const batch = (title: string): WriteBatch => ({
+    revision, nextRevision: 'J', put: [['a', json(page('a', null, 0, title))]], remove: [], previous: [['a', json(seed().notes.a)]],
+  });
+  localStorage.setItem(legacy, JSON.stringify([batch('Черновик А')]));
+  const backend = make();
+  const store = await openStoreWith(seed(), backend, options);
+  assert.equal(localStorage.getItem(legacy), null);
+  localStorage.setItem(legacy, JSON.stringify([batch('Черновик Б')]));
+  await commit(backend, { put: [['b', json(page('b', null, 1, 'Из облака'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Из облака');
+  assert.ok(Object.values(store.getSnapshot().notes).some((n) => n.title === 'Черновик Б'), 'the newer draft is shown');
+});
+
 test('a journal skipped while another tab held its lock is replayed once the lock is free', async (t) => {
   const localStorage = journalStorage(t);
   const make = () => indexedDbBackend('held-journal', indexedDB, IDBKeyRange);

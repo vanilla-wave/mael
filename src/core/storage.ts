@@ -215,8 +215,6 @@ export function indexedDbBackend(
     } catch {
       return data;
     }
-    // A journal whose lock is held is heard of when it is freed (awaitLock); one replayed is gone.
-    seen = new Set(keys);
     let failed = false;
     const unreadableJournals: Array<[string, string]> = [];
     const storage = journal;
@@ -272,6 +270,9 @@ export function indexedDbBackend(
         failed = true;
       }
     }
+    // A journal whose lock is held is heard of when it is freed (awaitLock). One replayed is gone, and its key
+    // may come back with newer edits of a tab that holds no lock.
+    seen = new Set(keys.filter((id) => storage.getItem(id) !== null));
     return { ...data, recoveryFailed: failed, unreadableJournals };
   }
 
