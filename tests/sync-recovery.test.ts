@@ -98,7 +98,7 @@ async function run(seed: number, steps: number) {
   };
   const engineFor = (backend: ReturnType<typeof memoryBackend>, quiet: number) => new SyncEngine({
     backend, provider, account: 'google:1', locks: null, random: rnd, editDelay: 3000, interval: INTERVAL,
-    snapshotEvery: SNAP, quiet, now: () => clock.now, setTimer: () => ({}), clearTimer: () => {},
+    snapshotEvery: SNAP, quiet, now: () => clock.now, setTimer: () => ({}), clearTimer: () => {}, pause: tick,
   });
   const device = async (id: string | null): Promise<Device> => {
     const backend = memoryBackend();

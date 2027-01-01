@@ -86,6 +86,8 @@ export type SyncOptions = {
   random?: () => number;
   setTimer?: (run: () => void, ms: number) => Timer;
   clearTimer?: (timer: Timer) => void;
+  /** The pause after each slice of work that grows with the notebook, to let the app run. Default: a timer of 0 ms. */
+  pause?: () => Promise<void>;
 };
 
 /** A file still to read: its copies; what reading gave (a mark for the next full listing); when it last timed out (read last, the longest ago first); when a recovery snapshot was first listed. */
@@ -201,7 +203,6 @@ const ATTEMPTS = 8;
 /** Work that grows with the notebook goes in slices of this many ms, with a pause after each. */
 const SLICE = 8;
 const clock = () => globalThis.performance?.now() ?? Date.now();
-const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 /** A page nobody sees: browsers hold its timers back to once a second or a minute, and nobody waits for it. */
 const hidden = () => (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
 const MAX_BACKOFF = 10 * 60_000;
@@ -425,6 +426,7 @@ export class SyncEngine {
   private readonly random: () => number;
   private readonly setTimer: (run: () => void, ms: number) => Timer;
   private readonly clearTimer: (timer: Timer) => void;
+  private readonly pause: () => Promise<void>;
 
   private current: SyncStatus = { state: 'off', synced: null, unsent: 0 };
   private readonly listeners = new Set<() => void>();
@@ -495,6 +497,7 @@ export class SyncEngine {
     this.random = options.random ?? Math.random;
     this.setTimer = options.setTimer ?? ((run, ms) => setTimeout(run, ms));
     this.clearTimer = options.clearTimer ?? ((t) => clearTimeout(t as ReturnType<typeof setTimeout>));
+    this.pause = options.pause ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
   }
 
   status(): SyncStatus {
@@ -1100,7 +1103,7 @@ export class SyncEngine {
       const step = steps.next();
       if (step.done) return step.value;
       if (clock() < until || hidden()) continue;
-      await pause();
+      await this.pause();
       this.alive(signal);
       until = clock() + SLICE;
     }

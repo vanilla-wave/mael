@@ -339,6 +339,37 @@ test('storage returns exactly the records a query names, on every backend', asyn
   }
 });
 
+test('a rebuild pauses between slices in a page that is seen, and not in a hidden one', async () => {
+  const g = globalThis as { performance?: unknown; document?: unknown };
+  const real = Object.getOwnPropertyDescriptor(globalThis, 'performance')!;
+  const cloud = memoryProvider({ pageSize: 100 });
+  const a = await device(kits.memory, 'hidden', cloud, notebook(30));
+  await a.engine.connect();
+  a.engine.stop();
+  const pauses: Record<string, number> = {};
+  try {
+    // Every look at the clock is 20 ms on: each step is a slice of its own.
+    let t = 0;
+    Object.defineProperty(globalThis, 'performance', { value: { now: () => (t += 20) }, configurable: true, writable: true });
+    for (const visibilityState of ['visible', 'hidden']) {
+      g.document = { visibilityState };
+      pauses[visibilityState] = 0;
+      const engine = new SyncEngine({
+        backend: a.backend, provider: cloud, account: 'google:1', locks: null, quiet: 0, random: () => 0.5,
+        setTimer: () => ({}), clearTimer: () => {}, pause: async () => void pauses[visibilityState]++,
+      });
+      engine.start();
+      await engine.sync();
+      engine.stop();
+    }
+  } finally {
+    Object.defineProperty(globalThis, 'performance', real);
+    delete g.document;
+  }
+  assert.ok(pauses.visible >= 30, JSON.stringify(pauses));
+  assert.equal(pauses.hidden, 0);
+});
+
 test('building the replica a step at a time gives what building it at once does', () => {
   const a = Replica.create('deva');
   const first = a.commit(notebook(60)).packet!;

@@ -112,6 +112,8 @@ function engineFor(backend: SyncBackend, provider: CloudProvider, extra: Partial
       return t;
     },
     clearTimer: (t) => void live.delete(t as object),
+    // No real clock: a pause between slices is a turn that spin() takes.
+    pause: tick,
     ...extra,
   });
 }
