@@ -566,7 +566,7 @@ for (const [name, make] of platforms) {
     await platform.signIn.signIn();
     assert.equal((await platform.signIn.account())?.id, BOB.permissionId);
     await edit(a, 'weekly', `Не для Боба с ${name}`);
-    await until('the edit was due', () => state(a) !== 'working', 2000).catch(() => {});
+    await until('the edit asks for a sign-in', () => state(a) === 'signin', 2000);
     await pause(200);
     assert.equal(exchanges(bob), 0);
     assert.equal(state(a), 'signin');
@@ -1143,9 +1143,9 @@ test('a cancel whose read of the binding fails afterwards leaves no account once
   tab.backend.readSync = (ids, query) => (failures-- > 0 ? Promise.reject(new Error('storage')) : readSync(ids, query));
   await offer.cancel();
   await assert.rejects(connecting);
-  await until('settled once storage answers', () => p.storage.getItem('mael:google-account') === null, 4000);
+  // Signed out and off are two steps that run side by side: both are waited for.
+  await until('signed out and off once storage answers', () => p.storage.getItem('mael:google-account') === null && state(tab) === 'off', 4000);
   assert.equal(await bound(tab), false);
-  assert.equal(state(tab), 'off');
 });
 
 // ---- Random sequences ----
@@ -1241,14 +1241,19 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
   /** A tab reloaded (on the web always, as it settles nothing at launch): the next operation's end settles what it left. */
   let left = false;
   let reloads = 0;
-  async function rule(when: string) {
-    if (pending.size || offers.size || left) return;
+  async function violations(): Promise<string[]> {
+    if (pending.size || offers.size || left) return [];
     const binding = await boundTo(tabs[0]).catch(() => undefined);
-    if (binding === undefined) return;
+    if (binding === undefined) return [];
+    const out: string[] = [];
     for (let t = 0; t < count; t++) {
       const signed = (await accountOf(t))?.id ?? null;
-      if (signed !== null && signed !== binding) found.push(`${when}: tab ${t} signed in to ${signed}, binding ${binding}`);
+      if (signed !== null && signed !== binding) out.push(`tab ${t} signed in to ${signed}, binding ${binding}`);
     }
+    return out;
+  }
+  async function rule(when: string) {
+    for (const violation of await violations()) found.push(`${when}: ${violation}`);
   }
 
   const steps = 4 + Math.floor(r() * 8);
@@ -1319,8 +1324,8 @@ async function sequence(seed: number, count: number, rate: number, real: typeof 
     say(0, 'close');
     await tabs[0].sync.preview().catch(() => {});
   }
-  await pause(200);
-  await rule('at the end');
+  // What wake() settles runs on its own: the rule has to hold once it is done, within 2 s; if not, what breaks it is recorded.
+  await until('the sign-ins follow the binding at the end', async () => !(await violations()).length, 2000).catch(() => rule('at the end'));
 
   // One tab alone, as after closing the others.
   const t = Math.floor(r() * count);
@@ -1626,7 +1631,10 @@ test('sync now ends a read that hangs and resolves once the exchange after it is
   await pause(60);
   hang = false;
   await tab.sync.sync();
-  assert.equal(title(tab, 'weekly'), 'Наконец');
+  // sync() resolves once the exchange is in storage; the store reads it from there on its own.
+  const stored = (await tab.backend.readSync(['weekly'])).notes.find(([id]) => id === 'weekly')?.[1];
+  assert.equal((typeof stored === 'string' ? JSON.parse(stored) : stored as { title?: string })?.title, 'Наконец');
+  await until('the store shows it', () => title(tab, 'weekly') === 'Наконец');
 });
 
 test('a read of storage that fails after a disconnect during the first exchange keeps the lock', async () => {
