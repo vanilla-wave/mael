@@ -187,20 +187,21 @@ export function indexedDbBackend(
   /** Journals of other tabs the last full read could not read, with what they held then. */
   let unreadable = new Map<string, string>();
   /**
-   * A journal of another tab that only a full read takes in: one left by a tab closed since, or rewritten
-   * after a replay. Not one whose lock this tab awaits (it hears when it is freed), nor an unreadable one
-   * that has not changed. Without locks a journal is replayed on every full read, as its tab may have closed.
+   * Whether journals of other tabs differ from what the last full read found, so that only another full read
+   * shows them right: an unreadable one gone, emptied or changed (else its warning would stay), or one that
+   * is neither unreadable nor awaited, such as one left by a tab closed since or rewritten after a replay. A
+   * journal whose lock this tab awaits is heard of when the lock is freed. Without locks a journal is
+   * replayed on every full read, as its tab may have closed any time.
    */
   function unseenJournal(): boolean {
     if (!journal) return false;
     const storage = journal;
     try {
-      return Object.keys(storage).some((id) => {
-        if (!id.startsWith(prefix) || id === key || (locks && awaited.has(id))) return false;
+      for (const [id, raw] of unreadable) if (storage.getItem(id) !== raw) return true;
+      return Object.keys(storage).some((id) =>
+        id.startsWith(prefix) && id !== key && !unreadable.has(id) && !(locks && awaited.has(id)) &&
         // An empty one holds nothing to replay, as in recover().
-        const raw = storage.getItem(id);
-        return !!raw && unreadable.get(id) !== raw;
-      });
+        !!storage.getItem(id));
     } catch {
       return false;
     }
@@ -279,7 +280,8 @@ export function indexedDbBackend(
         failed = true;
       }
     }
-    unreadable = new Map(unreadableJournals);
+    // A read that failed leaves what this tab remembers as it was: the next commit finds the same difference.
+    if (!failed) unreadable = new Map(unreadableJournals);
     return { ...data, recoveryFailed: failed, unreadableJournals };
   }
 

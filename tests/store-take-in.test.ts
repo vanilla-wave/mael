@@ -407,38 +407,48 @@ test('a read of every note that had to wait never runs beside a save: typing dur
 
 test('a save started right after a sync commit lets the commit be taken in first', async () => {
   const inner = memoryBackend();
-  const { backend, reads } = counted(inner);
-  const store = await openStoreWith(notebook(6), backend, options);
+  const log: string[] = [];
+  const store = await openStoreWith(notebook(6), {
+    ...inner,
+    load: () => (log.push('all'), inner.load()),
+    loadNotes: (ids) => (log.push('some'), inner.loadNotes(ids)),
+    write: (batch) => (log.push('write'), inner.write(batch)),
+  }, options);
   await store.flush();
-  reads.all = 0;
-  reads.some = [];
   store.update('n3', { title: 'Набрано' });
-  await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Из облака'))]] });
+  log.length = 0;
+  const { revision, syncRevision } = await inner.readSync();
+  // The store hears of the commit inside commitSync; the save starts a turn later.
+  void inner.commitSync({ revision, syncRevision, nextRevision: 'sync', put: [['n1', json(page('n1', null, 1, 'Из облака'))]] });
+  await null;
   await store.flush();
   await settle();
-  assert.equal(reads.all, 0);
-  assert.deepEqual(reads.some, [['n1']]);
+  assert.deepEqual(log, ['some', 'write']);
+  assert.equal(store.getSnapshot().notes.n1.title, 'Из облака');
   assert.equal(JSON.parse(inner.data.notes.get('n3') as string).title, 'Набрано');
 });
 
-test('a local move that a sync move turns into a loop is dropped, and the tree index follows', async () => {
-  const inner = memoryBackend();
-  const store = await openStoreWith(notebook(6), inner, options);
-  await store.flush();
-  // Here n1 goes under n2, unsaved; the cloud puts n2 under n1.
-  store.move('n1', 'n2');
-  const before = store.getSnapshot();
-  assert.ok(children(before, 'n2').some((n) => n.id === 'n1'), 'the tree is indexed before the commit');
-  await commit(inner, { put: [['n2', json({ ...before.notes.n2, parentId: 'n1', updatedAt: 9 })]] });
+test('typing in a live page of a stored loop with a trashed one keeps the tree index to the notes', async () => {
+  const loop = (id: string, parentId: string, deletedAt: number | null) => ({ ...page(id, parentId, 0), deletedAt });
+  const inner = memoryBackend({
+    initialized: true,
+    notes: [loop('t', 'b', 5), loop('b', 't', null), page('x', null, 1)].map((n) => [n.id, json(n)] as [string, string]),
+  });
+  const store = await openStoreWith({ notes: {}, selectedId: null, expanded: [] }, inner, options);
+  store.update('b', { title: 'Набрано' });
+  await commit(inner, { put: [['x', json(page('x', null, 1, 'Из облака'))]] });
   await settle();
   const after = store.getSnapshot();
-  assert.equal(after.notes.n2.parentId, 'n1');
-  assert.equal(after.notes.n1.parentId, null, 'the local move is dropped');
-  const fresh = { ...after, notes: { ...after.notes } };
-  for (const id of [null, ...Object.keys(after.notes)]) {
-    assert.deepEqual(children(after, id).map((n) => n.id), children(fresh, id).map((n) => n.id), `children of ${id}`);
-  }
-  for (const id of Object.keys(after.notes)) assert.equal(parentOf(after, id), parentOf(fresh, id), `parent of ${id}`);
+  assert.equal(after.notes.x.title, 'Из облака');
+  assert.deepEqual(tree(after), tree({ ...after, notes: { ...after.notes } }));
+});
+
+test('a loop of parents breaks at the same link whatever the order of the records', () => {
+  const notes: Record<string, Note> = {};
+  for (const [id, parentId] of [['a', 'c'], ['b', 'a'], ['c', 'b'], ['d', 'b'], ['e', null]] as const) notes[id] = page(id, parentId, 0);
+  const orders = [Object.keys(notes), Object.keys(notes).reverse(), ['c', 'e', 'a', 'd', 'b']];
+  const trees = orders.map((order) => tree({ notes: Object.fromEntries(order.map((id) => [id, notes[id]])), selectedId: null, expanded: [] }));
+  for (const other of trees.slice(1)) assert.deepEqual(other, trees[0]);
 });
 
 test('other tabs take in only what a commit changed; a message of an older version reloads every note', async () => {
@@ -500,6 +510,8 @@ type Side = {
   duringWrite: (() => void) | null;
   /** Called as any write starts. */
   onWrite: (() => void) | null;
+  /** While set, a write is stored at once but finishes only once this resolves: a save that still runs. */
+  hold: Promise<void> | null;
   journal: WriteBatch[];
   reads: { all: number; some: number };
 };
@@ -544,7 +556,7 @@ function view(side: Side) {
 
 async function side(seed: Snapshot, full: boolean, now: () => number): Promise<Side> {
   const inner = memoryBackend();
-  const s = { inner, failNext: false, readsFail: false, duringWrite: null, onWrite: null, journal: [] as WriteBatch[], reads: { all: 0, some: 0 } } as Side;
+  const s = { inner, failNext: false, readsFail: false, duringWrite: null, onWrite: null, hold: null, journal: [] as WriteBatch[], reads: { all: 0, some: 0 } } as Side;
   const failed = () => Promise.reject(new Error('Read failed'));
   const backend: SyncBackend = {
     ...inner,
@@ -556,9 +568,9 @@ async function side(seed: Snapshot, full: boolean, now: () => number): Promise<S
       const during = s.duringWrite;
       s.duringWrite = null;
       during?.();
-      if (!s.failNext) return inner.write(batch);
-      s.failNext = false;
-      return Promise.reject(new Error('Disk full'));
+      const hold = s.hold;
+      const written = s.failNext ? ((s.failNext = false), Promise.reject(new Error('Disk full'))) : inner.write(batch);
+      return hold ? written.finally(() => hold) : written;
     },
     checkpoint: (batches) => ((s.journal = batches), true),
     // What a tab of an older version hears: that something changed, not what.
@@ -674,9 +686,12 @@ test('random sequences: after every step the store shows what a reload of every 
             });
           };
           // The commit comes once the save has begun writing, at the same point in both stores: a save that
-          // landed between the commit's read and its write in one store only would make the two differ.
+          // landed between the commit's read and its write in one store only would make the two differ. The
+          // save is held from finishing until the commits are made, so they land while it runs.
           let saving: Promise<void> | null = null;
+          let finish = () => {};
           if (whileSaving) {
+            s.hold = new Promise<void>((resolve) => (finish = resolve));
             const begun = new Promise<void>((resolve) => (s.onWrite = resolve));
             saving = s.store.flush();
             await Promise.race([begun, saving]);
@@ -684,6 +699,8 @@ test('random sequences: after every step the store shows what a reload of every 
           }
           await commitOn(change, 0).catch(() => {});
           if (twice) await commitOn(twice, 1).catch(() => {});
+          s.hold = null;
+          finish();
           // Retry pressed while the store reads or saves.
           if (retry) s.store.retry();
           await saving;

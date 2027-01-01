@@ -65,9 +65,10 @@ function build(notes: Notes, moved?: Set<string>): Index {
     if (cycleAt !== null) {
       cyclic = true;
       // A previously valid move can close a cycle after another tab reparents a
-      // different branch. Drop the local move in preference to a saved edge.
-      const local = moved && path.slice(path.indexOf(cycleAt)).find((id) => moved.has(id));
-      parent.set(local ?? cycleAt, null);
+      // different branch. Drop the local move in preference to a saved edge. Which link goes does not
+      // depend on the order of the records, which a reload and a take-in keep differently.
+      const loop = path.slice(path.indexOf(cycleAt)).sort();
+      parent.set(loop.find((id) => moved?.has(id)) ?? loop[0], null);
     }
   }
   const kids = new Map<string | null, string[]>();
