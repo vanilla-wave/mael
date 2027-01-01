@@ -304,11 +304,12 @@ function lone(clock: Clock, given: Clock, listed: (name: string) => boolean): Cl
 }
 
 /** A failed read stops only that file, kept for the status; access and the cloud's pace stop the exchange. */
-function onlyThisFile(e: unknown, fail: Fail): null {
+function onlyThisFile(e: unknown, fail: Fail, cut = false): null {
   if (!ofConnection(e)) throw e;
   if (stops(e)) [fail.error, fail.stop] = [e, true];
   else fail.error ??= e;
-  if (e instanceof CloudError && e.kind === 'offline' && (fail.offline = (fail.offline ?? 0) + 1) >= 2) fail.down = true;
+  // A read that wake() or sync() cut short says nothing about the line.
+  if (!cut && e instanceof CloudError && e.kind === 'offline' && (fail.offline = (fail.offline ?? 0) + 1) >= 2) fail.down = true;
   return null;
 }
 
@@ -390,7 +391,9 @@ export class SyncEngine {
   /** A full exchange not stored yet: the time is stored at most once an hour. */
   private full: number | null = null;
   private snapshotAt = 0; // No snapshot before this: one failed.
-  private recoveryAt = 0; // No recovery snapshot before this: writing one failed other than for the line.
+  private recoveryAt = 0;
+  /** Calls of wake() and sync(): one during a read may have cut it short (see connection.ts). */
+  private pokes = 0; // No recovery snapshot before this: writing one failed other than for the line.
 
   /** One job at a time; at most one exchange and one look wait, asking again joins the waiting one. */
   private readonly jobs = new Jobs(() => this.next());
@@ -469,12 +472,14 @@ export class SyncEngine {
 
   /** The app came back to the foreground, or the network came back: a wait for the network ends. */
   wake(): void {
+    this.pokes++;
     if (this.error === 'offline') this.backoffAt = 0;
     this.kick(0);
   }
 
   /** Exchanges now, also after signing in again or during a backoff. Resolves when that exchange is over. */
   async sync(): Promise<void> {
+    this.pokes++;
     if (this.halt === 'auth') this.halt = null;
     this.backoffAt = 0;
     if (!this.on) return;
@@ -1051,13 +1056,14 @@ export class SyncEngine {
       let later = false;
       for (const id of entry.ids) {
         let text: string | null;
+        const pokes = this.pokes;
         try {
           text = await this.read(id, signal);
         } catch (e) {
           if (e instanceof UpdateNeeded || signal.aborted) throw e;
           // For the line: tried again later, unmarked. The next copy may read.
           if (ofConnection(e)) {
-            onlyThisFile(e, fail);
+            onlyThisFile(e, fail, pokes !== this.pokes);
             later = true;
             if (fail.stop || fail.down) break;
             continue;
@@ -1095,7 +1101,8 @@ export class SyncEngine {
 
   /** A snapshot read under the rule of `onlyThisFile`; an answer means the line is there. */
   private trySnapshot(id: string, signal: AbortSignal, fail: Fail) {
-    return this.readSnapshot(id, signal).then((read) => ((fail.offline = 0), read), (e: unknown) => onlyThisFile(e, fail));
+    const pokes = this.pokes;
+    return this.readSnapshot(id, signal).then((read) => ((fail.offline = 0), read), (e: unknown) => onlyThisFile(e, fail, pokes !== this.pokes));
   }
 
   /** A snapshot, null when the request failed (tried again later), 'gone', or 'broken'. A failure of the line is thrown. */

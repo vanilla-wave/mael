@@ -4990,3 +4990,22 @@ test('a device switched off for a month: one that joined with a timeout on its s
   await hours(b, 2);
   for (const t of ['x1', 'x2', 'x3']) assert.ok(titles(b).includes(t), t);
 });
+
+test('a read cut short by sync() does not count as the line being down', async () => {
+  const c = cloud();
+  const d = await newcomer(c);
+  const x = Replica.create('X');
+  for (const id of ['x1', 'x2', 'x3']) await putPacket(c, made(x, id));
+  const read = c.provider.read;
+  let reads = 0;
+  // The first two reads are cut short by the person's sync(), as the connection does: the third is tried.
+  c.provider.read = async (id, signal) => {
+    if (++reads <= 2) {
+      void d.engine.sync();
+      throw new CloudError('offline', 'Cut short');
+    }
+    return read(id, signal);
+  };
+  await d.engine.sync();
+  assert.ok(reads >= 3, `${reads} reads`);
+});
