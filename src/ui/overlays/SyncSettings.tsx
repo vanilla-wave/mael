@@ -13,6 +13,7 @@ import { useUi } from '../context';
 import { Button, FOCUS_RETURN, Tap } from '../primitives';
 import { lastSynced, pages, syncWords } from '../syncText';
 import { font, isWeb, themed, untitled, useTheme } from '../theme';
+import { plural } from '../tree';
 import { useSyncView } from '../useSync';
 
 const PERMISSIONS = 'https://myaccount.google.com/permissions';
@@ -22,8 +23,8 @@ type Step =
   /** The sign-in window and then the count; closing the settings aborts it. */
   | { kind: 'asking'; stop: AbortController }
   | { kind: 'offer'; offer: Offer; stop: AbortController }
-  /** "Подключить" was pressed: from here on the way back is "Отключить". */
-  | { kind: 'connecting' };
+  /** "Подключить" was pressed: from here on the way back is "Отключить". `account`: the offer's. */
+  | { kind: 'connecting'; account: string };
 
 type Busy = null | 'cancel' | 'sync' | 'signin';
 /**
@@ -242,8 +243,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
 
   const connect = async (offer: Offer) => {
     if (live.current.step.kind !== 'offer' || screen.get().busy || screen.get().leaving) return;
-    setStep({ kind: 'connecting' });
-    live.current.step = { kind: 'connecting' };
+    setStep({ kind: 'connecting', account: offer.account.id });
+    live.current.step = { kind: 'connecting', account: offer.account.id };
     try {
       await offer.connect();
     } catch (e) {
@@ -276,8 +277,11 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
    * known, it does nothing but say so: disconnecting that one takes a fresh press.
    */
   const confirmDisconnect = () => {
-    // Pressed while connecting, before storage shows it: the connection being made, account not known yet.
-    const asked = live.current.step.kind === 'connecting' && sync.view().status.state === 'off' ? 'on:' : connectionOf(sync.view());
+    // Pressed while connecting, before the view knows the account: the connection being made, to the
+    // offer's account. Another tab may connect another account meanwhile; this question is not about that one.
+    const s = live.current.step;
+    const shown = connectionOf(sync.view());
+    const asked = s.kind === 'connecting' && (shown === 'off' || shown === 'on:') ? 'on:' + s.account : shown;
     ui.open({
       type: 'confirm',
       title: 'Отключить синхронизацию?',
@@ -342,10 +346,13 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       <View key="offer" style={styles.card} accessibilityLiveRegion="polite">
         <Heading at={heading} style={styles.strong}>{offer.account.email}</Heading>
         <Text style={text.body}>
-          На этом устройстве {pages(offer.here)}, в Google Drive {offer.cloud ? pages(offer.cloud) : 'страниц пока нет'}.
+          На этом устройстве {pages(offer.here)}, {cloudCount(offer)}.
         </Text>
+        {offer.partial && (
+          <Text style={styles.note}>Часть файлов в Google Drive сейчас не удалось прочитать, поэтому посчитаны не все страницы. Подключить можно и так.</Text>
+        )}
         <Text style={styles.note}>Страницы в корзине не посчитаны, но синхронизируются тоже.</Text>
-        {offer.cloud > 0 && (
+        {(offer.cloud > 0 || offer.partial) && (
           <Text style={styles.note}>
             Страницы объединятся: если страница здесь и в облаке различается, может появиться её копия. Удалённые насовсем страницы могут вернуться.
           </Text>
@@ -413,6 +420,13 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       </View>
     </View>
   );
+}
+
+/** The pages in the cloud, as far as they could be counted: an incomplete count is never shown as the whole. */
+function cloudCount(offer: Offer): string {
+  if (!offer.partial) return 'в Google Drive ' + (offer.cloud ? pages(offer.cloud) : 'страниц пока нет');
+  if (!offer.cloud) return 'а сколько их в Google Drive, сейчас посчитать не удалось';
+  return 'в Google Drive не меньше ' + offer.cloud + ' ' + plural(offer.cloud, 'страницы', 'страниц', 'страниц');
 }
 
 /** What went wrong with a sign-in or a count, in words: never the error's own text. */

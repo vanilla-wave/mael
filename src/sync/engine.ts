@@ -20,7 +20,7 @@
 // recovery snapshot once and takes it in. Every file still to read is in one list, read by one reader.
 
 import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../core';
-import { seed as examples } from '../seed';
+import { earlier as shippedBefore, seed as examples } from '../seed';
 import {
   FORMAT, Replica, encodePacket, encodeSnapshot, isDevice, parsePacket, parseSnapshot, same, wireVersion,
   type Clock, type Packet, type SyncSnapshot,
@@ -60,6 +60,8 @@ export type SyncOptions = {
   account: string;
   /** The example pages every fresh install starts with, as every device derives them. */
   seed?: Record<string, Note>;
+  /** Texts the example pages had in earlier versions: a page that still shows one is untouched. */
+  earlier?: Record<string, ReadonlyArray<Pick<Note, 'title' | 'blocks'>>>;
   /** After a local edit, in ms. Later edits never push an exchange further away. */
   editDelay?: number;
   /** Between exchanges when nothing happens, in ms. */
@@ -355,6 +357,7 @@ export class SyncEngine {
   private readonly deadline: { at: number };
   private readonly account: string;
   private readonly seed: Record<string, Note>;
+  private readonly earlier: Record<string, ReadonlyArray<Pick<Note, 'title' | 'blocks'>>>;
   private readonly editDelay: number;
   private readonly interval: number;
   private readonly snapshotEvery: number;
@@ -421,6 +424,7 @@ export class SyncEngine {
     this.backend = options.backend;
     this.account = options.account;
     this.seed = options.seed ?? exampleSeed();
+    this.earlier = options.earlier ?? (options.seed ? {} : shippedBefore);
     this.editDelay = options.editDelay ?? 3000;
     this.interval = options.interval ?? 10 * 60_000;
     this.snapshotEvery = options.snapshotEvery ?? 200;
@@ -851,8 +855,9 @@ export class SyncEngine {
         const changes: Record<string, unknown> = Object.fromEntries(local);
         for (const id of read.pending) if (!local.has(id)) changes[id] = null;
         // Own pages first, in a replica of their own: they meet the cloud's as concurrent versions.
-        // An example page equal to its seed reads as untouched (accepted): only shipped text can lose.
-        const own = Replica.create(device).commit(changes as Record<string, Note | null>, this.seed);
+        // An example page that shows its shipped text, now or from an earlier version, reads as untouched
+        // (accepted): only shipped text can lose.
+        const own = Replica.create(device).commit(changes as Record<string, Note | null>, this.seed, this.earlier);
         const { replica, made } = fromCloud(device, cloud, own.packet);
         const notes = replica.materialize();
         const left = new Set(own.rejected);
@@ -1295,7 +1300,7 @@ export class SyncEngine {
       const notes = new Map(read.notes);
       const changes: Record<string, unknown> = {};
       for (const id of read.pending) changes[id] = notes.has(id) ? parseRaw(notes.get(id)) : null;
-      const mine = replica.commit(changes as Record<string, Note | null>, this.seed);
+      const mine = replica.commit(changes as Record<string, Note | null>, this.seed, this.earlier);
       // Own edits first, then the snapshots, as if their packets arrived together with the pulled ones.
       const took = [];
       for (const t of pulled.takes) if (!covers(replica.applied(), t.clock)) took.push(replica.takeIn(t));
