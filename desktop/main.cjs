@@ -8,6 +8,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { app, BrowserWindow, Menu, ipcMain, protocol, safeStorage, session, shell } = require('electron');
 const { fromAppFrame, googleAuth, safeStore, serveIpc } = require('./google.cjs');
+const { placeOf } = require('./place.cjs');
 
 // Keep the original origin and profile so existing IndexedDB notes remain accessible.
 const SCHEME = 'listy';
@@ -230,7 +231,7 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       preload: path.join(__dirname, 'preload.cjs'),
-      additionalArguments: google?.available ? ['--mael-google-available'] : [],
+      additionalArguments: [...(google?.available ? ['--mael-google-available'] : []), `--mael-place=${placeOf()}`],
       nodeIntegration: false,
       webSecurity: true,
       spellcheck: true,

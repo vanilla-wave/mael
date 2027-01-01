@@ -18,6 +18,12 @@
 // nor a recovery snapshot does. Once removals are quiet a minute (ten minutes at most) it writes a recovery
 // snapshot if the live ones do not cover what of the debt it has applied. Every device reads each live
 // recovery snapshot once and takes it in. Every file still to read is in one list, read by one reader.
+//
+// A restored backup or a copied profile would go on under the id of the original, and two devices under one
+// id make versions nobody can tell apart. So a copy is recognised before it makes anything: the state keeps
+// the place it was written in, and a device whose stored place is not the present one takes a new id first.
+// What it packaged before keeps its id and bytes; the original sends the same. Without a place (the web),
+// only packets under its id that it did not make tell it, as after a backup restored once the original is gone.
 
 import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../core';
 import { seed as examples } from '../seed';
@@ -58,6 +64,8 @@ export type SyncOptions = {
   provider: CloudProvider;
   /** Names the cloud and the account in it. Nothing is exchanged for records bound to another account. */
   account: string;
+  /** Where this installation runs, the same on every start there and another after a copy; null: unknown. */
+  place?: string | null;
   /** The example pages every fresh install starts with, as every device derives them. */
   seed?: Record<string, Note>;
   /** After a local edit, in ms. Later edits never push an exchange further away. */
@@ -83,6 +91,8 @@ type Listed = { ids: string[]; failed?: 'missing' | 'broken'; late?: number; at?
 type State = {
   account: string;
   device: string;
+  /** The place the device took this id in; absent in states written before places. */
+  place?: string | null;
   clock: Clock;
   waiting: Packet[];
   cursor: string | null;
@@ -354,6 +364,7 @@ export class SyncEngine {
   private readonly cloud: CloudProvider;
   private readonly deadline: { at: number };
   private readonly account: string;
+  private readonly place: string | null;
   private readonly seed: Record<string, Note>;
   private readonly editDelay: number;
   private readonly interval: number;
@@ -420,6 +431,7 @@ export class SyncEngine {
   constructor(options: SyncOptions) {
     this.backend = options.backend;
     this.account = options.account;
+    this.place = options.place ?? null;
     this.seed = options.seed ?? exampleSeed();
     this.editDelay = options.editDelay ?? 3000;
     this.interval = options.interval ?? 10 * 60_000;
@@ -858,7 +870,7 @@ export class SyncEngine {
         const left = new Set(own.rejected);
         const gen = newId();
         const state = this.settle({
-          account: this.account, device, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
+          account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
           rejected: [...left].sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
           debt: cloud.owed, debtSince: cloud.owed ? this.now() : 0, debtAt: cloud.owed ? this.now() : 0, recs: cloud.recs,
           checkAt: this.now() + HOUR, looked: [],
@@ -1283,11 +1295,13 @@ export class SyncEngine {
       // exchange, or its names, cursor and listing would replace newer ones. The next starts now.
       if (state.device !== pulled.device || this.gen !== state.gen || !this.replica) return null;
       let replica = this.replica;
-      // Packets under this id, listed or named as a base, that it did not make (a restored backup): its
-      // numbers are taken, so it goes on under a new id. One a deletion hid is checked with cleanup, later.
+      // Another place: a copy, which goes on under a new id before it makes anything. Packets under this id,
+      // listed or named as a base, that it did not make (a restored backup): its numbers are taken, so it goes
+      // on under a new id too. One a deletion hid is checked with cleanup, later.
       const own = replica.device;
       const taken = Math.max(pulled.listed[own] ?? 0, tops([...pulled.packets, ...replica.waiting()])[own] ?? 0, ...pulled.takes.map((t) => t.clock[own] ?? 0));
-      if (taken > (replica.applied()[own] ?? 0)) {
+      const elsewhere = this.place !== null && state.place !== this.place;
+      if (elsewhere || taken > (replica.applied()[own] ?? 0)) {
         replica = this.replica = Replica.restore({
           device: newId().replace(/-/g, ''), next: 1, snapshot: replica.snapshot(), waiting: replica.waiting(),
         });
@@ -1326,7 +1340,7 @@ export class SyncEngine {
       const opens = pulled.loss || !!pulled.owed;
       const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}) : state.debt;
       const next = this.settle({
-        ...state, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
+        ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
         debtSince: opens && !(state.debt && state.debtSince) ? this.now() : state.debtSince, debtAt: opens ? this.now() : state.debtAt, checkAt: pulled.checkAt,
         looked: hole(replica.applied(), replica.waiting()) ? pulled.looked : []
       }, replica, pulled.files, pulled.full, pulled.racy);

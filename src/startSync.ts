@@ -24,6 +24,8 @@ export function startSync(backend: Backend): CloudSync {
     // One window: no other tab shares its sign-in.
     alone: !!desktop,
     memory: localStorageOrNull(),
+    // The desktop window knows where it runs; a browser does not.
+    engine: { place: desktop ? (globalThis as { maelPlace?: string }).maelPlace ?? null : null },
   });
   if (sync.available) {
     const wake = () => sync.wake();

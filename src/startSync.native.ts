@@ -1,9 +1,11 @@
 // Sync in the phone app. Metro picks this file over startSync.ts on iOS and Android.
 import { AppState } from 'react-native';
+import { File, Paths } from 'expo-file-system';
 import Storage from 'expo-sqlite/kv-store';
-import type { Backend } from './core';
+import { newId, type Backend } from './core';
 import { cloudSync, type CloudSync } from './sync/connection';
 import { mobileGoogleSignIn } from './sync/google/mobile';
+import { markedPlace } from './sync/place';
 
 const memory = {
   getItem: (key: string) => Storage.getItemSync(key),
@@ -22,6 +24,8 @@ export function startSync(backend: Backend): CloudSync {
     }),
     memory,
     alone: true,
+    // Caches travel in no backup (iOS) and no transfer (Android): a restored phone is another place.
+    engine: { place: markedPlace(new File(Paths.cache, 'mael-place'), newId) },
   });
   // The phone tells no network change without another library: coming to the front wakes it.
   if (sync.available) AppState.addEventListener('change', (state) => state === 'active' && sync.wake());

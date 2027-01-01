@@ -21,7 +21,7 @@ const stageWeb = path.join(root, 'build', 'desktop-web');
 await rm(stage, { recursive: true, force: true });
 await rm(stageWeb, { recursive: true, force: true });
 await mkdir(stage, { recursive: true });
-for (const file of ['main.cjs', 'google.cjs', 'preload.cjs']) {
+for (const file of ['main.cjs', 'google.cjs', 'place.cjs', 'preload.cjs']) {
   await cp(path.join(root, 'desktop', file), path.join(stage, file));
 }
 // Клиент Google для входа в Drive берётся из окружения сборки и в репозиторий не попадает.

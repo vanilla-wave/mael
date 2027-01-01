@@ -5,6 +5,10 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
+// Where this installation runs, a hash from main.cjs: sync gives a copied profile an identity of its own.
+const place = process.argv.find((arg) => arg.startsWith('--mael-place='))?.slice('--mael-place='.length);
+if (place) contextBridge.exposeInMainWorld('maelPlace', place);
+
 contextBridge.exposeInMainWorld(
   'maelGoogle',
   Object.freeze({

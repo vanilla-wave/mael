@@ -1,7 +1,8 @@
 // A seeded simulation of the engine itself: several devices (one with two tabs) over one cloud,
 // a fake clock and fake timers; random edits, restarts, kills at awaits, disconnects, lost, late
 // and rate-limited answers, expired cursors, files that go missing and come back, files and the whole
-// folder deleted for good, and a device away while that happens. After every
+// folder deleted for good, a device away while that happens, and devices copied at any moment into a place
+// of their own (a restored backup, a copied profile) that go on beside the original. After every
 // step the status may say "synced" only when storage agrees, no request goes out before the
 // cloud's retryAfter, and what a device applied never goes back. At the end, with faults off and
 // a flaky read left on, all devices agree, everything is uploaded, idle devices only check, and a
@@ -75,6 +76,8 @@ type Device = {
   snapshotEvery: number;
   /** Commits on their way: storage may show them before the other tabs are told. */
   committing: number;
+  /** Where it runs: a copy runs in another place. */
+  place: string;
 };
 
 async function simulate(seed: number, steps: number, slow: boolean) {
@@ -127,6 +130,9 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   let racy = false;
 
   let step = 0;
+  let places = 0;
+  /** What each packet name was uploaded with: one name never holds two packets. */
+  const contents = new Map<string, string>();
   /** Files deleted for good, and when: the end check holds the devices to what is left. */
   let deletions = 0;
 
@@ -206,6 +212,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         }
         const file = await inner.create(name, data, signal);
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
+        if (/^[pr]\./.test(name) && (contents.get(name) ?? new TextDecoder().decode(data)) !== new TextDecoder().decode(data)) problems.push(`${label}: ${name} uploaded with other content`);
+        contents.set(name, contents.get(name) ?? new TextDecoder().decode(data));
         ever.add(name);
         uploaded.add(name + '\n' + new TextDecoder().decode(data));
         if (/^[sr]\./.test(name)) {
@@ -281,7 +289,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   function tabFor(d: Device): Tab {
     const tab: Tab = { engine: null as never, notBefore: 0, killAt: 0, dead: false, calls: 0 };
     tab.engine = new SyncEngine({
-      backend: backendFor(tab, d), provider: providerFor(tab, d), account: 'google:1', locks: d.locks,
+      backend: backendFor(tab, d), provider: providerFor(tab, d), account: 'google:1', locks: d.locks, place: d.place,
       random: rnd, editDelay: EDIT, interval: INTERVAL, snapshotEvery: d.snapshotEvery, now: () => clock.now,
       setTimer: (run, ms) => {
         const t = {};
@@ -321,7 +329,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     }
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
-    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, awayUntil: 0, snapshotEvery, committing: 0 };
+    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, awayUntil: 0, snapshotEvery, committing: 0, place: `place${places++}` };
     for (let i = 0; i < tabs; i++) d.tabs.push(tabFor(d));
     return d;
   }
@@ -418,7 +426,18 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     const roll = rnd();
     let what = '';
     label = `seed ${seed} step ${step}`;
-    if (roll < 0.3) {
+    if (roll < 0.025 && devices.length < 6) {
+      // Copy this device now: a restored backup or a copied profile, its storage as it is and nothing of its
+      // memory, goes on beside it in a place of its own.
+      what = 'copy';
+      const backend = memoryBackend();
+      Object.assign(backend.data, structuredClone({ ...d.backend.data }));
+      const store = await openStoreWith(null as never, backend, { saveDelay: 1e9 });
+      const twin: Device = { ...d, backend, store, tabs: [], locks: null, clock: { ...d.clock }, committing: 0, place: `place${places++}` };
+      twin.tabs.push(tabFor(twin));
+      devices.push(twin);
+      twin.tabs[0].engine.start();
+    } else if (roll < 0.3) {
       what = 'edit';
       const ids = Object.keys(d.store.getSnapshot().notes).filter((id) => !d.store.getSnapshot().notes[id].deletedAt);
       const id = pick(ids);
