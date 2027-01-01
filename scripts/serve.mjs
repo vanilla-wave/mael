@@ -4,9 +4,10 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import serveStatic from 'serve-static';
 
-const directory = fileURLToPath(new URL('../dist/', import.meta.url));
+const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 
-export function webServer() {
+/** Serves a web export: dist unless told otherwise. */
+export function webServer(directory = dist) {
   if (!existsSync(directory + 'index.html')) throw new Error('Сначала соберите веб-версию командой npm run build:web');
   const serve = serveStatic(directory, { redirect: false, maxAge: 0 });
   return createServer((request, response) => {

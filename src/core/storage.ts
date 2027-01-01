@@ -2,6 +2,7 @@
 import { recoverEdits } from './recovery';
 import {
   StaleWrite, changesNotes, listeners, syncToken, touched, type Loaded, type SyncBackend, type SyncRead, type WriteBatch,
+  type Written,
 } from './backend';
 
 const DB_NAME = 'listy';
@@ -240,6 +241,9 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     };
     await done(tx);
     if (stale) throw new StaleWrite();
+    if (!marks.length) return;
+    written.notify('saved');
+    tell('edited');
   }
 
   async function read(): Promise<Loaded> {
@@ -337,10 +341,41 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     };
     await done(tx);
     if (stale) throw new StaleWrite();
+    tell('synced');
     if (!changesNotes(commit)) return;
     watchers.notify();
     announce(commit.nextRevision);
   };
+
+  // Other tabs' engines learn about every write here, on a channel of its own: stores listen only to
+  // the one above, and app versions before this one never hear this one. A tab never hears itself.
+  const written = listeners<[Written]>();
+  let writes: BroadcastChannel | null = null;
+  function listen(listener: (what: Written) => void): () => void {
+    if (!writes && typeof BroadcastChannel === 'function') {
+      writes = new BroadcastChannel(name + ':writes');
+      // Anything else might have moved the binding: a newer version's message counts as a commit.
+      writes.onmessage = (event) => written.notify(event.data === 'edited' || event.data === 'wake' || event.data === 'sync' ? event.data : 'synced');
+      (writes as { unref?: () => void }).unref?.();
+    }
+    const stop = written.add(listener);
+    return () => {
+      stop();
+      if (!written.size) {
+        writes?.close();
+        writes = null;
+      }
+    };
+  }
+  function tell(what: Exclude<Written, 'saved'>) {
+    try {
+      const sender = writes ?? new BroadcastChannel(name + ':writes');
+      sender.postMessage(what);
+      if (sender !== writes) sender.close();
+    } catch {
+      // Without BroadcastChannel other tabs' engines see these writes at their next look.
+    }
+  }
 
   /** Tells other tabs that notes changed outside their own writes. */
   function announce(revision: string) {
@@ -359,6 +394,8 @@ export function indexedDbBackend(name: string = DB_NAME, factory?: IDBFactory): 
     readSync,
     commitSync,
     watch,
+    written: listen,
+    nudge: (what) => tell(what),
     async load() {
       // A failed read must leave storage untouched, even when a journal exists.
       const data = await read();

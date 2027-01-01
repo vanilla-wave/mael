@@ -7,8 +7,9 @@ import { Inter_400Regular } from '@expo-google-fonts/inter/400Regular';
 import { Inter_500Medium } from '@expo-google-fonts/inter/500Medium';
 import { Inter_600SemiBold } from '@expo-google-fonts/inter/600SemiBold';
 import { Inter_700Bold } from '@expo-google-fonts/inter/700Bold';
-import { openStore, type Store } from './src/core';
+import { localBackend, openStoreWith, type Store } from './src/core';
 import { seed } from './src/seed';
+import { startSync } from './src/startSync';
 import { BrandMark, Button } from './src/ui/primitives';
 import { themed, useTheme, font } from './src/ui/theme';
 import { PreferencesProvider } from './src/ui/Preferences';
@@ -29,10 +30,24 @@ function Application() {
 
   const load = useCallback(() => {
     setBoot({ status: 'loading' });
-    openStore(seed).then(
+    // The store and sync share one backend: sync hears this tab's saves from it.
+    const backend = localBackend();
+    openStoreWith(seed, backend).then(
       (store) => {
         if (store.storageState() === 'ready') openNoteLink(store);
         setBoot({ status: 'ready', store });
+        // Only once the notebook is open and storage read: sync never delays it, nor exchanges what the
+        // error screen promises to leave as it is.
+        let begun = false;
+        const begin = () => {
+          if (begun || store.storageState() === 'unavailable') return;
+          begun = true;
+          unsubscribe?.();
+          startSync(backend);
+        };
+        let unsubscribe: (() => void) | undefined;
+        unsubscribe = store.subscribe(begin);
+        begin();
       },
       (error) => setBoot({ status: 'failed', error }),
     );
