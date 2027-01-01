@@ -194,10 +194,16 @@ class LocalStore implements Store {
   /** The running read reads every note (false: only some, after a sync commit). */
   private loadingAll = false;
 
-  /** `heard`: the changes of sync commits to take in; null reads every note. */
-  private read(heard: NotesChange[] | null): Promise<void> {
-    // A take-in does not read what other writers changed meanwhile: a full read follows it.
-    if (this.loading) return this.loadingAll ? this.loading : this.loading.then(() => this.read(heard));
+  /**
+   * `heard`: the changes of sync commits to take in; null reads every note. `inWrite`: the reload a write
+   * does itself on StaleWrite, inside `flushing`.
+   */
+  private read(heard: NotesChange[] | null, inWrite = false): Promise<void> {
+    // A read of every note that runs serves another.
+    if (!heard && this.loading && this.loadingAll) return this.loading;
+    // Otherwise a read starts only when neither a read nor a write runs, looked at again after every wait.
+    // Beside a write it would put a base from before the write over what was typed during it.
+    if (!inWrite && (this.loading || this.flushing)) return this.idle().then(() => this.read(heard));
     this.loadingAll = !heard;
     // A take-in that fails for any reason reads every note: what write() and flush() wait for never rejects.
     this.loading = (heard ? this.takeIn(heard).catch(() => this.doLoad()) : this.doLoad()).finally(() => {
@@ -205,6 +211,11 @@ class LocalStore implements Store {
       this.changed(false);
     });
     return this.loading;
+  }
+
+  /** Resolves once neither a read nor a write runs. */
+  private async idle(): Promise<void> {
+    while (this.loading || this.flushing) await (this.flushing ?? this.loading)!.catch(() => {});
   }
 
   /**
@@ -423,7 +434,7 @@ class LocalStore implements Store {
         // Changes heard together are taken in together, in whatever order they came.
         await null;
         // Let a running write settle first, so it cannot restore an older base afterwards.
-        while (this.flushing || this.loading) await (this.flushing ?? this.loading)!.catch(() => {});
+        await this.idle();
       } finally {
         // Whatever happened, the next commit is heard: a tab that stays deaf shows old notes for good.
         this.outdated = false;
@@ -580,7 +591,7 @@ class LocalStore implements Store {
           if (error instanceof StaleWrite) {
             this.inFlight = undefined;
             this.loaded = false;
-            await this.load();
+            await this.read(null, true);
             continue;
           }
           this.writeFailed = true;

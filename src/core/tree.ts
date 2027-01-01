@@ -141,14 +141,13 @@ export function carryIndex(prev: Notes, next: Notes, candidates?: Iterable<strin
   };
   // A new link may close a cycle, and it passes through the note that got it. A note whose ancestors were
   // walked to the root already ends a walk: the work grows with the notes walked, not with their depth.
-  const limit = old.ids.length + changed.length;
   const rooted = new Set<string>();
   for (const id of affected) {
     if (rooted.has(id)) continue;
-    const path = [id];
+    const path = new Set([id]);
     for (let cur = link(id); cur !== null && !rooted.has(cur); cur = link(cur)) {
-      if (cur === id || path.length > limit) return;
-      path.push(cur);
+      if (path.has(cur)) return;
+      path.add(cur);
     }
     for (const x of path) rooted.add(x);
   }
@@ -297,6 +296,8 @@ function walkDescendants(snapshot: Snapshot, id: string, deletedAt?: number): st
     if (!list) all.set(p, (list = []));
     list.push(child);
   }
+  // In the order of the tree, not of the index, which a carried index and a fresh one keep differently.
+  for (const list of all.values()) list.sort((a, b) => compareNotes(snapshot.notes[a], snapshot.notes[b]));
   const out: string[] = [];
   const stack = [...(all.get(id) ?? [])];
   while (stack.length) {

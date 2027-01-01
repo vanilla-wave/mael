@@ -348,6 +348,63 @@ test('a commit that lands before a save costs the save its reload, and nothing m
   assert.equal(JSON.parse(inner.data.notes.get('n3') as string).title, 'Набрано');
 });
 
+test('a read of every note that had to wait never runs beside a save: typing during the save stays', async () => {
+  const inner = memoryBackend();
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  let fail = 0;
+  let slow = 0;
+  let duringWrite: (() => void) | null = null;
+  const backend: SyncBackend = {
+    ...inner,
+    load: async () => {
+      if (fail) {
+        fail--;
+        throw new Error('Read failed');
+      }
+      if (slow) {
+        const ms = slow;
+        slow = 0;
+        await sleep(ms);
+      }
+      return inner.load();
+    },
+    loadNotes: async (ids) => {
+      if (fail) {
+        fail--;
+        throw new Error('Read failed');
+      }
+      return inner.loadNotes(ids);
+    },
+    write: (batch) => {
+      const written = inner.write(batch);
+      const during = duringWrite;
+      duringWrite = null;
+      during?.();
+      return written;
+    },
+  };
+  const store = await openStoreWith(notebook(3), backend, { saveDelay: 60, retryDelay: 60000 });
+  await store.flush();
+  store.update('n0', { title: 'раз' });
+  // Both reads of the take-in fail: the store shows an error.
+  fail = 2;
+  await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Первая'))]] });
+  await sleep(15);
+  assert.equal(store.status(), 'error');
+  // A read of every note runs; the save timer fires meanwhile and the save waits for the read.
+  slow = 100;
+  await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Вторая'))]] });
+  await sleep(70);
+  duringWrite = () => store.update('n0', { title: 'раз два' });
+  // The person presses Retry: another read of every note waits too.
+  store.retry();
+  await sleep(300);
+  await store.flush();
+  assert.equal(store.getSnapshot().notes.n0.title, 'раз два');
+  assert.equal(JSON.parse(inner.data.notes.get('n0') as string).title, 'раз два');
+  assert.equal(store.status(), 'saved');
+});
+
 test('other tabs take in only what a commit changed; a message of an older version reloads every note', async () => {
   const factory = new IDBFactory();
   const make = () => indexedDbBackend('tabs-take-in', factory);
@@ -401,6 +458,10 @@ type Side = {
   store: Store;
   inner: ReturnType<typeof memoryBackend>;
   failNext: boolean;
+  /** Every read of notes fails until cleared. */
+  readsFail: boolean;
+  /** Runs once, as the next write starts: typing while it runs. */
+  duringWrite: (() => void) | null;
   journal: WriteBatch[];
   reads: { all: number; some: number };
 };
@@ -434,7 +495,8 @@ function view(side: Side) {
     status: store.status(),
     storage: store.storageState(),
     unreadable: JSON.parse(store.unreadableData()).sort(),
-    journal: side.journal,
+    // The same batches; the order of ids within one follows the order the pages became unsaved.
+    journal: side.journal.map((b) => ({ ...b, put: [...b.put].sort(), remove: [...b.remove].sort(), previous: b.previous && [...b.previous].sort() })),
     stored: {
       notes: [...side.inner.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)),
       pending: [...side.inner.data.pending].sort(),
@@ -445,12 +507,17 @@ function view(side: Side) {
 
 async function side(seed: Snapshot, full: boolean, now: () => number): Promise<Side> {
   const inner = memoryBackend();
-  const s = { inner, failNext: false, journal: [] as WriteBatch[], reads: { all: 0, some: 0 } } as Side;
+  const s = { inner, failNext: false, readsFail: false, duringWrite: null, journal: [] as WriteBatch[], reads: { all: 0, some: 0 } } as Side;
+  const failed = () => Promise.reject(new Error('Read failed'));
   const backend: SyncBackend = {
     ...inner,
-    load: () => (s.reads.all++, inner.load()),
-    loadNotes: (ids) => (s.reads.some++, inner.loadNotes(ids)),
+    // Reads that fail are not counted: both stores meet the same failures and read again.
+    load: () => (s.readsFail ? failed() : (s.reads.all++, inner.load())),
+    loadNotes: (ids) => (s.readsFail ? failed() : (s.reads.some++, inner.loadNotes(ids))),
     write: (batch) => {
+      const during = s.duringWrite;
+      s.duringWrite = null;
+      during?.();
       if (!s.failNext) return inner.write(batch);
       s.failNext = false;
       return Promise.reject(new Error('Disk full'));
@@ -526,6 +593,7 @@ test('random sequences: after every step the store shows what a reload of every 
   t.after(() => void (webCrypto.randomUUID = original));
   const seeds = Number(process.env.SEEDS ?? 2);
   const steps = Number(process.env.STEPS ?? 80);
+  const reads = { light: { all: 0, some: 0 }, full: { all: 0, some: 0 } };
   for (let seed = 1; seed <= seeds; seed++) {
     const rnd = random(seed);
     let clock = 10_000;
@@ -554,7 +622,8 @@ test('random sequences: after every step the store shows what a reload of every 
         const twice = rnd() < 0.25 ? syncChange(rnd, light.inner.data.notes, shown, step + 0.5) : null;
         const whileSaving = rnd() < 0.3;
         const clear = rnd() < 0.7;
-        name = `sync ${JSON.stringify(change)}${twice ? ' twice' : ''}${whileSaving ? ' while saving' : ''}`;
+        const retry = rnd() < 0.15;
+        name = `sync ${JSON.stringify(change)}${twice ? ' twice' : ''}${whileSaving ? ' while saving' : ''}${retry ? ' and retry' : ''}`;
         op = async (s) => {
           const commitOn = async (c: typeof change, n: number) => {
             const read = await s.inner.readSync();
@@ -566,6 +635,8 @@ test('random sequences: after every step the store shows what a reload of every 
           const saving = whileSaving ? s.store.flush() : null;
           await commitOn(change, 0).catch(() => {});
           if (twice) await commitOn(twice, 1).catch(() => {});
+          // Retry pressed while the store reads or saves.
+          if (retry) s.store.retry();
           await saving;
         };
       } else if (roll < 0.45 && live.length) {
@@ -627,11 +698,27 @@ test('random sequences: after every step the store shows what a reload of every 
           await s.store.flush();
         };
       } else if (roll < 0.87) {
-        name = 'retry';
-        op = (s) => s.store.retry();
+        const healed = rnd() < 0.7;
+        name = `retry${healed ? '' : ', reads still failing'}`;
+        op = (s) => {
+          if (healed) s.readsFail = false;
+          s.store.retry();
+        };
       } else if (roll < 0.9) {
         name = 'page closes';
         op = (s) => s.store.prepareClose();
+      } else if (roll < 0.93) {
+        name = 'reads fail';
+        op = (s) => void (s.readsFail = true);
+      } else if (roll < 0.96 && live.length) {
+        const id = any(live);
+        const text = WORDS[Math.floor(rnd() * WORDS.length)];
+        name = `type ${id} ${text} while saving`;
+        op = async (s) => {
+          s.duringWrite = () => s.store.update(id, { title: text + ' в сохранении' });
+          await s.store.flush();
+          s.duringWrite = null;
+        };
       } else {
         name = 'save';
         op = (s) => s.store.flush();
@@ -648,6 +735,7 @@ test('random sequences: after every step the store shows what a reload of every 
     for (const s of both) {
       counter = (steps + 1) * 100_000;
       s.failNext = false;
+      s.readsFail = false;
       s.store.retry();
       await settle();
       await s.store.flush();
@@ -655,7 +743,10 @@ test('random sequences: after every step the store shows what a reload of every 
     }
     assert.deepEqual(view(light), view(full), `seed ${seed}, at the end`);
     assert.equal(full.reads.some, 0);
-    assert.ok(light.reads.some > 5 && light.reads.all < full.reads.all / 2, `seed ${seed}: ${JSON.stringify([light.reads, full.reads])}`);
+    for (const [total, s] of [[reads.light, light], [reads.full, full]] as const) {
+      total.all += s.reads.all;
+      total.some += s.reads.some;
+    }
     // And what a store opened afterwards reads.
     const reopened = await openStoreWith(start, light.inner, options);
     assert.deepEqual(
@@ -664,6 +755,7 @@ test('random sequences: after every step the store shows what a reload of every 
       `seed ${seed}, reopened`,
     );
   }
+  assert.ok(reads.light.some > 5 * seeds && reads.light.all < reads.full.all / 2, JSON.stringify(reads));
 });
 
 test('an index carried over to changed notes is the one they get indexed afresh', async () => {

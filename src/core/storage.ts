@@ -184,14 +184,19 @@ export function indexedDbBackend(
     }
   }
 
-  /** Journals of other tabs the last full read looked at. Only a full read replays one. */
-  let seen = new Set<string>();
-  /** A journal of another tab that no full read has looked at, such as one left by a tab closed since. */
+  /** Journals of other tabs the last full read could not read, with what they held then. */
+  let unreadable = new Map<string, string>();
+  /**
+   * A journal of another tab that only a full read takes in: one left by a tab closed since, or rewritten
+   * after a replay. Not one whose lock this tab awaits (it hears when it is freed), nor an unreadable one
+   * that has not changed. Without locks a journal is replayed on every full read, as its tab may have closed.
+   */
   function unseenJournal(): boolean {
     if (!journal) return false;
+    const storage = journal;
     try {
-      // Without locks a journal is replayed on every full read, as its tab may have closed any time.
-      return Object.keys(journal).some((id) => id.startsWith(prefix) && id !== key && (!locks || !seen.has(id)));
+      return Object.keys(storage).some((id) => id.startsWith(prefix) && id !== key &&
+        (!locks || !awaited.has(id)) && unreadable.get(id) !== storage.getItem(id));
     } catch {
       return false;
     }
@@ -270,9 +275,7 @@ export function indexedDbBackend(
         failed = true;
       }
     }
-    // A journal whose lock is held is heard of when it is freed (awaitLock). One replayed is gone, and its key
-    // may come back with newer edits of a tab that holds no lock.
-    seen = new Set(keys.filter((id) => storage.getItem(id) !== null));
+    unreadable = new Map(unreadableJournals);
     return { ...data, recoveryFailed: failed, unreadableJournals };
   }
 
