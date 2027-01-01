@@ -1,8 +1,8 @@
 // Web storage: IndexedDB. React Native resolves storage.native.ts instead.
 import { recoverEdits } from './recovery';
 import {
-  StaleWrite, changesNotes, listeners, notesChange, readChange, syncToken, touched, type Loaded, type LoadedNotes, type NotesChange,
-  type SyncBackend, type SyncQuery, type SyncRead, type WriteBatch, type Written,
+  StaleWrite, changesNotes, listeners, logged, notesChange, readChange, readLog, syncToken, touched, writtenSince, writtenToken, type Loaded,
+  type LoadedNotes, type NotesChange, type SyncBackend, type SyncQuery, type SyncRead, type WriteBatch, type Written,
 } from './backend';
 
 const DB_NAME = 'listy';
@@ -17,6 +17,8 @@ const INIT_KEY = 'initialized';
 const REVISION_KEY = 'revision';
 const SYNC_REVISION_KEY = 'syncRevision';
 const LOCAL_WRITES_KEY = 'localWrites';
+// The last local writes and what they marked (see WriteLog); older versions leave it alone.
+const LOG_KEY = 'writeLog';
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -294,6 +296,7 @@ export function indexedDbBackend(
     const pending = tx.objectStore(PENDING);
     let stale = false;
     const check = meta.get(REVISION_KEY);
+    const log = meta.get(LOG_KEY);
     const count = meta.get(LOCAL_WRITES_KEY);
     count.onsuccess = () => {
       // Stay inside the transaction callback, including on WebKit.
@@ -304,7 +307,11 @@ export function indexedDbBackend(
       for (const [id, json] of batch.put) notes.put(json, id);
       for (const id of batch.remove) notes.delete(id);
       for (const id of marks) pending.put(true, id);
-      if (marks.length) meta.put((count.result ?? 0) + 1, LOCAL_WRITES_KEY);
+      if (marks.length) {
+        const number = (count.result ?? 0) + 1;
+        meta.put(number, LOCAL_WRITES_KEY);
+        meta.put(logged(log.result, number, marks), LOG_KEY);
+      }
       if (batch.ui !== undefined) meta.put(batch.ui, UI_KEY);
       if (batch.initialize) meta.put(true, INIT_KEY);
       if (batch.nextRevision) {
@@ -349,19 +356,41 @@ export function indexedDbBackend(
     const revision = meta.get(REVISION_KEY);
     const syncRevision = meta.get(SYNC_REVISION_KEY);
     const localWrites = meta.get(LOCAL_WRITES_KEY);
+    const log = meta.get(LOG_KEY);
     const records: Array<[string, unknown]> = [];
     const keys: string[] = [];
     for (const pattern of query.records ?? ['*']) select(sync, keyRange, pattern, records);
     for (const pattern of query.keys ?? []) select(sync, keyRange, pattern, null, keys);
-    const pending = tx.objectStore(PENDING).getAllKeys();
     const all: Array<[string, unknown]> | null = ids === 'all' ? [] : null;
     if (all) select(notesStore, keyRange, '*', all);
     const some: Array<[string, IDBRequest]> = [];
-    // Request notes from inside the transaction, as soon as the marks are known.
-    pending.onsuccess = () => {
+    let pending: string[] = [];
+    let changed: string[] | undefined;
+    const notesOf = (marked: string[]) => {
       if (all) return;
-      const marked = query.pendingNotes === false ? [] : pending.result.map(String);
-      for (const id of new Set([...marked, ...ids])) some.push([id, notesStore.get(id)]);
+      for (const id of new Set([...(query.pendingNotes === false ? [] : marked), ...ids])) some.push([id, notesStore.get(id)]);
+    };
+    // Once the log is known: the marks the writes since `since` set, when it holds them all, or every mark. Notes are
+    // requested from inside the transaction, as soon as the marks are known.
+    log.onsuccess = () => {
+      const since = writtenSince(query.since, syncRevision.result ?? '', localWrites.result ?? 0, readLog(log.result));
+      if (since) {
+        const marked = since.map((id) => [id, tx.objectStore(PENDING).getKey(id)] as const);
+        marked[marked.length - 1]?.[1].addEventListener('success', () => {
+          changed = pending = marked.filter(([, req]) => req.result !== undefined).map(([id]) => id);
+          notesOf(pending);
+        });
+        if (!marked.length) {
+          changed = [];
+          notesOf([]);
+        }
+        return;
+      }
+      const every = tx.objectStore(PENDING).getAllKeys();
+      every.onsuccess = () => {
+        pending = every.result.map(String);
+        notesOf(pending);
+      };
     };
     await done(tx);
     const notes: Array<[string, unknown]> = all
@@ -369,7 +398,10 @@ export function indexedDbBackend(
     return {
       revision: revision.result ?? '',
       syncRevision: syncToken(syncRevision.result ?? '', localWrites.result ?? 0),
-      pending: pending.result.map(String),
+      pending,
+      recent: readLog(log.result).map(([, marked]) => marked),
+      written: writtenToken(syncRevision.result ?? '', localWrites.result ?? 0),
+      ...(changed ? { changed } : {}),
       notes,
       records: records as Array<[string, string]>,
       keys,

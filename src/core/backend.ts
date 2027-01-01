@@ -82,7 +82,17 @@ export type SyncRead = {
   syncRevision: string;
   /** Ids written locally, deletions included, since their mark was last cleared. At most one per id. */
   pending: string[];
-  /** Raw records of the pending and the requested notes. A missing id has no record. */
+  /** The ids the last local writes marked, oldest first, as storage logs them (see WriteLog); null: a write of many. */
+  recent: Array<string[] | null>;
+  /** Where local writes and sync commits stand at this read: the `since` of a later one. Opaque. */
+  written: string;
+  /**
+   * With `since`, when the log covers every local write since then: the ids those writes marked, still pending,
+   * as no sync commit was made since. `pending` then holds these alone: the others are the earlier read's.
+   * Otherwise absent, and the read is one without `since`.
+   */
+  changed?: string[];
+  /** Raw records of the pending (with `changed`: of those) and the requested notes. A missing id has no record. */
   notes: Array<[string, unknown]>;
   /** The sync records asked for (see SyncQuery), by default every one. Opaque here. */
   records: Array<[string, string]>;
@@ -102,7 +112,66 @@ export type SyncQuery = {
   keys?: readonly string[];
   /** False: the notes of the pending ids are not returned, only their ids. Default: true. */
   pendingNotes?: boolean;
+  /** The `written` of an earlier read: see SyncRead.changed. */
+  since?: string;
 };
+
+/**
+ * The last local writes, oldest first: each its number (the count of local writes it made, see syncToken) and
+ * the ids it marked, or null when it marked more than LOG_IDS. Kept in the same transaction as the write it
+ * logs, at most LOG_WRITES of them. A version before this one counts its writes and logs none.
+ */
+export type WriteLog = Array<[number, string[] | null]>;
+export const LOG_WRITES = 32;
+export const LOG_IDS = 64;
+
+/** A stored log as it is, or none when it is not one (absent, cleared, broken). */
+export function readLog(raw: unknown): WriteLog {
+  let log = raw;
+  if (typeof raw === 'string') {
+    try {
+      log = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(log)) return [];
+  const ok = (e: unknown): e is [number, string[] | null] => Array.isArray(e) && e.length === 2 && Number.isSafeInteger(e[0]) &&
+    (e[1] === null || (Array.isArray(e[1]) && e[1].every((id: unknown) => typeof id === 'string')));
+  return log.every(ok) ? log : [];
+}
+
+/** The log after write `number`, which marked `marks`. */
+export const logged = (raw: unknown, number: number, marks: string[]): WriteLog =>
+  [...readLog(raw), [number, marks.length <= LOG_IDS ? marks : null] as [number, string[] | null]].slice(-LOG_WRITES);
+
+export const writtenToken = (sync: string, writes: number) => JSON.stringify([sync, writes]);
+
+/**
+ * The rule of SyncQuery.since: the ids the local writes since `since` marked, when the log holds every one of
+ * them and no sync commit was made since (a sync commit puts notes and clears marks, and logs nothing); null
+ * otherwise, and then everything counts as written since. A write of many pages, a write of a version before
+ * this one, a write past this storage, or a log that is lost leaves a gap.
+ */
+export function writtenSince(since: string | undefined, sync: string, writes: number, log: WriteLog): string[] | null {
+  if (since === undefined) return null;
+  let p: unknown;
+  try {
+    p = JSON.parse(since);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(p) || p.length !== 2 || p[0] !== sync || !Number.isSafeInteger(p[1]) || p[1] > writes) return null;
+  const from = p[1] as number;
+  const byNumber = new Map(log);
+  const ids = new Set<string>();
+  for (let n = from + 1; n <= writes; n++) {
+    const marked = byNumber.get(n);
+    if (!marked) return null;
+    for (const id of marked) ids.add(id);
+  }
+  return [...ids];
+}
 
 /** Whether `key` matches a pattern of a SyncQuery. */
 export const matches = (pattern: string, key: string) => (pattern.endsWith('*') ? key.startsWith(pattern.slice(0, -1)) : key === pattern);
@@ -212,6 +281,7 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
     notes: Map<string, unknown>;
     ui: unknown;
     pending: Set<string>;
+    log: WriteLog;
     records: Map<string, string>;
   };
   writes: WriteBatch[];
@@ -225,6 +295,7 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
     ui: initial?.ui ?? null,
     // Records written before marks existed count as unsent, like an upgraded database.
     pending: new Set<string>((initial?.notes ?? []).map(([id]) => id)),
+    log: [] as WriteLog,
     records: new Map<string, string>(),
   };
   const writes: WriteBatch[] = [];
@@ -250,19 +321,25 @@ export function memoryBackend(initial?: Partial<Loaded>): SyncBackend & {
       for (const [id, json] of batch.put) data.notes.set(id, json);
       for (const id of batch.remove) data.notes.delete(id);
       for (const id of marks) data.pending.add(id);
+      if (marks.length) data.log = logged(data.log, data.localWrites, marks);
       if (batch.ui !== undefined) data.ui = batch.ui;
       if (batch.initialize) data.initialized = true;
       if (marks.length) written.notify('saved');
     },
     async readSync(ids = [], query = {}) {
-      const pending = [...data.pending];
+      const changed = writtenSince(query.since, data.syncRevision, data.localWrites, data.log)?.filter((id) => data.pending.has(id));
+      const pending = changed ?? [...data.pending];
       const wanted = ids === 'all' ? data.notes.keys() : new Set([...(query.pendingNotes === false ? [] : pending), ...ids]);
       const notes: Array<[string, unknown]> = [];
       for (const id of wanted) if (data.notes.has(id)) notes.push([id, data.notes.get(id)]);
       const asked = (patterns: readonly string[] | undefined, key: string) => !patterns || patterns.some((p) => matches(p, key));
       const records = [...data.records].filter(([key]) => asked(query.records, key));
       const keys = query.keys ? [...data.records.keys()].filter((key) => asked(query.keys, key)) : [];
-      return { revision: data.revision, syncRevision: syncToken(data.syncRevision, data.localWrites), pending, notes, records, keys };
+      return {
+        revision: data.revision, syncRevision: syncToken(data.syncRevision, data.localWrites), pending, recent: data.log.map(([, marked]) => marked),
+        written: writtenToken(data.syncRevision, data.localWrites),
+        ...(changed ? { changed } : {}), notes, records, keys,
+      };
     },
     async commitSync(commit) {
       if (commit.revision !== data.revision || commit.syncRevision !== syncToken(data.syncRevision, data.localWrites)) throw new StaleWrite();
