@@ -4529,3 +4529,206 @@ test('a packet that keeps timing out holds back no other packet', async () => {
   assert.deepEqual(namesOf(d), ['x1', 'y1']);
   assert.equal(d.engine.status().state, 'synced');
 });
+
+// ---- Round 5 of review: joining from a snapshot, refused and cut reads, a clock ahead ----
+
+const stateOf = (d: Device) => JSON.parse(d.backend.data.records.get('state')!);
+
+test('a device that joined from a snapshot whose packets went owes what only that snapshot holds', async () => {
+  const c = cloud();
+  const y = await device(c, {}, { y: plain('y') });
+  await y.engine.connect();
+  // X made three packets and a snapshot; the packets go before Y reads them, and X never comes back.
+  const x = Replica.create('X');
+  for (const t of ['x1', 'x2', 'x3']) await putPacket(c, made(x, t));
+  await putSnapshot(c, x, 's');
+  await lose(c, (f) => f.name.startsWith('p.X.'));
+  const b = await device(c, {}, { b: plain('b') });
+  await b.engine.connect();
+  for (let i = 0; i < 4; i++) {
+    await hours(y, 1);
+    await hours(b, 1);
+  }
+  // Then a larger snapshot without X is the newest.
+  const z = Replica.create('Z');
+  for (let i = 0; i < 9; i++) await putPacket(c, made(z, 'z' + i));
+  await putSnapshot(c, z, 's');
+  for (let i = 0; i < 4; i++) {
+    await hours(y, 1);
+    await hours(b, 1);
+  }
+  for (const d of [y, b, await newcomer(c)]) for (const n of ['x1', 'x2', 'x3']) assert.ok(namesOf(d).includes(n), n);
+  assert.equal(await snapshotsIn(c), 1);
+});
+
+for (const how of ['stopped', 'write fails', 'reconnect'] as const) {
+  test(`a snapshot a gap search read is taken in however the exchange ends (${how})`, async () => {
+    const c = cloud();
+    const b = await device(c, {}, { b: plain('b') });
+    await b.engine.connect();
+    const x = Replica.create('X');
+    const p = ['x1', 'x2', 'x3'].map((t) => made(x, t));
+    await putSnapshot(c, x, 's');
+    await putPacket(c, p[2]);
+    await b.engine.sync();
+    assert.equal(b.engine.status().state, 'damaged');
+    clock.now += 6000;
+    if (how === 'stopped') {
+      const read = c.provider.read;
+      c.provider.read = async (id, signal) => {
+        const data = await read(id, signal);
+        c.provider.read = read;
+        b.engine.stop();
+        return data;
+      };
+      await b.engine.sync().catch(() => {});
+      b.engine.start();
+    } else if (how === 'write fails') {
+      const commit = b.backend.commitSync.bind(b.backend);
+      let n = 0;
+      b.backend.commitSync = (q) => (n++ === 0 ? Promise.reject(new Error('Quota')) : commit(q));
+      await b.engine.sync().catch(() => {});
+    } else {
+      await b.engine.sync();
+      await b.engine.disconnect();
+      await b.engine.connect();
+    }
+    await hours(b, 6);
+    for (const n of ['x1', 'x2', 'x3']) assert.ok(namesOf(b).includes(n), n);
+  });
+}
+
+test('a clock a year ahead when the loss was seen does not hold off the payment', async () => {
+  const c = cloud();
+  const a = await device(c, { quiet: 60_000 }, { a: plain('a') });
+  await a.engine.connect();
+  await hours(a, 1);
+  clock.now += 365 * 24 * 3600_000;
+  await lose(c);
+  await a.engine.sync();
+  clock.now -= 365 * 24 * 3600_000;
+  await hours(a, 2);
+  assert.equal(await snapshotsIn(c), 1);
+  assert.deepEqual(namesOf(await newcomer(c)), ['a']);
+});
+
+test('a recovery snapshot that always times out: the packets still arrive', async () => {
+  const c = cloud();
+  const b = await device(c, {}, { b: plain('b') });
+  await b.engine.connect();
+  await hours(b, 2);
+  const m = Replica.create('M');
+  await putPacket(c, made(m, 'm1'));
+  const r = await putSnapshot(c, m);
+  await putPacket(c, made(m, 'm2'));
+  const o = Replica.create('O');
+  await putPacket(c, made(o, 'o1'));
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === r.id ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
+  await hours(b, 4);
+  assert.deepEqual(namesOf(b), ['b', 'm1', 'm2', 'o1']);
+  assert.notEqual(b.engine.status().state, 'synced');
+});
+
+test('a recovery snapshot the cloud always refuses covers nothing: the device pays its own loss', async () => {
+  const c = cloud();
+  const b = await device(c, {}, { b: plain('b') });
+  await b.engine.connect();
+  await hours(b, 2);
+  const m = Replica.create('M');
+  made(m, 'm1');
+  const r = await putSnapshot(c, m);
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === r.id ? Promise.reject(new CloudError('other', 'Forbidden')) : read(id, signal));
+  await lose(c, (f) => f.name.startsWith('p.'));
+  await hours(b, 4);
+  assert.notEqual(b.engine.status().state, 'synced', 'the refused one stays open');
+  assert.ok(namesOf(await newcomer(c)).includes('b'));
+});
+
+test('a recovery snapshot cut short once is damage until a full listing reads it again', async () => {
+  const c = cloud();
+  const b = await device(c, {}, { b: plain('b') });
+  const a = await device(c, {}, { a: plain('a') });
+  await b.engine.connect();
+  await hours(b, 2);
+  await a.engine.connect();
+  await lose(c);
+  await a.engine.sync();
+  const read = c.provider.read;
+  let cut = true;
+  c.provider.read = async (id, signal) => {
+    const data = await read(id, signal);
+    if (!cut) return data;
+    cut = false;
+    return data.slice(0, data.length - 5);
+  };
+  await b.engine.sync();
+  assert.equal(b.engine.status().state, 'damaged');
+  assert.match(b.engine.status().file ?? '', /^r\./);
+  await hours(b, 3);
+  await hours(a, 1);
+  await hours(b, 1);
+  assert.ok(namesOf(b).includes('a'));
+  assert.equal(b.engine.status().state, 'synced');
+});
+
+test('reconnecting while a debt is open keeps the last text', async () => {
+  const c = cloud();
+  const a = await device(c, { quiet: 60_000 }, { a: plain('a') });
+  const b = await device(c, { quiet: 60_000 }, { b: plain('b') });
+  await a.engine.connect();
+  await b.engine.connect();
+  await hours(a, 1);
+  await hours(b, 1);
+  const own = stateOf(a).device;
+  await edit(a, (s) => s.update('a', { title: 'two' }));
+  await a.engine.sync();
+  await lose(c, (f) => f.name === `p.${own}.2.json`);
+  await edit(a, (s) => s.update('a', { title: 'three' }));
+  await a.engine.sync();
+  assert.ok(stateOf(a).debt);
+  await a.engine.disconnect();
+  await a.engine.connect();
+  for (let i = 0; i < 4; i++) {
+    await hours(a, 1);
+    await hours(b, 1);
+  }
+  // The old id's packets are nobody's now: its last text comes back beside the page, as a copy.
+  const titles = (d: Device) => [...d.backend.data.notes.values()].map((v) => (JSON.parse(v as string) as Note).title);
+  for (const d of [a, b, await newcomer(c)]) assert.ok(titles(d).includes('three'));
+});
+
+test('a debt that never closes does not stop housekeeping snapshots', async () => {
+  const c = cloud();
+  const a = await device(c, { snapshotEvery: 3 }, { a: plain('a') });
+  await a.engine.connect();
+  const x = Replica.create('X');
+  made(x, 'x1');
+  await putPacket(c, made(x, 'x2'));
+  await lose(c, (f) => f.name.startsWith(`p.${stateOf(a).device}.`));
+  await hours(a, 2);
+  assert.ok(stateOf(a).debt);
+  for (let i = 0; i < 4; i++) {
+    await edit(a, (s) => s.update('a', { title: 'v' + i }));
+    await a.engine.sync();
+  }
+  assert.ok((await c.files()).some((f) => f.name.startsWith('s.')));
+});
+
+test('a removal a day of a file that is not ours, with an edit a day: one recovery snapshot a day at most', async () => {
+  const c = cloud();
+  const ds = await Promise.all(['a', 'b', 'c'].map((n) => device(c, { quiet: 60_000 }, { [n]: plain(n) })));
+  for (const d of ds) await d.engine.connect();
+  for (let day = 0; day < 30; day++) {
+    await edit(ds[day % 3], (s) => s.update(['a', 'b', 'c'][day % 3], { title: 'day ' + day }));
+    for (const d of ds) await d.engine.sync();
+    const f = await c.inner.create('IMG.jpg', bytes('x'));
+    await c.inner.remove(f.id);
+    for (let i = 0; i < 3; i++) {
+      clock.now += 8 * 3600_000;
+      for (const d of ds) await d.engine.sync();
+    }
+  }
+  assert.ok((await snapshotsIn(c)) <= 30);
+});
