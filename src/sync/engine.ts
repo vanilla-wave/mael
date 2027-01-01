@@ -403,10 +403,10 @@ function onlyThisFile(e: unknown, fail: Fail, again = false): null {
 }
 
 /** A replica of what the cloud serves a new device. Returns the packets of copies made on the way, to store and send. */
-function fromCloud(device: string, cloud: { snapshot: SyncSnapshot | null; takes: SyncSnapshot[]; packets: Packet[] }, own: Packet | null) {
+function fromCloud(device: string, cloud: { snapshot: SyncSnapshot | null; takes: SyncSnapshot[]; packets: Packet[] }) {
   const replica = cloud.snapshot ? Replica.fromSnapshot(device, cloud.snapshot) : Replica.create(device);
-  // Own pages take the first number; then the snapshots, as the packets they do not cover came after them.
-  const made = [replica.receive(own ? [own] : []).packet];
+  // The snapshots, then the packets they do not cover, which came after them.
+  const made: Array<Packet | null> = [];
   for (const t of cloud.takes) if (!covers(replica.applied(), t.clock)) made.push(replica.takeIn(t).packet);
   made.push(replica.receive(cloud.packets).packet);
   return { replica, made: made.filter((p): p is Packet => !!p) };
@@ -615,7 +615,7 @@ export class SyncEngine {
       const cloud = await this.fetchCloud(signal);
       // A file that cannot be read now is not counted; the line down, access or the cloud's pace are an answer.
       if (cloud.error && (cloud.down || stops(cloud.error))) throw cloud.error;
-      const { replica } = fromCloud('preview', cloud, null);
+      const { replica } = fromCloud('preview', cloud);
       const read = await this.load(signal, 'all', { records: [], pendingNotes: false });
       const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
       return {
@@ -993,7 +993,8 @@ export class SyncEngine {
         this.alive(signal);
         if (readState(read)) return (this.start(), false);
         const raws = new Map(read.notes);
-        const changes: Record<string, unknown> = {};
+        // Ids are data: no prototype to meet one.
+        const changes: Record<string, unknown> = Object.create(null);
         // An example page that shows its shipped text, now or from an earlier version, reads as untouched
         // (accepted): only shipped text can lose.
         await this.slices((function* () {
@@ -1005,7 +1006,7 @@ export class SyncEngine {
         })(), signal, calm);
         for (const id of read.pending) if (!raws.has(id) && (!sent.has(id) || sent.get(id) !== undefined)) changes[id] = null;
         const rejected = new Set<string>();
-        for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal, [], calm)) {
+        for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal, calm)) {
           if (r.packet) made.push({ packet: r.packet, bytes: r.bytes! });
           for (const id of r.delta.records) records.add(id);
           for (const id of r.rejected) rejected.add(id);
@@ -1492,17 +1493,22 @@ export class SyncEngine {
 
   /**
    * Commits `changes` to `replica` in packets of about `portion` bytes, each page whole, parents before their
-   * children, so that a reader of the first packets never holds a page without its parent. The pages `first`,
-   * with their parents among the changes, go together in the first packet whatever their size. A pause after
-   * each packet; each is encoded as it is made. Nothing is stored here.
+   * children, so that a reader of the first packets never holds a page without its parent. The pages the
+   * replica holds already, with their parents among the changes, go together in the first packet whatever
+   * their size: a move is never cut in two. A pause after each packet (none when `calm`); each is encoded as
+   * it is made. Nothing is stored here.
    */
-  private async packaged(replica: Replica, changes: Record<string, unknown>, sizeOf: (id: string) => number, signal: AbortSignal, first: readonly string[] = [], calm = false) {
+  private async packaged(replica: Replica, changes: Record<string, unknown>, sizeOf: (id: string) => number, signal: AbortSignal, calm = false) {
+    const has = (id: string) => Object.hasOwn(changes, id);
     const parentOf = (id: string) => {
       const n = changes[id] as { parentId?: unknown } | null;
       return n && typeof n === 'object' && typeof n.parentId === 'string' ? n.parentId : null;
     };
     const lead = new Set<string>();
-    for (const id of first) for (let cur: string | null = id; cur !== null && cur in changes && !lead.has(cur); cur = parentOf(cur)) lead.add(cur);
+    for (const id of Object.keys(changes)) {
+      if (!replica.record(id)) continue;
+      for (let cur: string | null = id; cur !== null && has(cur) && !lead.has(cur); cur = parentOf(cur)) lead.add(cur);
+    }
     const portions: string[][] = [treeOrder([...lead], parentOf)];
     let total = [...lead].reduce((sum, id) => sum + sizeOf(id), 0);
     for (const id of treeOrder(Object.keys(changes).filter((id) => !lead.has(id)), parentOf)) {
@@ -1554,10 +1560,10 @@ export class SyncEngine {
           });
         }
         const notes = new Map(read.notes);
-        const changes: Record<string, unknown> = {};
+        // Ids are data: no prototype to meet one.
+        const changes: Record<string, unknown> = Object.create(null);
         for (const id of read.pending) changes[id] = notes.has(id) ? parseRaw(notes.get(id)) : null;
-        // Pages the replica holds go together in the first packet: a move is never cut in two.
-        const mine = await this.packaged(replica, changes, (id) => size(notes.get(id)), signal, read.pending.filter((id) => replica.record(id)), attempt > RESTLESS);
+        const mine = await this.packaged(replica, changes, (id) => size(notes.get(id)), signal, attempt > RESTLESS);
         // Own edits first, then the snapshots, as if their packets arrived together with the pulled ones.
         const took = [];
         for (const t of pulled.takes) if (!covers(replica.applied(), t.clock)) took.push(replica.takeIn(t));
