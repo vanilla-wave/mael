@@ -201,11 +201,17 @@ export function reconcileParents(notes: Notes, stored: Notes, dirty: Set<string>
   const moved = new Set([...dirty].filter((id) => notes[id].parentId !== stored[id]?.parentId));
   // A carried index has no cycle, so which link a cycle would lose does not arise.
   const index = indexes.get(notes) ?? build(notes, moved);
+  let changed = false;
   for (const id of dirty) {
     const parentId = index.parent.get(id) ?? null;
-    if (notes[id].parentId !== parentId) notes[id] = { ...notes[id], parentId };
+    if (notes[id].parentId === parentId) continue;
+    notes[id] = { ...notes[id], parentId };
+    changed = true;
   }
-  indexes.set(notes, index);
+  // An index is kept only for the notes it was worked out from: a link rewritten here (one that closed a
+  // loop, for one) can change where other notes stand, and they are indexed afresh when first asked.
+  if (changed) indexes.delete(notes);
+  else indexes.set(notes, index);
 }
 
 export function indexOf(notes: Notes): Index {

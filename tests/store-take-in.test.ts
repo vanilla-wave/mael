@@ -405,6 +405,42 @@ test('a read of every note that had to wait never runs beside a save: typing dur
   assert.equal(store.status(), 'saved');
 });
 
+test('a save started right after a sync commit lets the commit be taken in first', async () => {
+  const inner = memoryBackend();
+  const { backend, reads } = counted(inner);
+  const store = await openStoreWith(notebook(6), backend, options);
+  await store.flush();
+  reads.all = 0;
+  reads.some = [];
+  store.update('n3', { title: 'Набрано' });
+  await commit(inner, { put: [['n1', json(page('n1', null, 1, 'Из облака'))]] });
+  await store.flush();
+  await settle();
+  assert.equal(reads.all, 0);
+  assert.deepEqual(reads.some, [['n1']]);
+  assert.equal(JSON.parse(inner.data.notes.get('n3') as string).title, 'Набрано');
+});
+
+test('a local move that a sync move turns into a loop is dropped, and the tree index follows', async () => {
+  const inner = memoryBackend();
+  const store = await openStoreWith(notebook(6), inner, options);
+  await store.flush();
+  // Here n1 goes under n2, unsaved; the cloud puts n2 under n1.
+  store.move('n1', 'n2');
+  const before = store.getSnapshot();
+  assert.ok(children(before, 'n2').some((n) => n.id === 'n1'), 'the tree is indexed before the commit');
+  await commit(inner, { put: [['n2', json({ ...before.notes.n2, parentId: 'n1', updatedAt: 9 })]] });
+  await settle();
+  const after = store.getSnapshot();
+  assert.equal(after.notes.n2.parentId, 'n1');
+  assert.equal(after.notes.n1.parentId, null, 'the local move is dropped');
+  const fresh = { ...after, notes: { ...after.notes } };
+  for (const id of [null, ...Object.keys(after.notes)]) {
+    assert.deepEqual(children(after, id).map((n) => n.id), children(fresh, id).map((n) => n.id), `children of ${id}`);
+  }
+  for (const id of Object.keys(after.notes)) assert.equal(parentOf(after, id), parentOf(fresh, id), `parent of ${id}`);
+});
+
 test('other tabs take in only what a commit changed; a message of an older version reloads every note', async () => {
   const factory = new IDBFactory();
   const make = () => indexedDbBackend('tabs-take-in', factory);
@@ -462,6 +498,8 @@ type Side = {
   readsFail: boolean;
   /** Runs once, as the next write starts: typing while it runs. */
   duringWrite: (() => void) | null;
+  /** Called as any write starts. */
+  onWrite: (() => void) | null;
   journal: WriteBatch[];
   reads: { all: number; some: number };
 };
@@ -495,8 +533,7 @@ function view(side: Side) {
     status: store.status(),
     storage: store.storageState(),
     unreadable: JSON.parse(store.unreadableData()).sort(),
-    // The same batches; the order of ids within one follows the order the pages became unsaved.
-    journal: side.journal.map((b) => ({ ...b, put: [...b.put].sort(), remove: [...b.remove].sort(), previous: b.previous && [...b.previous].sort() })),
+    journal: side.journal,
     stored: {
       notes: [...side.inner.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)),
       pending: [...side.inner.data.pending].sort(),
@@ -507,7 +544,7 @@ function view(side: Side) {
 
 async function side(seed: Snapshot, full: boolean, now: () => number): Promise<Side> {
   const inner = memoryBackend();
-  const s = { inner, failNext: false, readsFail: false, duringWrite: null, journal: [] as WriteBatch[], reads: { all: 0, some: 0 } } as Side;
+  const s = { inner, failNext: false, readsFail: false, duringWrite: null, onWrite: null, journal: [] as WriteBatch[], reads: { all: 0, some: 0 } } as Side;
   const failed = () => Promise.reject(new Error('Read failed'));
   const backend: SyncBackend = {
     ...inner,
@@ -515,6 +552,7 @@ async function side(seed: Snapshot, full: boolean, now: () => number): Promise<S
     load: () => (s.readsFail ? failed() : (s.reads.all++, inner.load())),
     loadNotes: (ids) => (s.readsFail ? failed() : (s.reads.some++, inner.loadNotes(ids))),
     write: (batch) => {
+      s.onWrite?.();
       const during = s.duringWrite;
       s.duringWrite = null;
       during?.();
@@ -585,6 +623,9 @@ function syncChange(rnd: () => number, stored: Map<string, unknown>, shown: Snap
   return { put: [...unique].filter(([id]) => !remove.includes(id)), remove: [...new Set(remove)] };
 }
 
+// Two stores, one that takes changes in and one that reloads every note, meet the same steps. A loss both
+// share passes: the aimed tests above guard the defects fixed so far, the default seeds find none of them.
+// SEEDS and STEPS make longer runs.
 test('random sequences: after every step the store shows what a reload of every note shows', async (t) => {
   const webCrypto = globalThis.crypto;
   const original = webCrypto.randomUUID;
@@ -632,7 +673,15 @@ test('random sequences: after every step the store shows what a reload of every 
               ...(clear ? { clear: read.pending } : {}), ...c,
             });
           };
-          const saving = whileSaving ? s.store.flush() : null;
+          // The commit comes once the save has begun writing, at the same point in both stores: a save that
+          // landed between the commit's read and its write in one store only would make the two differ.
+          let saving: Promise<void> | null = null;
+          if (whileSaving) {
+            const begun = new Promise<void>((resolve) => (s.onWrite = resolve));
+            saving = s.store.flush();
+            await Promise.race([begun, saving]);
+            s.onWrite = null;
+          }
           await commitOn(change, 0).catch(() => {});
           if (twice) await commitOn(twice, 1).catch(() => {});
           // Retry pressed while the store reads or saves.

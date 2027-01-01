@@ -434,7 +434,7 @@ class LocalStore implements Store {
         // Changes heard together are taken in together, in whatever order they came.
         await null;
         // Let a running write settle first, so it cannot restore an older base afterwards.
-        await this.idle();
+        if (this.loading || this.flushing) await this.idle();
       } finally {
         // Whatever happened, the next commit is heard: a tab that stays deaf shows old notes for good.
         this.outdated = false;

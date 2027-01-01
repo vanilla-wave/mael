@@ -965,7 +965,8 @@ test('a reload that leaves only the selection unsaved drops the close journal of
 test('a journal rewritten while its replay receipt is read is kept, not removed with the old one', async (t) => {
   const localStorage = journalStorage(t);
   const make = () => indexedDbBackend('rewritten-journal', indexedDB, IDBKeyRange);
-  await (await openStoreWith(seed(), make(), options)).flush();
+  // Stores opened before `reader` hear no commit: only `reader` can replay the journal at the next one.
+  await (await openStoreWith(seed(), { ...make(), watch: undefined }, options)).flush();
   const { revision } = await make().load();
   const legacy = 'rewritten-journal:pending:v1tab';
   const batch = (title: string): WriteBatch => ({
@@ -973,7 +974,7 @@ test('a journal rewritten while its replay receipt is read is kept, not removed 
   });
   const first = JSON.stringify([batch('Черновик А')]);
   localStorage.setItem(legacy, first);
-  await openStoreWith(seed(), make(), options);
+  await openStoreWith(seed(), { ...make(), watch: undefined }, options);
   // The replaying tab died after its receipt committed, before it removed the journal.
   localStorage.setItem(legacy, first);
   // The version 1 tab, still open, rewrites its journal while the next tab reads the receipt.
@@ -996,18 +997,27 @@ test('a journal rewritten while its replay receipt is read is kept, not removed 
   assert.ok(Object.values(later.notes).some((n) => n.title === 'Черновик А, потом Б'), 'the newer draft is recovered, not dropped');
 });
 
-test('an unreadable journal of another tab costs one read of every note, not one per sync commit', async (t) => {
-  const localStorage = journalStorage(t);
-  const inner = indexedDbBackend('unreadable-journal', indexedDB, IDBKeyRange);
-  let all = 0;
-  const store = await openStoreWith(seed(), { ...inner, load: () => (all++, inner.load()) }, options);
-  await store.flush();
-  localStorage.setItem('unreadable-journal:pending:broken', '{не журнал');
-  for (let i = 1; i <= 3; i++) {
-    all = 0;
-    await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака ' + i))]] });
-    await until(() => store.getSnapshot().notes.b.title === 'Из облака ' + i);
-    assert.equal(all, i === 1 ? 1 : 0, `commit ${i}`);
-  }
-  assert.equal(store.unreadableCount(), 1);
-});
+for (const locks of [true, false]) {
+  test(`an unreadable or empty journal of another tab costs one read of every note, not one per sync commit${locks ? '' : ', without Web Locks'}`, async (t) => {
+    const localStorage = journalStorage(t);
+    if (!locks) {
+      const navigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+      t.after(() => (navigator ? Object.defineProperty(globalThis, 'navigator', navigator) : Reflect.deleteProperty(globalThis, 'navigator')));
+    }
+    const name = 'unreadable-journal-' + locks;
+    const inner = indexedDbBackend(name, indexedDB, IDBKeyRange);
+    let all = 0;
+    const store = await openStoreWith(seed(), { ...inner, load: () => (all++, inner.load()) }, options);
+    await store.flush();
+    localStorage.setItem(name + ':pending:broken', '{не журнал');
+    localStorage.setItem(name + ':pending:empty', '');
+    for (let i = 1; i <= 3; i++) {
+      all = 0;
+      await commit(inner, { put: [['b', json(page('b', null, 1, 'Из облака ' + i))]] });
+      await until(() => store.getSnapshot().notes.b.title === 'Из облака ' + i);
+      assert.equal(all, i === 1 ? 1 : 0, `commit ${i}`);
+    }
+    assert.equal(store.unreadableCount(), 1);
+  });
+}

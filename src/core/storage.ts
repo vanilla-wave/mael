@@ -195,8 +195,12 @@ export function indexedDbBackend(
     if (!journal) return false;
     const storage = journal;
     try {
-      return Object.keys(storage).some((id) => id.startsWith(prefix) && id !== key &&
-        (!locks || !awaited.has(id)) && unreadable.get(id) !== storage.getItem(id));
+      return Object.keys(storage).some((id) => {
+        if (!id.startsWith(prefix) || id === key || (locks && awaited.has(id))) return false;
+        // An empty one holds nothing to replay, as in recover().
+        const raw = storage.getItem(id);
+        return !!raw && unreadable.get(id) !== raw;
+      });
     } catch {
       return false;
     }
