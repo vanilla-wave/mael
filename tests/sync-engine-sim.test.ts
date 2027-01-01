@@ -291,11 +291,11 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       clearTimer: (t) => void timers.delete(t as object),
     });
     // What this tab's pulls brought from the cloud: listed to read, or read. "synced" must have applied it.
-    const engine = tab.engine as unknown as { pull: (...a: unknown[]) => Promise<{ pull: { packets: Record<string, { ids: string[] }> } }> };
+    const engine = tab.engine as unknown as { pull: (...a: unknown[]) => Promise<{ files: Record<string, { ids: string[] }> }> };
     const pull = engine.pull.bind(engine);
     engine.pull = async (...a) => {
       const pulled = await pull(...a);
-      for (const f of Object.values(pulled.pull.packets)) for (const id of f.ids) (tab.seen ??= new Set()).add(id);
+      for (const f of Object.values(pulled.files)) for (const id of f.ids) (tab.seen ??= new Set()).add(id);
       return pulled;
     };
     return tab;
@@ -329,7 +329,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const devices = [await makeDevice(1, false, 5), await makeDevice(2), await makeDevice(1, true)];
   const stateOf = (d: Device) => {
     const raw = d.backend.data.records.get('state');
-    return raw ? (JSON.parse(raw) as { device: string; clock: Record<string, number>; waiting: unknown[]; cloud: { packets: object } }) : null;
+    return raw ? (JSON.parse(raw) as { device: string; clock: Record<string, number>; waiting: unknown[]; files: object }) : null;
   };
   const live = (d: Device) => d.tabs.filter((t) => !t.dead);
   const bg = (p: Promise<unknown>) => void p.catch(() => {});
@@ -402,7 +402,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       if (d.backend.data.pending.size) problems.push(`${when}: synced with ${d.backend.data.pending.size} pending`);
       if (unsent.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unsent.length} packets not in the cloud`);
 
-      if (state && (state.waiting.length || Object.keys(state.cloud.packets).length)) {
+      if (state && (state.waiting.length || Object.keys(state.files).length)) {
         problems.push(`${when}: synced with packets missing or unread`);
       }
     }
@@ -653,12 +653,13 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     }
     return top;
   };
-  /** Synced, or damaged only by a packet nobody holds. */
+  /** Synced, or damaged only by a packet nobody holds, or one after it. */
   const done = (d: Device) => {
     const status = holder(d)?.engine.status();
     if (status?.state === 'synced') return true;
     const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(status?.file ?? '');
-    return status?.state === 'damaged' && !!m && orphans()[m[1]] === Number(m[2]);
+    // A device may hold the orphan's successor, waiting: it names the next one missing.
+    return status?.state === 'damaged' && !!m && orphans()[m[1]] <= Number(m[2]);
   };
   // Every device has seen every packet in the cloud: without a sync() at the end, the last upload
   // reaches the others on their next interval.
@@ -684,6 +685,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     before = cloud.size;
   }
   assert.deepEqual(problems, [], `seed ${seed}`);
+
   assert.ok(rounds < 60, `seed ${seed}: devices settle (${devices.map((d) => holder(d)?.engine.status().state).join(', ')})`);
   const notes = (d: Device) => JSON.stringify([...d.backend.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)));
   const top = tops();
@@ -757,6 +759,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     assert.ok(done(d), `seed ${seed}: synced at the very end`);
   }
   const joined = JSON.stringify([...fresh.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)));
+
   assert.equal(joined, notes(devices[0]), `seed ${seed}: a new device gets every note (${deletions} files deleted)`);
 }
 
