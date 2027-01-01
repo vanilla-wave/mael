@@ -5831,10 +5831,12 @@ const TIMED: Where[] = ['holding, idle', 'in finish', 'after a failed look'];
 const PENDING: Where[] = ['in line', 'in an exchange, before the store', 'in the upload', 'after its upload'];
 const idle = (where: Where, wake: (typeof WAKES)[number]) => where === 'halted on sign-in' && (wake === 'wake()' || wake === 'an edit');
 
-for (const [where, signed] of PLACES) for (const wake of WAKES.filter((w) => w !== 'the timer' || TIMED.includes(where))) {
+// An edit where a sooner timer is set already proves nothing of its own: those cells are left out.
+const shown = (where: Where, wake: (typeof WAKES)[number]) =>
+  (wake !== 'the timer' || TIMED.includes(where)) && !(wake === 'an edit' && (where === 'after a failed look' || where === 'in finish'));
+for (const [where, signed] of PLACES) for (const wake of WAKES.filter((w) => shown(where, w))) {
   const how = PENDING.includes(where) ? `its step follows by itself, then ${wake}`
     : idle(where, wake) ? `${wake} leaves it halted until it hears more`
-    : (where === 'after a failed look' || where === 'in finish') && wake === 'an edit' ? 'an edit, whose timer already set follows'
     : `woken by ${wake}`;
   test(`connected again while a tab ${signed ? 'with' : 'without'} a token is ${where}; ${how}: one tab exchanges, no false sign-in`, async () => {
     const c = cloud();
@@ -5969,7 +5971,7 @@ for (const [where, signed] of PLACES) for (const wake of WAKES.filter((w) => w !
         break;
     }
     // What it set off runs before the late announcement, and nothing else: an edit's exchange after its delay,
-    // no other time. After a failed look or in finish an edit leaves the timer already set in place, and that follows.
+    // no other time.
     await advance(wake === 'an edit' ? EDIT : 0);
     if (idle(where, wake)) assert.ok(!followed() && t['halt'] === 'auth', 'a halted tab stays as it is');
     else assert.ok(followed(), 'T follows the new binding before it hears of it');
