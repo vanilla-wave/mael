@@ -20,8 +20,13 @@ export type PageChange =
   | { id: string; base: Clock; purged: true }
   | { id: string; root: true; note: Note; after?: Clock };
 
-/** Immutable once packaged. A version id is (device, seq); sequence numbers of a device are contiguous from 1. */
-export type Packet = { format: number; kind: 'packet'; device: string; seq: number; pages: PageChange[] };
+/**
+ * Immutable once packaged. A version id is (device, seq); sequence numbers of a device are contiguous from 1.
+ * `more`: packets of the same group follow. A group is one commit cut into packets: a device's packets from
+ * the one after a packet without `more` up to the next one without it. Readers apply a group whole or not at
+ * all; a packet without the flag after one without it is a group of one.
+ */
+export type Packet = { format: number; kind: 'packet'; device: string; seq: number; more?: true; pages: PageChange[] };
 
 /** A page change together with the packet it came in. A root has no packet of its own: device '' and seq 0. */
 export type Version = { device: string; seq: number; base: Clock; fields: string[]; note: Note | null; root?: true; after?: Clock };
@@ -188,7 +193,8 @@ export function parsePacket(json: string): Parsed<Packet> {
   if (!record(raw)) return { ok: false, error: 'malformed' };
   const v = version(raw.format);
   if (v !== 'ok') return { ok: false, error: v };
-  if (raw.kind !== 'packet' || !isDevice(raw.device) || !isSeq(raw.seq) || !Array.isArray(raw.pages)) {
+  if (raw.kind !== 'packet' || !isDevice(raw.device) || !isSeq(raw.seq) || !Array.isArray(raw.pages) ||
+      (raw.more !== undefined && raw.more !== true)) {
     return { ok: false, error: 'malformed' };
   }
   const pages: PageChange[] = [];
@@ -204,7 +210,7 @@ export function parsePacket(json: string): Parsed<Packet> {
     seen.add(change.id);
     pages.push(wireChange(change));
   }
-  return { ok: true, value: { format: raw.format as number, kind: 'packet', device: raw.device, seq: raw.seq, pages } };
+  return { ok: true, value: { format: raw.format as number, kind: 'packet', device: raw.device, seq: raw.seq, ...(raw.more ? { more: true as const } : {}), pages } };
 }
 
 export function encodePacket(packet: Packet): string {

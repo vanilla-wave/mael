@@ -14,6 +14,9 @@ import { SyncEngine } from '../src/sync/engine';
 import { CloudError, memoryProvider, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
 
+/** A packet's name without the mark that more of its group follow: device and number alone. */
+const plainName = (name: string) => name.replace(/\.more\.json$/, '.json');
+
 const INTERVAL = 600_000;
 const EDIT = 3000;
 const ticks = async (n = 40) => {
@@ -224,8 +227,8 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         cloud.set(file.id, { name, text: new TextDecoder().decode(data) });
         if (/^[psr]\./.test(name) && (contents.get(name) ?? new TextDecoder().decode(data)) !== new TextDecoder().decode(data)) problems.push(`${label}: ${name} uploaded with other content`);
         contents.set(name, contents.get(name) ?? new TextDecoder().decode(data));
-        ever.add(name);
-        uploaded.add(name + '\n' + new TextDecoder().decode(data));
+        ever.add(plainName(name));
+        uploaded.add(plainName(name) + '\n' + new TextDecoder().decode(data));
         if (/^[sr]\./.test(name)) {
           for (const [dev, top] of Object.entries((JSON.parse(new TextDecoder().decode(data)) as { clock: Record<string, number> }).clock)) {
             for (let i = 1; i <= top; i++) if (!ever.has(`p.${dev}.${i}.json`)) problems.push(`${label}: snapshot ${name} covers p.${dev}.${i}, never uploaded`);
@@ -399,13 +402,23 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         const ok = only.engine['dirty'] ? shown > 0 && shown <= expected + 1 : shown === expected;
         if (!ok) problems.push(`${when}: unsent ${shown}, storage ${expected}`);
       }
+      // A part of a group whose last packet is not among `names`: for whoever knows those, not there yet.
+      const unfinished = (name: string, names: Iterable<string>) => {
+        const m = /^p\.([^.]+)\.(\d+)\.more\.json$/.exec(name);
+        return !!m && ![...names].some((n) => {
+          const e = /^p\.([^.]+)\.(\d+)\.json$/.exec(n);
+          return e?.[1] === m[1] && Number(e[2]) > Number(m[2]);
+        });
+      };
+      const known = state ? [...Object.keys(state.files), ...(state.waiting as Array<{ device: string; seq: number; more?: boolean }>).map((p) => `p.${p.device}.${p.seq}${p.more ? '.more' : ''}.json`)] : [];
       // A tab that says synced (holding the lock or not) has applied every packet its pulls brought that is still
-      // in the cloud and readable.
+      // in the cloud and readable, but for a group not all up.
       for (const t of state ? live(d) : []) {
         if (t.engine.status().state !== 'synced') continue;
+        const seen = [...(t.seen ?? [])].map((id) => cloud.get(id)?.name ?? '');
         const unapplied = [...(t.seen ?? [])].filter((id) => !unreadable.has(id)).map((id) => cloud.get(id)?.name ?? '').filter((name) => {
-          const [, dev, seq] = /^p\.([^.]+)\.(\d+)\.json$/.exec(name) ?? [];
-          return dev && Number(seq) > (state!.clock[dev] ?? 0);
+          const [, dev, seq] = /^p\.([^.]+)\.(\d+)(?:\.more)?\.json$/.exec(name) ?? [];
+          return dev && Number(seq) > (state!.clock[dev] ?? 0) && !unfinished(name, [...seen, ...known]);
         });
         if (unapplied.length) problems.push(`${when}: device ${devices.indexOf(d)} tab ${d.tabs.indexOf(t)} synced with ${unapplied[0]} seen and not applied`);
       }
@@ -421,7 +434,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       if (d.backend.data.pending.size) problems.push(`${when}: synced with ${d.backend.data.pending.size} pending`);
       if (unsent.length) problems.push(`${when}: device ${devices.indexOf(d)} synced with ${unsent.length} packets not in the cloud`);
 
-      if (state && (state.waiting.length || Object.keys(state.files).length)) {
+      if (state && (state.waiting.length || Object.keys(state.files).some((name) => !unfinished(name, known)))) {
         problems.push(`${when}: synced with packets missing or unread`);
       }
     }
@@ -666,7 +679,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
    */
   const orphans = () => {
     const out: Record<string, number> = {};
-    const names = new Set([...cloud.values()].map((f) => f.name));
+    const names = new Set([...cloud.values()].map((f) => plainName(f.name)));
     const held = (dev: string, seq: number) => devices.some((d) => (stateOf(d)?.clock[dev] ?? 0) >= seq) ||
       [...cloud.values()].some((f) => /^[sr]\./.test(f.name) && ((JSON.parse(f.text) as { clock: Record<string, number> }).clock[dev] ?? 0) >= seq);
     for (const name of ever) {
@@ -682,9 +695,18 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     // Packets built on one nobody holds wait on every device alike, for ever.
     const waits = (name: string) => Object.keys(lost).length > 0 && devices.every((d) =>
       (stateOf(d)?.waiting as Array<{ device: string; seq: number }> | undefined)?.some((p) => `p.${p.device}.${p.seq}.json` === name));
+    const names = new Set([...cloud.values()].map((f) => f.name));
+    // A part of a group counts once the rest of its group, up to its last packet, is there before the orphan.
+    const whole = (dev: string, seq: number) => {
+      for (let s = seq + 1; s < (lost[dev] ?? Infinity); s++) {
+        if (names.has(`p.${dev}.${s}.json`)) return true;
+        if (!names.has(`p.${dev}.${s}.more.json`)) return false;
+      }
+      return false;
+    };
     for (const f of cloud.values()) {
-      const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(f.name);
-      if (m && Number(m[2]) < (lost[m[1]] ?? Infinity) && !waits(f.name)) top[m[1]] = Math.max(top[m[1]] ?? 0, Number(m[2]));
+      const m = /^p\.([^.]+)\.(\d+)(\.more)?\.json$/.exec(f.name);
+      if (m && Number(m[2]) < (lost[m[1]] ?? Infinity) && !waits(plainName(f.name)) && (!m[3] || whole(m[1], Number(m[2])))) top[m[1]] = Math.max(top[m[1]] ?? 0, Number(m[2]));
     }
     return top;
   };
@@ -692,7 +714,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const done = (d: Device) => {
     const status = holder(d)?.engine.status();
     if (status?.state === 'synced') return true;
-    const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(status?.file ?? '');
+    const m = /^p\.([^.]+)\.(\d+)(?:\.more)?\.json$/.exec(status?.file ?? '');
     // A device may hold the orphan's successor, waiting: it names the next one missing.
     return status?.state === 'damaged' && !!m && orphans()[m[1]] <= Number(m[2]);
   };

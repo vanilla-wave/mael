@@ -161,7 +161,7 @@ async function run(seed: number, steps: number) {
   const snaps = async () => { const out: Record<string, number>[] = []; for (const f of files.values()) if (/^[rs]\./.test(f.name)) out.push(JSON.parse(new TextDecoder().decode(await inner.read(f.id))).clock); return out; };
   let live: Record<string, number>[] = [];
   const lostForGood = (d: Device) => {
-    const m = /^p\.(.+)\.(\d+)\.json$/.exec(d.engine.status().file ?? '');
+    const m = /^p\.(.+?)\.(\d+)(?:\.more)?\.json$/.exec(d.engine.status().file ?? '');
     if (d.engine.status().state !== 'damaged' || !m) return false;
     const seq = Number(m[2]);
     if ([...files.values()].some((f) => f.name === d.engine.status().file)) return false;

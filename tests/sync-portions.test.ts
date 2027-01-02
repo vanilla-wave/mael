@@ -1,12 +1,12 @@
-// Joining packages the pages here into several packets of about `portion` bytes, made in memory with a pause
-// after each, parents before their children; then one storage commit, as one packet was. Pages the replica
-// holds go together in the first packet. Whatever the number of packets, own pages meet the cloud's as
-// concurrent versions, and the notes, copies and ids are those of one packet. Other commits are one packet.
+// Joining packages the pages here in one step of the replica, cut into packets of about `portion` bytes, with a
+// pause after each; then one storage commit, as one packet was. All the packets it stores are one group, which
+// readers take in whole (see sync-groups.test.ts). Whatever the number of packets, own pages meet the cloud's as
+// concurrent versions, and the notes, copies and ids are those of one packet.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type SyncCommit } from '../src/core';
 import { SyncEngine, boundAccount } from '../src/sync/engine';
-import { Replica, parsePacket, type Packet } from '../src/sync/merge';
+import { parsePacket, type Packet } from '../src/sync/merge';
 import { CloudError, memoryProvider, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
 
@@ -282,7 +282,7 @@ test('an interrupted first upload goes on after a restart, each packet sent once
   assert.equal(new Set(sent).size, sent.length, 'nothing sent twice');
 });
 
-test('a second device joins while the first is still sending, and the count before connecting holds', async () => {
+test('a second device joins while the first is still sending: the group not all up is not counted, and it all arrives', async () => {
   const provider = memoryProvider();
   const pages = Array.from({ length: 20 }, (_, i) => note('r' + String(i).padStart(2, '0'), 'Страница ' + i, i ? 'r00' : null));
   const x = device(provider, pages, 1);
@@ -295,8 +295,8 @@ test('a second device joins while the first is still sending, and the count befo
   };
   await x.engine.connect();
   const y = device(provider, [note('own', 'Своя')], 1);
-  // The count before connecting is what the cloud holds now, in many packets.
-  assert.deepEqual(await y.engine.preview(), { here: 1, cloud: 6 });
+  // The count before connecting: a group whose last packet is not up yet is not there yet.
+  assert.deepEqual(await y.engine.preview(), { here: 1, cloud: 0 });
   await y.engine.connect();
   open = true;
   await settle(provider, [x, y]);
@@ -304,18 +304,6 @@ test('a second device joins while the first is still sending, and the count befo
   assert.equal(Object.keys(shown(y)).length, 21);
   assert.equal(y.engine.status().unsent, 0);
 });
-
-/** A small generator of the same numbers for the same seed. */
-function numbers(seed: number) {
-  let a = seed >>> 0;
-  const next = () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  return { next, pick: <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)] };
-}
 
 const write = async (d: Device, put: Note[], remove: string[] = []) =>
   d.backend.write({ put: put.map((n) => [n.id, JSON.stringify(n)]), remove, revision: (await d.backend.load()).revision });
@@ -511,51 +499,6 @@ test('a save at every pause while the packets are made: the join ends, nothing l
   assert.deepEqual(shown(z), shown(y));
 });
 
-/**
- * After every prefix of `own`, read in order by a reader that holds `before`: pages whose parent is in the
- * notebook `parents` but not there yet. A loop of parents has no order: its pages are left out.
- */
-function orphans(before: readonly Packet[], own: readonly Packet[], parents: Map<string, string | null>) {
-  const looped = (id: string) => {
-    const seen = new Set<string>();
-    for (let cur: string | null | undefined = id; cur != null && parents.has(cur); cur = parents.get(cur)) {
-      if (seen.has(cur)) return cur === id || seen.has(id);
-      seen.add(cur);
-    }
-    return false;
-  };
-  const reader = Replica.create('reader');
-  reader.receive([...before]);
-  const found: string[] = [];
-  for (const p of [...own].sort((a, b) => a.seq - b.seq)) {
-    reader.receive([p]);
-    const notes = reader.materialize();
-    for (const n of Object.values(notes)) {
-      // The parent the page names as the reader holds it, a page of the notebook not there yet.
-      const parent = n.parentId;
-      if (parent && parents.has(parent) && !notes[parent] && !looped(n.id)) found.push(`${n.id} before ${parent} (packet ${p.seq})`);
-    }
-  }
-  return found;
-}
-
-test('every prefix of a large first connection is a closed tree: no page comes before its parent', async () => {
-  for (let seed = 1; seed <= 30; seed++) {
-    const r = numbers(seed);
-    const ids = Array.from({ length: 25 }, (_, i) => 'q' + String(i).padStart(2, '0'));
-    // Parents anywhere in id order, some missing, a loop now and then.
-    const tree = ids.map((id) => note(id, id, r.next() < 0.75 ? r.pick([...ids, 'gone']) : null, 'т'.repeat(Math.floor(r.next() * 300))));
-    for (const n of tree) if (n.parentId === n.id) n.parentId = null;
-    const provider = memoryProvider();
-    const x = device(provider, tree, 1 + Math.floor(r.next() * 600));
-    await x.engine.connect();
-    await settle(provider, [x]);
-    const first = await packets(provider);
-    const parents = new Map<string, string | null>(tree.map((n) => [n.id, n.parentId]));
-    assert.deepEqual(orphans([], first, parents), [], `seed ${seed}: first connection`);
-  }
-});
-
 test('a device that joins in the middle of a first upload shows no page without its parent, and a page edited there keeps its place', async () => {
   const provider = memoryProvider();
   const create = provider.create;
@@ -694,21 +637,6 @@ test('a join with a page whose parent is named like a built-in property sends ev
     for (let i = 0; i < 4; i++) await z.engine.sync();
     assert.equal(shown(z).b.title, 'B ' + parentId);
   }
-});
-
-test('a page there already, moved under a new page while a join packs, goes in the first new packet with its parent', async () => {
-  const provider = memoryProvider();
-  let pauses = 0;
-  const pages = ['p1', 'p2', 'p3', 'p4', 'p5'].map((id) => note(id, id));
-  const x = device(provider, pages, 1, undefined, async () => {
-    // p1 is packed already; its new parent is a new page whose id sorts last.
-    if (++pauses === 2) await write(x, [note('zz', 'New parent'), note('p1', 'p1', 'zz')]);
-  });
-  await x.engine.connect();
-  await settle(provider, [x]);
-  const parents = new Map<string, string | null>([...pages.map((n) => [n.id, n.parentId] as [string, string | null]), ['zz', null], ['p1', 'zz']]);
-  assert.deepEqual(orphans([], await packets(provider), parents), []);
-  assert.equal(shown(x).p1.parentId, 'zz');
 });
 
 test('a stored page whose id is "__proto__" is reported and stays pending, after the first connection and after a restart', async () => {

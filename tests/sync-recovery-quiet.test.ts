@@ -174,7 +174,7 @@ async function run(seed: number) {
     const c = S(d).clock;
     for (const f of files.values()) { const m = /^p\.(.+)\.(\d+)\.json$/.exec(f.name); if (m && Number(m[2]) === (c[m[1]] ?? 0) + 1 && !S(d).waiting.some((p: any) => p.device === m[1] && p.seq === Number(m[2]))) await fail(`UNREAD ${f.name}`); if (/^r/.test(f.name)) { const sc = JSON.parse(new TextDecoder().decode(await inner.read(f.id))).clock; for (const k in sc) if ((c[k] ?? 0) < sc[k]) await fail(`UNTAKEN ${f.name}`); } }
     if (!['synced', 'damaged'].includes(d.engine.status().state)) await fail(`STATE ${d.engine.status().state}`);
-    if (d.engine.status().state === 'damaged') { const m = /^p\.(.+)\.(\d+)\.json$/.exec(d.engine.status().file ?? ''); if (!m || [...files.values()].some((f) => f.name === d.engine.status().file) || devs.some((x) => (S(x).clock[m[1]] ?? 0) >= Number(m[2]))) await fail('DAMAGED ' + d.engine.status().file); }
+    if (d.engine.status().state === 'damaged') { const m = /^p\.(.+?)\.(\d+)(?:\.more)?\.json$/.exec(d.engine.status().file ?? ''); if (!m || [...files.values()].some((f) => f.name === d.engine.status().file) || devs.some((x) => (S(x).clock[m[1]] ?? 0) >= Number(m[2]))) await fail('DAMAGED ' + d.engine.status().file); }
   }
   const same = async (w: string) => { for (const d of devs) if (names(d).join() !== names(devs[0]).join()) await fail(`${w} differ ${d.name}`); };
   await same('PRESENT'); 

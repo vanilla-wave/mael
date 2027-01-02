@@ -372,6 +372,20 @@ export class Replica {
     changes: Record<string, Note | null | undefined>, seed?: Record<string, Note>,
     earlier?: Record<string, readonly ShippedText[]>,
   ): { packet: Packet | null; delta: Delta; rejected: string[] } {
+    const { packets, delta, rejected } = complete(this.committing(changes, seed, earlier));
+    return { packet: packets[0] ?? null, delta, rejected };
+  }
+
+  /**
+   * commit(), a step per page, as one change however it is cut: with `cut`, the pages go in packets of about
+   * `cut.bytes` each (by `cut.size` of each page id, a page whole), one group, every packet but the last with
+   * `more`. Every page change is made on the replica as it was before, as in one packet; only the sequence
+   * numbers differ.
+   */
+  *committing(
+    changes: Record<string, Note | null | undefined>, seed?: Record<string, Note>,
+    earlier?: Record<string, readonly ShippedText[]>, cut?: { bytes: number; size: (id: string) => number },
+  ): Generator<void, { packets: Packet[]; delta: Delta; rejected: string[] }> {
     const pages: PageChange[] = [];
     const rejected: string[] = [];
     const add = (id: string, ...list: PageChange[]) => {
@@ -379,6 +393,7 @@ export class Replica {
       else rejected.push(id);
     };
     for (const id of Object.keys(changes).sort()) {
+      yield;
       const local = changes[id];
       const current = this.notes.get(id);
       const shown = this.output(id);
@@ -433,12 +448,24 @@ export class Replica {
     const tx = this.begin();
     // Storage holds the local notes: return whatever the merge shows differently, such as a time alone.
     for (const id of Object.keys(changes)) if (!left.has(id)) tx.prior.set(id, changes[id] ?? undefined);
-    let packet: Packet | null = null;
-    if (pages.length) {
-      packet = { format: FORMAT, kind: 'packet', device: this.device, seq: this.next, pages };
-      this.apply(packet, tx);
+    // A page's root and its change stay together: neither can wait for its own packet.
+    const portions: PageChange[][] = [];
+    let total = 0;
+    let last: string | undefined;
+    for (const change of pages) {
+      if (change.id !== last) {
+        const size = cut ? cut.size(change.id) : 0;
+        if (!portions.length || (cut && total + size > cut.bytes)) [portions[portions.length], total] = [[], 0];
+        total += size;
+      }
+      portions[portions.length - 1].push(change);
+      last = change.id;
     }
-    return { packet, delta: this.end(tx), rejected };
+    const packets = portions.map((list, i): Packet => ({
+      format: FORMAT, kind: 'packet', device: this.device, seq: this.next + i, ...(i < portions.length - 1 ? { more: true as const } : {}), pages: list,
+    }));
+    for (const p of packets) yield* this.applying(p, tx);
+    return { packets, delta: yield* this.ending(tx), rejected };
   }
 
   /**
@@ -501,12 +528,9 @@ export class Replica {
     for (let progress = true; progress;) {
       progress = false;
       for (const device of new Set([...this.queue.values()].map((p) => p.device))) {
-        for (;;) {
-          const key = device + '.' + ((this.clock[device] ?? 0) + 1);
-          const p = this.queue.get(key);
-          if (!p || !this.ready(p)) break;
-          this.queue.delete(key);
-          this.apply(p, tx);
+        for (let group = this.group(device); group; group = this.group(device)) {
+          for (const p of group) this.queue.delete(versionKey(p));
+          for (const p of group) this.apply(p, tx);
           progress = true;
         }
       }
@@ -534,8 +558,21 @@ export class Replica {
 
   // ---- internals ---------------------------------------------------------------------------
 
-  private ready(p: Packet): boolean {
-    return p.pages.every((c) => Object.entries('root' in c ? c.after ?? {} : c.base).every(([d, s]) => (this.clock[d] ?? 0) >= s));
+  /**
+   * The next group of `device` when it can go: every packet of it here, from the one after the last applied up
+   * to one without `more`, and everything any of them is made on applied or an earlier packet of the group.
+   */
+  private group(device: string): Packet[] | null {
+    const group: Packet[] = [];
+    for (let seq = (this.clock[device] ?? 0) + 1; ; seq++) {
+      const p = this.queue.get(device + '.' + seq);
+      if (!p) return null;
+      group.push(p);
+      if (!p.more) break;
+    }
+    const ready = group.every((p) => p.pages.every((c) => Object.entries('root' in c ? c.after ?? {} : c.base)
+      .every(([d, s]) => (this.clock[d] ?? 0) >= s || (d === device && s < p.seq))));
+    return ready ? group : null;
   }
 
   /**
@@ -565,7 +602,13 @@ export class Replica {
   }
 
   private apply(p: Packet, tx: Tx) {
+    complete(this.applying(p, tx));
+  }
+
+  /** apply(), a step per page. */
+  private *applying(p: Packet, tx: Tx): Generator<void> {
     for (const change of p.pages) {
+      yield;
       const old = [...(this.pages.get(change.id) ?? [])];
       let v: Version;
       if ('root' in change) {
@@ -613,11 +656,17 @@ export class Replica {
   }
 
   private end(tx: Tx): Delta {
+    return complete(this.ending(tx));
+  }
+
+  /** end(), a step per page changed. */
+  private *ending(tx: Tx): Generator<void, Delta> {
     // Loops can change only where an edge did; cut loops are checked again only then.
     if (tx.edges.size) this.breakCycles(tx, [...tx.edges, ...this.broken]);
     const put: Note[] = [];
     const remove: string[] = [];
     for (const id of [...tx.prior.keys()].sort()) {
+      yield;
       const before = tx.prior.get(id);
       const after = this.output(id);
       if (same(before, after)) continue;
