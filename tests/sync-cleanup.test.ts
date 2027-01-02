@@ -52,6 +52,8 @@ function world() {
   /** Recovery snapshots written, by device and time; reads of recovery snapshots, by device. */
   const recWrites: Array<{ by: string; at: number }> = [];
   const recReads = new Map<string, number>();
+  /** Reads of snapshots, by device, time and length. */
+  const snapReads: Array<{ by: string; at: number; size: number }> = [];
   /** Hooks a test sets: what a read of an id gives; what happens after a removal. */
   const hooks: { read?: (d: Device, id: string, data: Uint8Array) => Uint8Array; removed?: (d: Device) => Promise<void> } = {};
   /** Removals nothing needs to cover: an R that never read back, removed by its maker. */
@@ -68,6 +70,7 @@ function world() {
       changes: (cursor, signal) => call(() => inner.changes(cursor, signal)),
       read: (id, signal) => call(async () => {
         if (cloud.get(id)?.name.startsWith('r.')) recReads.set(d.name, (recReads.get(d.name) ?? 0) + 1);
+        if (/^[sr]\./.test(cloud.get(id)?.name ?? '')) snapReads.push({ by: d.name, at: clock.now, size: cloud.get(id)!.text.length });
         const data = await inner.read(id, signal);
         return hooks.read ? hooks.read(d, id, data) : data;
       }),
@@ -207,7 +210,7 @@ function world() {
   }
 
   const names = () => [...cloud.values()].map((f) => f.name);
-  return { passUntil, excused, clock, cloud, ever, removed, problems, recWrites, recReads, hooks, devices, device, reopen, pass, edit, history, end, names, notes, set person(v: boolean) { person = v; } };
+  return { passUntil, excused, clock, cloud, ever, removed, problems, recWrites, recReads, snapReads, hooks, devices, device, reopen, pass, edit, history, end, names, notes, set person(v: boolean) { person = v; } };
 }
 
 type World = ReturnType<typeof world>;
@@ -239,7 +242,9 @@ test('cleanup: R rests, then what it covers goes; R, the newest packet of every 
   await w.pass(REST - 30 * MIN, 10 * MIN);
   assert.equal(w.removed.length, 0, 'nothing removed while R rests');
   await w.pass(30 * MIN, 10 * MIN);
-  assert.ok(a.whys.includes('done'), a.whys.join(' '));
+  assert.ok(w.removed.length > 0, 'removals once R has rested');
+  // Snapshots a few a go: the round ends a rest or two later.
+  await w.passUntil('the round ends', () => a.whys.includes('done'));
   assert.ok(w.removed.length >= ABOVE, `${w.removed.length} files removed`);
   assert.ok(w.cloud.size < before);
   // The newest packet of every device id is still there.
@@ -568,4 +573,28 @@ test('cleanup: the newest packet R covers of a device stays, though a newer one 
   assert.ok(removedBy(w, a).some((x) => x.name.startsWith(`p.${dev}.`)));
   assert.ok(w.names().includes(`p.${dev}.${clock[dev]}.json`), 'the newest packet R covers stays');
   await w.end('newest covered');
+});
+
+test('cleanup: a go reads snapshots for no more than R\'s length twice; the rest are read in later goes', async () => {
+  const w = world();
+  // B writes a housekeeping snapshot every 4 packets: ten of them under R, each about as long as R.
+  const { a, b, c } = await three(w, { b: { cleanup: false, snapshotEvery: 4 } });
+  await w.history([b, c], ABOVE + 10);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  const r = w.cloud.get(stateOf(a).clean!.id)!;
+  const rest = w.snapReads.length;
+  const under = w.names().filter((n) => n.startsWith('s.') && Number(n.split('.')[1]) <= Number(r.name.split('.')[1])).length;
+  assert.ok(under >= 6, `${under} snapshots under R`);
+  await w.passUntil('the round ends', () => a.whys.includes('done'));
+  const reads = w.snapReads.slice(rest).filter((x) => x.by === 'A');
+  // One go at a time: reads a rest apart belong to different goes.
+  const goes: number[] = [];
+  for (const x of reads) {
+    if (!goes.length || x.at - reads[reads.indexOf(x) - 1].at > REST / 2) goes.push(0);
+    goes[goes.length - 1] += x.size;
+  }
+  assert.ok(goes.length >= 3, `${goes.length} goes`);
+  for (const bytes of goes) assert.ok(bytes <= 2 * r.text.length + r.text.length, `${bytes} read in a go, R ${r.text.length}`);
+  assert.equal(w.names().filter((n) => n.startsWith('s.') && Number(n.split('.')[1]) <= Number(r.name.split('.')[1])).length, 0, 'every snapshot R covers went');
+  await w.end('snapshots a few a go');
 });

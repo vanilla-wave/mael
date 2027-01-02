@@ -157,9 +157,10 @@ type Recovery = { name: string; clock: Clock };
 
 /**
  * A cleanup round: its R (file id, name, what it covers, its length and checksum), when it was written or the last go
- * of removals stopped with files left, and when the go under way began (0: none).
+ * of removals stopped with files left, when the go under way began (0: none), and the snapshots read that R does not
+ * cover, not read again.
  */
-type Round = { id: string; name: string; clock: Clock; at: number; size: number; sum: string; started: number };
+type Round = { id: string; name: string; clock: Clock; at: number; size: number; sum: string; started: number; kept?: string[] };
 
 /**
  * Why the last look at cleanup did nothing more, or what it did: off; busy (something unsent or pending, a debt, a
@@ -2233,16 +2234,19 @@ export class SyncEngine {
       this.cleaned = { why, removed };
       await this.keep({ clean: null, cleanAt: this.now() + rest }, signal);
     };
+    let kept = round.kept ?? [];
     const stop = async (removed: number) => {
       this.cleaned = { why: 'cut', removed };
-      await this.keep({ clean: { ...round, at: this.now(), started: 0 } }, signal);
+      await this.keep({ clean: { ...round, at: this.now(), started: 0, kept } }, signal);
     };
     if (round.started) return stop(0);
     const listing = await this.drain(null, signal);
     const removed = new Set(listing.removed);
     const byName = new Map<string, string[]>();
+    const sizes = new Map<string, number>();
     for (const f of listing.files) {
       if (!removed.has(f.id) && !(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
+      sizes.set(f.id, f.size);
     }
     // Read again by id, not as the state remembers it: a larger recovery snapshot of this device drops R from the
     // live ones there, and R still covers what it covers. Gone, the round ends; not listed yet, it waits.
@@ -2253,10 +2257,12 @@ export class SyncEngine {
     if (back === null || back.length !== round.size || (await this.slices(checksum(back), signal)) !== round.sum) return end('gone');
     if (!byName.get(round.name)?.includes(round.id)) return void (this.cleaned.why = 'unlisted');
     const { packets, clash } = await this.packetsToGo(byName, round, signal);
-    // Snapshots are read only when the packets leave room for them.
-    const full = packets.length >= most;
-    const doomed = full ? packets : [...packets, ...(await this.snapshotsToGo(byName, round, state, clash, signal))];
-    if (!doomed.length) return end('done');
+    // Snapshots are read only when the packets leave room for them, and no more of them than R's length twice.
+    const snapshots = packets.length >= most ? null : await this.snapshotsToGo(byName, sizes, round, state, clash, signal);
+    const full = !snapshots || snapshots.left;
+    if (snapshots) kept = snapshots.kept;
+    const doomed = [...packets, ...(snapshots?.ids ?? [])];
+    if (!doomed.length) return full ? stop(0) : end('done');
     const started = this.now();
     if (!(await this.keep({ clean: { ...round, started } }, signal))) return void (this.cleaned.why = 'busy');
     let count = 0;
@@ -2314,40 +2320,48 @@ export class SyncEngine {
   }
 
   /**
-   * The snapshots a round removes: the housekeeping ones R covers, and the recovery ones R covers in a strict order,
-   * so that two rounds never remove each other's R; none of a maker in `clash`.
+   * The snapshots a go removes: the housekeeping ones R covers, and the recovery ones R covers in a strict order, so
+   * that two rounds never remove each other's R; none of a maker in `clash`. Each is read, as two installs under one
+   * id make clocks that do not grow one from the other: newest first, no more bytes than R's length twice in a go
+   * (one at least), and none whose name counts more packets than R covers. `left`: some were not read for that.
    */
-  private async snapshotsToGo(byName: Map<string, string[]>, round: Round, state: State, clash: Set<string>, signal: AbortSignal) {
+  private async snapshotsToGo(
+    byName: Map<string, string[]>, sizes: Map<string, number>, round: Round, state: State, clash: Set<string>, signal: AbortSignal,
+  ) {
     const clock = round.clock;
-    const snapshots: string[] = [];
-    const readClock = async (id: string) => {
-      const snap = await this.readSnapshot(id, signal).catch((e: unknown) => {
-        if (signal.aborted || e instanceof UpdateNeeded) throw e;
-        return null;
-      });
-      this.alive(signal);
-      return isSnapshot(snap) ? snap.clock : null;
-    };
-    // Every housekeeping snapshot is read: two installs under one id make clocks that do not grow one from the other.
+    const most = total(clock);
+    const kept = new Set(round.kept ?? []);
+    const found: Array<{ id: string; name: string; at: number; recovery: boolean }> = [];
     for (const [name, ids] of byName) {
-      const m = SNAPSHOT.exec(name);
-      if (!m || clash.has(m[2])) continue;
-      for (const id of ids) {
-        const c = await readClock(id);
-        if (c && covers(clock, c)) snapshots.push(id);
-      }
+      const m = SNAPSHOT.exec(name) ?? RECOVERY.exec(name);
+      if (!m || clash.has(m[2]) || Number(m[1]) > most) continue;
+      for (const id of ids) if (id !== round.id && !kept.has(id)) found.push({ id, name, at: Number(m[1]), recovery: name.startsWith('r.') });
     }
-    for (const [name, ids] of byName) {
-      const r = RECOVERY.exec(name);
-      if (!r || clash.has(r[2])) continue;
-      for (const id of ids) {
-        const c = state.recs[id]?.clock ?? (await readClock(id));
-        // Strictly under R, or the same and after R by name, then by id.
-        const after = !same(c, clock) || name > round.name || (name === round.name && id > round.id);
-        if (c && covers(clock, c) && after) snapshots.push(id);
+    found.sort((x, y) => y.at - x.at);
+    const ids: string[] = [];
+    let [spent, left] = [0, false];
+    for (const { id, name, recovery } of found) {
+      let c: Clock | null = recovery ? state.recs[id]?.clock ?? null : null;
+      if (!c) {
+        const size = sizes.get(id) ?? 0;
+        if (spent && spent + size > 2 * round.size) {
+          left = true;
+          continue;
+        }
+        spent += size;
+        const snap = await this.readSnapshot(id, signal).catch((e: unknown) => {
+          if (signal.aborted || e instanceof UpdateNeeded) throw e;
+          return null;
+        });
+        this.alive(signal);
+        c = isSnapshot(snap) ? snap.clock : null;
       }
+      // A recovery snapshot: strictly under R, or the same and after R by name, then by id.
+      const after = !recovery || !same(c, clock) || name > round.name || (name === round.name && id > round.id);
+      if (c && covers(clock, c) && after) ids.push(id);
+      else kept.add(id);
     }
-    return snapshots;
+    return { ids, left, kept: [...kept] };
   }
 
   /** Writes `patch` into the state if storage still holds this engine's commit; false when it moved. */
