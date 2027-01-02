@@ -85,6 +85,14 @@ export type SyncOptions = {
   /** In ms: a debt waits for removals to be quiet this long, so that a deletion reported in parts is one loss. */
   quiet?: number;
   /**
+   * Off by default: judge a debt by a full listing (see the head of this file) instead of writing a recovery snapshot
+   * for every debt the live ones do not cover. It rests on how long a listing may still show a removed file, which
+   * has not been measured on a real Google Drive account yet; once that check confirms no listing shows a removed
+   * file a day after its removal, it can be turned on. Off, the engine does what it did before: no memory of
+   * removals, no own time, no mark, a debt with a hole stays open.
+   */
+  judgeByListing?: boolean;
+  /**
    * In ms, three days: a listing answers for a debt only once the memory of removals ran this long. No listing shows
    * a removed file a day after its removal; three days are on the safe side of that. Counted in the engine's own
    * time, which runs no faster than real time (State.followed).
@@ -452,7 +460,7 @@ function parseRaw(raw: unknown): unknown {
 function readState(read: SyncRead): State | null {
   const raw = read.records.find(([key]) => key === STATE)?.[1];
   return raw
-    ? ({ debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: 0, looked: [], later: null, ...(JSON.parse(raw) as Partial<State>) } as State)
+    ? ({ debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: 0, looked: [], ...(JSON.parse(raw) as Partial<State>) } as State)
     : null;
 }
 
@@ -642,6 +650,7 @@ export class SyncEngine {
   private readonly snapshotEvery: number;
   private readonly quiet: number;
   private readonly linger: number;
+  private readonly judging: boolean;
   private readonly portion: number;
   private readonly locks: Pick<LockManager, 'request'> | null;
   private readonly lockName: string;
@@ -724,6 +733,7 @@ export class SyncEngine {
     this.snapshotEvery = options.snapshotEvery ?? 200;
     this.quiet = options.quiet ?? 60_000;
     this.linger = options.linger ?? 72 * HOUR;
+    this.judging = options.judgeByListing ?? false;
     this.portion = Math.max(1, options.portion ?? 1 << 20);
     const nav = (globalThis as { navigator?: { locks?: LockManager } }).navigator;
     this.locks = options.locks === undefined ? nav?.locks ?? null : options.locks;
@@ -1701,7 +1711,7 @@ export class SyncEngine {
     // The removals remembered, where a listing after the old cursor may still show them: gone for good.
     const unchecked = !!listing && (state.cursor === null || expired);
     // A removal the memory holds is gone for good, also for a listing after an expired cursor.
-    const looks = !!listing && remembers;
+    const looks = this.judging && !!listing && remembers;
     const memory = looks ? parseGone(await this.remembered(signal)) : null;
     const before = new Set(memory);
     const seen = [...(listing?.files ?? []), ...feeds.flatMap((f) => f.files)].filter((f) => !removed.has(f.id) && !before.has(f.id));
@@ -1885,7 +1895,7 @@ export class SyncEngine {
     let kept = false;
     try {
       // The removals remembered are read only when they change: removals came.
-      const memory = pulled.removed.length > 0;
+      const memory = this.judging && pulled.removed.length > 0;
       for (let attempt = 1; ; attempt++) {
         const read = await this.load(signal, [], { ...MERGE, ...(memory ? { records: [STATE, GONE] } : {}), since: written });
         this.alive(signal);
@@ -1982,16 +1992,17 @@ export class SyncEngine {
         // What of a judged debt only waited is owed again once applied, unless a recovery snapshot read brings it.
         const applied = replica.applied();
         const given = paid(pulled.recs);
-        const later = state.later && only(state.later, (d, s) => s > (applied[d] ?? 0));
-        const back = state.later && only(appliedOf(state.later, applied), (d, s) => s > (state.clock[d] ?? 0) && s > (given[d] ?? 0));
+        const later = this.judging && state.later ? only(state.later, (d, s) => s > (applied[d] ?? 0)) : state.later;
+        const back = this.judging && state.later ? only(appliedOf(state.later, applied), (d, s) => s > (state.clock[d] ?? 0) && s > (given[d] ?? 0)) : null;
         const opens = pulled.loss || !!pulled.owed || !!back;
         const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}, back ?? {}) : state.debt;
         const elsewhere = (state.place ?? null) !== this.place;
         const now = this.now();
-        const { anew, ids } = this.remember(state, pulled, read, memory);
+        const { anew, ids } = this.judging ? this.remember(state, pulled, read, memory) : { anew: false, ids: null };
         // Once a listing answers, nothing asks for the own time: it stops until the memory begins anew.
-        const { followed, stepped } = anew || !this.trusted(state) ? step(state, now, anew) : { followed: state.followed!, stepped: state.stepped! };
-        const gone = { cursor: pulled.cursor, since: anew ? followed : state.gone!.since };
+        const { followed, stepped } = !this.judging ? { followed: state.followed, stepped: state.stepped }
+          : anew || !this.trusted(state) ? step(state, now, anew) : { followed: state.followed!, stepped: state.stepped! };
+        const gone = !this.judging ? state.gone : { cursor: pulled.cursor, since: anew ? followed! : state.gone!.since };
         const next = this.settle({
           ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
           debtSince: opens && !(state.debt && state.debtSince) ? now : state.debtSince, debtAt: opens ? now : state.debtAt, checkAt: pulled.checkAt,
@@ -2147,7 +2158,7 @@ export class SyncEngine {
     // A debt before the stamp below, so that it sees the debt settled.
     if (this.owes(now, time)) {
       // What went up leaves storage before the judgement: a start that ends in it does not send it again.
-      const sent = outKeys(read).filter((key) => this.sent.has(key));
+      const sent = this.judging ? outKeys(read).filter((key) => this.sent.has(key)) : [];
       if (sent.length) {
         await this.dropSent(read, now, sent, now.synced, signal);
         read = await this.load(signal);
@@ -2211,7 +2222,7 @@ export class SyncEngine {
         await this.write({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen }, { ...make(state), gen });
       } catch (e) {
         this.alive(signal);
-        if (!(e instanceof StaleWrite) || attempt >= ATTEMPTS) {
+        if (!(e instanceof StaleWrite) || attempt >= (this.judging ? ATTEMPTS : 1)) {
           if (e instanceof StaleWrite) return false;
           throw e;
         }
@@ -2244,7 +2255,7 @@ export class SyncEngine {
     let there: There | null = null;
     // One listing per window, marked before it is made: a start that ends during it writes the recovery snapshot
     // the next time, without one, as before.
-    if (this.trusted(state) && !covers(paid(state.recs), appliedOf(state.debt, replica.applied())) && state.listing !== state.debtAt) {
+    if (this.judging && this.trusted(state) && !covers(paid(state.recs), appliedOf(state.debt, replica.applied())) && state.listing !== state.debtAt) {
       if (!(await this.commitState(read, (s) => ({ ...s, listing: s.debtAt }), signal))) return true;
       there = await this.listFor(state, signal);
       read = await this.load(signal);
@@ -2277,15 +2288,18 @@ export class SyncEngine {
       recs[file.id] = { name, clock };
     }
     // Settled for what it applied; what only waits is owed once applied, unless a recovery snapshot brings it.
-    const settled = !lost || covers(paid(recs), applied);
-    const rest = only(state.debt, (d, s) => s > (clock[d] ?? 0));
+    // Off: a debt goes only once the live recovery snapshots cover it all, a hole included, as before.
+    const settled = this.judging ? !lost || covers(paid(recs), applied) : covers(paid(recs), state.debt);
+    const rest = this.judging ? only(state.debt, (d, s) => s > (clock[d] ?? 0)) : null;
     const debt = settled ? null : state.debt;
     const later = settled && rest ? joined(state.later ?? {}, rest) : state.later;
     // Not settled: it waits for its own recovery snapshot to read, or an hour, and the next removal opens a window of its own.
     if (debt && same(recs, state.recs) && !state.debtSince) return true;
     // The judgement stands while no other engine committed: typing that got in first only asks for a fresh read.
     // A debt that stays keeps the mark of its listing, as its window's time goes to 0.
-    if (!(await this.commitState(read, (s) => ({ ...s, recs, debt, later, debtSince: 0, debtAt: 0, listing: s.listing === s.debtAt ? 0 : s.listing }), signal))) return true;
+    const make = (s: State): State => this.judging ? { ...s, recs, debt, later, debtSince: 0, debtAt: 0, listing: s.listing === s.debtAt ? 0 : s.listing }
+      : { ...s, recs, debt, debtSince: 0, debtAt: 0 };
+    if (!(await this.commitState(read, make, signal))) return true;
     // The status shows it now, not at the next exchange.
     const shown = await this.load(signal).catch(() => null);
     if (!signal.aborted) this.observe(shown);
