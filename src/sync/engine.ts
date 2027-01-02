@@ -464,17 +464,21 @@ function groupsOf(names: Iterable<string>): string[][] {
  */
 function hole(clock: Clock, packets: readonly Packet[], files: Record<string, Listed> = {}): string | undefined {
   const have = new Set(packets.map((p) => p.device + '.' + p.seq));
+  const parts = new Set(packets.filter((p) => p.more).map((p) => p.device + '.' + p.seq));
   const top = tops(packets);
-  const coming = (d: string, s: number) => {
+  const here = (d: string, s: number) => {
     const f = files[listedName(files, d, s)];
-    return !!f && !f.failed && !f.late;
+    return have.has(d + '.' + s) || (!!f && !f.failed && !f.late);
   };
+  const more = (d: string, s: number) => parts.has(d + '.' + s) || !!files[packetName(d, s, true)];
   for (const d of Object.keys(top).sort()) {
     let s = (clock[d] ?? 0) + 1;
-    while (have.has(d + '.' + s) || coming(d, s)) s++;
+    while (s <= top[d] && here(d, s)) s++;
     if (s <= top[d]) return listedName(files, d, s);
-    // What is needed ends in a group not all listed: the rest of it is missing.
-    if (top[d] > (clock[d] ?? 0) && files[packetName(d, s - 1, true)]) return packetName(d, s);
+    if (top[d] <= (clock[d] ?? 0)) continue;
+    // What is needed ends in a group not all listed: the rest of it is missing. A later group is not needed.
+    while (more(d, s - 1) && here(d, s)) s++;
+    if (more(d, s - 1)) return listedName(files, d, s);
   }
   return undefined;
 }

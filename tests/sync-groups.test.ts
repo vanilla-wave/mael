@@ -481,3 +481,62 @@ test('a packet made on a group whose last packet is gone for good names that pac
   assert.equal(y.engine.status().state, 'damaged');
   assert.equal(y.engine.status().file, 'p.F.2.json');
 });
+
+const upload = (c: ReturnType<typeof counted>, name: string, p: Packet) => c.inner.create(name, new TextEncoder().encode(encodePacket(p)));
+
+test('a later group of a device that is not all listed is no hole for what is needed before it', async () => {
+  const c = counted();
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  const x = Replica.create('X');
+  const plain = Array.from({ length: 51 }, (_, i) => x.commit({ ['x' + i]: note('x' + i, 'X ' + i) }).packet!);
+  const m = Replica.create('M');
+  m.receive(plain);
+  const edit = m.commit({ x50: note('x50', 'X 50, edited') }).packet!;
+  const { packets: later } = complete(x.committing({ u: note('u', 'U'), v: note('v', 'V') }, {}, {}, { bytes: 1, size: () => 1 }));
+  for (const p of plain) await upload(c, `p.X.${p.seq}.json`, p);
+  await upload(c, `p.X.${later[0].seq}.more.json`, later[0]);
+  await upload(c, 'p.M.1.json', edit);
+  const listings = c.listings();
+  // A batch: M's edit and the first of X's packets; the rest of what the edit needs is listed, then a group not all up.
+  await y.engine.sync();
+  assert.equal(y.engine.status().file, undefined, 'nothing missing');
+  assert.ok(!state(y).suspect, 'no relisting due');
+  await y.engine.sync();
+  assert.equal(y.engine.status().state, 'synced');
+  assert.equal(c.listings(), listings, 'nothing listed again');
+  assert.equal(shown(y).x50.title, 'X 50, edited');
+  assert.equal(shown(y).u, undefined);
+});
+
+test('a part of a group that timed out is on its way, under its own name, not missing', async () => {
+  const c = counted();
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  const x = Replica.create('X');
+  const { packets } = complete(x.committing({ a: note('a', 'A'), b: note('b', 'B'), c: note('c', 'C') }, {}, {}, { bytes: 1, size: () => 1 }));
+  const m = Replica.create('M');
+  m.receive(packets);
+  const edit = m.commit({ a: note('a', 'A, edited') }).packet!;
+  const ups: CloudFile[] = [];
+  for (const p of packets) ups.push(await upload(c, `p.X.${p.seq}${p.more ? '.more' : ''}.json`, p));
+  await upload(c, 'p.M.1.json', edit);
+  const read = c.provider.read;
+  let once = true;
+  c.provider.read = (id, signal) => {
+    if (id === ups[1].id && once) {
+      once = false;
+      return Promise.reject(new CloudError('offline', 'Timed out'));
+    }
+    return read(id, signal);
+  };
+  await y.engine.sync();
+  assert.equal(y.engine.status().file, undefined, 'nothing missing');
+  assert.deepEqual(shown(y), {});
+  for (let i = 0; i < 2; i++) {
+    clock.now += 3600_000;
+    await y.engine.sync();
+  }
+  assert.equal(y.engine.status().state, 'synced');
+  assert.equal(shown(y).a.title, 'A, edited');
+});
