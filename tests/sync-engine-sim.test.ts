@@ -2,7 +2,8 @@
 // a fake clock and fake timers; random edits, restarts, kills at awaits, disconnects, lost, late
 // and rate-limited answers, expired cursors, files that go missing and come back, files and the whole
 // folder deleted for good, a device away while that happens, and devices copied at any moment into a place
-// of their own (a restored backup, a copied profile) that go on beside the original. After every
+// of their own (a restored backup, a copied profile) that go on beside the original. Every device but one cleans
+// the folder (one as an app from before cleanup never does), in short rounds. After every
 // step the status may say "synced" only when storage agrees, no request goes out before the
 // cloud's retryAfter, and what a device applied never goes back. At the end, with faults off and
 // a flaky read left on, all devices agree, everything is uploaded, idle devices only check, and a
@@ -78,6 +79,8 @@ type Device = {
   committing: number;
   /** Where it runs: a copy runs in another place; null: unknown. Tabs started from now on take it. */
   place: string | null;
+  /** An app from before cleanup: it never removes a file. */
+  old?: boolean;
 };
 
 async function simulate(seed: number, steps: number, slow: boolean) {
@@ -145,6 +148,9 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const contents = new Map<string, string>();
   /** Files deleted for good, and when: the end check holds the devices to what is left. */
   let deletions = 0;
+  /** What cleanup removed; whether the person deleted a snapshot, which may take the cover of those. */
+  const cleaned: Array<{ name: string; text: string }> = [];
+  let snapshotsDeleted = false;
 
   function providerFor(tab: Tab, d: Pick<Device, 'refusesSnapshots' | 'awayUntil'>): CloudProvider {
     async function call<T>(op: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -233,7 +239,14 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
         }
         return file;
       }, signal),
-      remove: (id, signal) => call('remove', () => inner.remove(id, signal), signal),
+      remove: (id, signal) => call('remove', async () => {
+        await inner.remove(id, signal);
+        const f = cloud.get(id);
+        if (f) {
+          cloud.delete(id);
+          cleaned.push(f);
+        }
+      }, signal),
     };
   }
 
@@ -301,6 +314,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     tab.engine = new SyncEngine({
       backend: backendFor(tab, d), provider: providerFor(tab, d), account: 'google:1', locks: d.locks, place: d.place,
       random: rnd, editDelay: EDIT, interval: INTERVAL, snapshotEvery: d.snapshotEvery, now: () => clock.now,
+      cleanup: d.old ? false : { above: 3, rest: 3600_000, most: 8 },
       setTimer: (run, ms) => {
         const t = {};
         timers.set(t, { run, at: clock.now + ms });
@@ -320,7 +334,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     return tab;
   }
 
-  async function makeDevice(tabs: number, refusesSnapshots = false, snapshotEvery = 1e9): Promise<Device> {
+  async function makeDevice(tabs: number, refusesSnapshots = false, snapshotEvery = 1e9, old = false): Promise<Device> {
     const backend = memoryBackend();
     if (slow) {
       let turn: Promise<unknown> = Promise.resolve();
@@ -340,12 +354,12 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     }
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
-    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, awayUntil: 0, snapshotEvery, committing: 0, place: `place${places++}` };
+    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, awayUntil: 0, snapshotEvery, committing: 0, place: `place${places++}`, old };
     for (let i = 0; i < tabs; i++) d.tabs.push(tabFor(d));
     return d;
   }
 
-  const devices = [await makeDevice(1, false, 5), await makeDevice(2), await makeDevice(1, true)];
+  const devices = [await makeDevice(1, false, 5), await makeDevice(2), await makeDevice(1, true, 1e9, true)];
   const stateOf = (d: Device) => {
     const raw = d.backend.data.records.get('state');
     return raw ? (JSON.parse(raw) as { device: string; clock: Record<string, number>; waiting: unknown[]; files: object }) : null;
@@ -365,6 +379,16 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   const holder = (d: Device) => live(d).find((t) => t.engine['held'] as boolean);
 
   function check(when: string) {
+    // Every packet cleanup removed is covered by a recovery snapshot still in the cloud, and every snapshot it
+    // removed by one too, unless the person deleted snapshots.
+    if (!snapshotsDeleted) {
+      const recs = [...cloud.values()].filter((f) => f.name.startsWith('r.')).map((f) => (JSON.parse(f.text) as { clock: Record<string, number> }).clock);
+      for (const c of cleaned) {
+        const m = /^p\.([^.]+)\.(\d+)\.json$/.exec(c.name);
+        const clock: Record<string, number> = m ? { [m[1]]: Number(m[2]) } : (JSON.parse(c.text) as { clock: Record<string, number> }).clock;
+        if (!recs.some((r) => Object.entries(clock).every(([k, v]) => (r[k] ?? 0) >= v))) problems.push(`${when}: cleanup removed ${c.name}, nothing covers it`);
+      }
+    }
     for (const d of devices) {
       if (typing.has(d)) continue;
       // On, connected, not halted: a job, a timer, or a wait for the lock. Otherwise nobody calls again.
@@ -530,6 +554,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       what = rnd() < 0.3 ? 'folder deleted' : 'files deleted';
       const ids = [...cloud.keys()].filter(() => what === 'folder deleted' || rnd() < 0.3);
       for (const id of ids) {
+        if (/^[sr]\./.test(cloud.get(id)!.name)) snapshotsDeleted = true;
         cloud.delete(id);
         await inner.remove(id);
       }
@@ -736,6 +761,18 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   // goes by, so a snapshot held back after a failure (housekeeping, at most once an hour) is written.
   flaky = 0;
   for (let i = 0; i < 7; i++) {
+    clock.now += INTERVAL;
+    fire();
+    await ticks(slow ? 400 : 40);
+  }
+  // A cleanup round under way ends first, and the debts its removals open are settled and read: its rest, its
+  // removals and the recovery snapshots they bring are no idle exchange.
+  const cleaning = () => devices.some((d) => {
+    const state = stateOf(d) as { clean?: unknown; debt?: unknown } | null;
+    return state?.clean || state?.debt;
+  });
+  for (let i = 0, after = 0; i < 30 && after < 2; i++) {
+    after = cleaning() ? 0 : after + 1;
     clock.now += INTERVAL;
     fire();
     await ticks(slow ? 400 : 40);

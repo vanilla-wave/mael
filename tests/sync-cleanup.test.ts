@@ -1,0 +1,439 @@
+// Cleanup of the cloud folder, with the real engine over one memory cloud, a fake clock and fake timers. After
+// every step: every packet cleanup removed is covered by a recovery snapshot still in the cloud (unless the person
+// deleted files). At the end: every device holds the same notes, every packet ever uploaded reached every device,
+// and a brand-new device that joins gets every note.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { memoryBackend, openStoreWith, type Store } from '../src/core';
+import { SyncEngine, type SyncOptions } from '../src/sync/engine';
+import { Replica } from '../src/sync/merge';
+import { CloudError, memoryProvider, type CloudProvider } from '../src/sync/provider';
+import { notes as seedNotes } from './sync-seed';
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+const REST = HOUR;
+const ABOVE = 30;
+const ticks = async (n = 60) => {
+  for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+type Clock = Record<string, number>;
+const clockOf = (text: string) => (JSON.parse(text) as { clock: Clock }).clock;
+const PACKET = /^p\.([^.]+)\.(\d+)\.json$/;
+
+type Device = {
+  name: string;
+  backend: ReturnType<typeof memoryBackend>;
+  store: Store;
+  engine: SyncEngine;
+  /** Every request fails as offline. */
+  away: boolean;
+  /** Every request from the n-th on never answers: the app is closed there. */
+  closeAt: number;
+  calls: number;
+  options: Partial<SyncOptions>;
+  /** What cleanupReport() said after each step, when it changed. */
+  whys: string[];
+};
+
+function world() {
+  const clock = { now: 1e12 };
+  const timers = new Map<object, { run: () => void; at: number; device: Device }>();
+  const inner = memoryProvider({ pageSize: 50 });
+  /** The cloud as it is: id → name and text. */
+  const cloud = new Map<string, { name: string; text: string }>();
+  /** Every packet name uploaded. */
+  const ever = new Set<string>();
+  /** What cleanup removed, and whether the person deleted a snapshot since. */
+  const removed: Array<{ name: string; text: string; by: string; at: number }> = [];
+  let person = false;
+  const problems: string[] = [];
+  /** Recovery snapshots written, by device and time; reads of recovery snapshots, by device. */
+  const recWrites: Array<{ by: string; at: number }> = [];
+  const recReads = new Map<string, number>();
+  /** Hooks a test sets: what a read of an id gives; what happens after a removal. */
+  const hooks: { read?: (d: Device, id: string, data: Uint8Array) => Uint8Array; removed?: (d: Device) => Promise<void> } = {};
+  /** Removals nothing needs to cover: an R that never read back, removed by its maker. */
+  const excused = new Set<string>();
+  const devices: Device[] = [];
+
+  const providerFor = (d: Device): CloudProvider => {
+    const call = async <T>(run: () => Promise<T>): Promise<T> => {
+      if (d.closeAt && ++d.calls >= d.closeAt) return new Promise<T>(() => {});
+      if (d.away) throw new CloudError('offline', 'Away');
+      return run();
+    };
+    return {
+      changes: (cursor, signal) => call(() => inner.changes(cursor, signal)),
+      read: (id, signal) => call(async () => {
+        if (cloud.get(id)?.name.startsWith('r.')) recReads.set(d.name, (recReads.get(d.name) ?? 0) + 1);
+        const data = await inner.read(id, signal);
+        return hooks.read ? hooks.read(d, id, data) : data;
+      }),
+      create: (name, data, signal) => call(async () => {
+        const file = await inner.create(name, data, signal);
+        const text = new TextDecoder().decode(data);
+        cloud.set(file.id, { name, text });
+        if (name.startsWith('p.')) ever.add(name);
+        if (name.startsWith('r.')) recWrites.push({ by: d.name, at: clock.now });
+        return file;
+      }),
+      remove: (id, signal) => call(async () => {
+        await inner.remove(id, signal);
+        const f = cloud.get(id);
+        if (f) {
+          cloud.delete(id);
+          removed.push({ ...f, by: d.name, at: clock.now });
+        }
+        await hooks.removed?.(d);
+      }),
+    };
+  };
+
+  const engineFor = (d: Device) => new SyncEngine({
+    backend: d.backend, provider: providerFor(d), account: 'google:1', locks: null, editDelay: 3000, interval: 10 * MIN,
+    snapshotEvery: 1e9, quiet: MIN, now: () => clock.now, cleanup: { above: ABOVE, rest: REST, most: 2000 },
+    setTimer: (run, ms) => {
+      const t = {};
+      timers.set(t, { run, at: clock.now + ms, device: d });
+      return t;
+    },
+    clearTimer: (t) => void timers.delete(t as object),
+    pause: () => new Promise<void>((resolve) => setImmediate(resolve)),
+    ...d.options,
+  });
+
+  async function device(name: string, options: Partial<SyncOptions> = {}, empty = false): Promise<Device> {
+    const backend = memoryBackend();
+    const store = await openStoreWith({ notes: empty ? {} : seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
+    await store.flush();
+    const d: Device = { name, backend, store, engine: null as never, away: false, closeAt: 0, calls: 0, options, whys: [] };
+    d.engine = engineFor(d);
+    devices.push(d);
+    return d;
+  }
+
+  /** The app starts again on the same storage: a new engine, the old one's timers gone. */
+  function reopen(d: Device) {
+    d.engine.stop();
+    for (const [t, v] of timers) if (v.device === d) timers.delete(t);
+    d.closeAt = 0;
+    d.calls = 0;
+    d.engine = engineFor(d);
+    d.engine.start();
+  }
+
+  function check(when: string) {
+    if (person) return;
+    const recs = [...cloud.values()].filter((f) => f.name.startsWith('r.')).map((f) => clockOf(f.text));
+    for (const r of removed) {
+      if (excused.has(r.name)) continue;
+      const m = PACKET.exec(r.name);
+      if (m && !recs.some((c) => (c[m[1]] ?? 0) >= Number(m[2]))) problems.push(`${when}: ${r.name} removed by ${r.by}, no recovery snapshot covers it`);
+      if (!m && /^[sr]\./.test(r.name) && !recs.some((c) => Object.entries(clockOf(r.text)).every(([k, v]) => (c[k] ?? 0) >= v))) {
+        problems.push(`${when}: ${r.name} removed by ${r.by}, nothing covers it`);
+      }
+    }
+  }
+
+  /** Time goes by `ms`, in steps of `by`: timers that are due fire, and the engines run. */
+  async function pass(ms: number, by = 1000, each?: (t: number) => Promise<void>) {
+    for (let t = 0; t < ms; t += by) {
+      await each?.(t);
+      clock.now += by;
+      for (const [timer, { run, at }] of [...timers]) if (at <= clock.now && timers.has(timer)) {
+        timers.delete(timer);
+        run();
+      }
+      await ticks();
+      check(`+${Math.round(t / 1000)} s`);
+      for (const d of devices) {
+        const why = d.engine.cleanupReport().why;
+        if (d.whys[d.whys.length - 1] !== why) d.whys.push(why);
+      }
+    }
+  }
+
+  /** Time goes by a minute at a time until `done` holds, two days at most. */
+  async function passUntil(what: string, done: () => boolean) {
+    for (let t = 0; !done(); t += MIN) {
+      if (t > 2 * DAY) assert.fail(`never: ${what}`);
+      await pass(MIN, MIN);
+    }
+  }
+
+  async function edit(d: Device, n = 1) {
+    for (let i = 0; i < n; i++) {
+      const notes = d.store.getSnapshot().notes;
+      const ids = Object.keys(notes).filter((id) => !notes[id].deletedAt);
+      if (i % 7 === 0) d.store.create(null);
+      else d.store.update(ids[(i * 13 + d.name.length) % ids.length], { title: `${d.name} ${clock.now} ${i}` });
+      await d.store.flush();
+      d.engine.edited();
+    }
+  }
+
+  /** Each of `typists` makes a packet: an edit, then the exchange after it. */
+  async function history(typists: Device[], packets: number) {
+    for (let i = 0; i < packets; i++) {
+      await edit(typists[i % typists.length]);
+      await pass(4000, 4000);
+    }
+  }
+
+  const notes = (d: Device) => JSON.stringify([...d.backend.data.notes].sort(([a], [b]) => (a < b ? -1 : 1)));
+  const stateOf = (d: Device) => JSON.parse(d.backend.data.records.get('state') ?? 'null') as { clock: Clock } | null;
+
+  /** Everyone back, a few quiet intervals, then the end checks and a brand-new device. */
+  async function end(label: string) {
+    assert.deepEqual(problems, [], label);
+    for (const d of devices) d.away = false;
+    for (let i = 0; i < 8; i++) {
+      await pass(10 * MIN + 1, 10 * MIN + 1);
+      for (const d of devices) await d.engine.sync();
+    }
+    assert.deepEqual(problems, [], label);
+    for (const d of devices) assert.equal(notes(d), notes(devices[0]), `${label}: ${d.name} holds the same notes`);
+    for (const name of ever) {
+      const [, dev, seq] = PACKET.exec(name)!;
+      for (const d of devices) assert.ok((stateOf(d)?.clock[dev] ?? 0) >= Number(seq), `${label}: ${name} reached ${d.name}`);
+    }
+    const fresh = await device('fresh', { cleanup: false }, true);
+    devices.pop();
+    await fresh.engine.connect();
+    fresh.engine.stop();
+    assert.equal(notes(fresh), notes(devices[0]), `${label}: a new device gets every note`);
+  }
+
+  const names = () => [...cloud.values()].map((f) => f.name);
+  return { passUntil, excused, clock, cloud, ever, removed, problems, recWrites, recReads, hooks, devices, device, reopen, pass, edit, history, end, names, notes, set person(v: boolean) { person = v; } };
+}
+
+type World = ReturnType<typeof world>;
+
+/** A and B connected, B and C making history until A is to begin a round. */
+async function three(w: World, options: { a?: Partial<SyncOptions>; b?: Partial<SyncOptions>; c?: Partial<SyncOptions> } = {}) {
+  const a = await w.device('A', options.a);
+  const b = await w.device('B', options.b ?? { cleanup: false });
+  const c = await w.device('C', options.c ?? { cleanup: false });
+  for (const d of [a, b, c]) {
+    await d.engine.connect();
+    await w.pass(1000);
+  }
+  return { a, b, c };
+}
+
+test('cleanup: R rests, then what it covers goes; R, the newest packet of every id and what came after R stay', async () => {
+  const w = world();
+  // B writes a housekeeping snapshot every 10 packets.
+  const { a, b, c } = await three(w, { b: { cleanup: false, snapshotEvery: 10 } });
+  assert.equal(a.engine.cleanupReport().why, 'few');
+  await w.history([b, c], ABOVE + 5);
+  await w.pass(10 * MIN, 10 * MIN);
+  assert.equal(a.engine.cleanupReport().why, 'resting', 'R written, resting');
+  // While R rests: packets and a snapshot R does not cover.
+  await w.history([b, c], 15);
+  const after = w.names().filter((n) => n.startsWith('s.')).sort((x, y) => Number(y.split('.')[1]) - Number(x.split('.')[1]))[0];
+  const before = w.cloud.size;
+  await w.pass(REST - 30 * MIN, 10 * MIN);
+  assert.equal(w.removed.length, 0, 'nothing removed while R rests');
+  await w.pass(30 * MIN, 10 * MIN);
+  assert.ok(a.whys.includes('done'), a.whys.join(' '));
+  assert.ok(w.removed.length >= ABOVE, `${w.removed.length} files removed`);
+  assert.ok(w.cloud.size < before);
+  // The newest packet of every device id is still there.
+  for (const d of [a, b, c]) {
+    const id = (JSON.parse(d.backend.data.records.get('state')!) as { device: string }).device;
+    const top = Math.max(...[...w.ever].filter((n) => n.startsWith(`p.${id}.`)).map((n) => Number(PACKET.exec(n)![2])), 0);
+    if (top) assert.ok(w.names().includes(`p.${id}.${top}.json`), `the newest packet of ${d.name} stays`);
+  }
+  assert.ok(w.names().some((n) => n.startsWith('r.')), 'R stays');
+  assert.ok(w.removed.some((r) => r.name.startsWith('s.')), 'snapshots R covers go');
+  assert.ok(w.names().includes(after), `${after}, written after R, stays`);
+  await w.end('one round');
+});
+
+test('cleanup: an R wrong by one page deletes nothing, and never goes up', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  const snapshot = Replica.prototype.snapshot;
+  // The fault: A's snapshot for R leaves out one page.
+  let faulty = false;
+  Replica.prototype.snapshot = function (this: Replica) {
+    const s = snapshot.call(this);
+    return faulty && this.device === (JSON.parse(a.backend.data.records.get('state')!) as { device: string }).device ? { ...s, pages: s.pages.slice(1) } : s;
+  };
+  try {
+    faulty = true;
+    await w.history([b, c], ABOVE + 5);
+    await w.pass(REST + 30 * MIN, 10 * MIN);
+    faulty = false;
+  } finally {
+    Replica.prototype.snapshot = snapshot;
+  }
+  assert.ok(a.whys.includes('refused') && !a.whys.includes('resting'), a.whys.join(' '));
+  assert.equal(w.removed.length, 0);
+  assert.equal(w.recWrites.length, 0, 'no R went up');
+  await w.end('R wrong');
+});
+
+test('cleanup: an R that reads back otherwise is removed at once, and nothing else goes', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  w.hooks.read = (d, id, data) => {
+    const name = w.cloud.get(id)?.name ?? '';
+    if (d !== a || !name.startsWith('r.')) return data;
+    w.excused.add(name);
+    return data.slice(0, data.length - 1);
+  };
+  await w.history([b, c], ABOVE + 5);
+  await w.pass(REST + 30 * MIN, 10 * MIN);
+  w.hooks.read = undefined;
+  assert.deepEqual(w.removed.map((r) => r.name[0]), ['r'], 'only the R that did not read back');
+  await w.end('R read back otherwise');
+});
+
+for (const expired of [false, true]) {
+  test(`cleanup: a phone away for months with unsent edits${expired ? ', its cursor expired' : ''}`, async () => {
+    const w = world();
+    const { a, b, c } = await three(w);
+    c.away = true;
+    // Edits on the phone, on versions whose packets go while it is away.
+    await w.edit(c, 5);
+    await w.history([a, b], ABOVE * 3);
+    for (let day = 0; day < 90; day++) {
+      await w.history([a, b], 2);
+      await w.pass(DAY, 2 * HOUR);
+    }
+    assert.ok(w.removed.some((r) => r.name.startsWith('p.')), 'packets went meanwhile');
+    if (expired) {
+      const inner = c.engine as unknown as { cloud: CloudProvider };
+      const changes = inner.cloud.changes;
+      let once = true;
+      inner.cloud.changes = (cursor, signal) => (cursor !== null && once ? ((once = false), Promise.reject(new CloudError('cursor', 'Expired'))) : changes(cursor, signal));
+    }
+    c.away = false;
+    c.engine.wake();
+    await w.pass(30 * MIN, 30_000);
+    await w.end('phone back');
+    // Its edits are everywhere.
+    const titles = (d: Device) => Object.values(d.store.getSnapshot().notes).map((n) => n.title);
+    for (const d of [a, b]) assert.ok(titles(d).some((t) => t.startsWith('C ')), `the phone's edits reached ${d.name}`);
+  });
+}
+
+test('cleanup: two cleaners at once never remove each other\'s R', async () => {
+  const w = world();
+  const { a, b, c } = await three(w, { b: {} });
+  await w.history([c], ABOVE + 5);
+  await w.pass(REST + 30 * MIN, 10 * MIN);
+  assert.ok(a.whys.includes('done') && b.whys.includes('done'), `${a.whys} / ${b.whys}`);
+  assert.ok(w.names().some((n) => n.startsWith('r.')), 'an R stays');
+  await w.end('two cleaners');
+});
+
+test('cleanup: the person deletes files, R among them, in the middle of the removals', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  let n = 0;
+  w.hooks.removed = async () => {
+    if (++n !== 5) return;
+    w.person = true;
+    // Through the cloud itself, as the person does in Drive: R and every third file.
+    const ids = [...w.cloud.keys()].filter((id, i) => w.cloud.get(id)!.name.startsWith('r.') || i % 3 === 0);
+    const provider = a.engine as unknown as { cloud: CloudProvider };
+    for (const id of ids) await provider.cloud.remove(id);
+  };
+  await w.pass(REST + 30 * MIN, 10 * MIN);
+  w.hooks.removed = undefined;
+  assert.ok(n > 5, `${n} removals`);
+  await w.end('person deletes');
+});
+
+test('cleanup: R deleted by the person while it rests ends the round with nothing removed', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  w.person = true;
+  const provider = a.engine as unknown as { cloud: CloudProvider };
+  for (const [id, f] of w.cloud) if (f.name.startsWith('r.')) await provider.cloud.remove(id);
+  const before = w.removed.length;
+  await w.pass(REST + 30 * MIN, 10 * MIN);
+  assert.ok(a.whys.includes('gone'), a.whys.join(' '));
+  assert.equal(w.removed.filter((r) => r.by === 'A').length - before, 0, 'nothing removed');
+  await w.end('R deleted while it rests');
+});
+
+test('cleanup: the app closed at every step of a round, and opened again', async () => {
+  // How many requests an uninterrupted round makes, from its first one on.
+  const count = async (closeAt: number) => {
+    const w = world();
+    const { a, b, c } = await three(w);
+    await w.history([b, c], ABOVE + 5);
+    const start = a.calls;
+    if (closeAt) a.closeAt = start + closeAt;
+    else a.closeAt = 1e9;
+    await w.pass(REST + 30 * MIN, 10 * MIN);
+    const calls = a.calls - start;
+    if (closeAt) {
+      w.reopen(a);
+      await w.pass(REST * 2 + 30 * MIN, 10 * MIN);
+      await w.end(`closed at request ${closeAt}`);
+    }
+    return calls;
+  };
+  const all = await count(0);
+  assert.ok(all > 10, `${all} requests in a round`);
+  for (let k = 1; k <= all; k++) await count(k);
+});
+
+test('cleanup: an app without cleanup beside one that cleans', async () => {
+  const w = world();
+  const { b, c } = await three(w, { c: { cleanup: false } });
+  await w.history([b, c], ABOVE * 2);
+  await w.pass(REST + 30 * MIN, 10 * MIN);
+  assert.ok(w.removed.length > 0);
+  await w.history([b, c], 10);
+  await w.end('an app without cleanup');
+});
+
+test('cleanup: a round costs the others at most one recovery snapshot each while two people type', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE * 3);
+  const typing = async (t: number) => {
+    if (t % 10_000 === 0) await w.edit(b);
+    if (t % 13_000 === 0) await w.edit(c);
+  };
+  // B and C type every 10 and 13 s all through the round, and a removal takes 20 s: the round is longer than a
+  // debt window, and stops at its end.
+  let n = 0;
+  let edited = 0;
+  w.hooks.removed = async (d) => {
+    if (d !== a) return;
+    // An edit on the cleaner stops its removals; the round goes on inside its window.
+    if (++n === 3) {
+      await w.edit(a);
+      edited = w.clock.now;
+    }
+    await w.pass(20_000, 1000, typing);
+  };
+  // R is written and rests; typing begins before its rest ends, and goes on until the round is over.
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  await w.pass(REST - 10 * MIN, 10 * MIN);
+  const from = w.clock.now;
+  const writes = w.recWrites.length;
+  await w.pass(60 * MIN, 1000, typing);
+  w.hooks.removed = undefined;
+  assert.ok(a.whys.includes('cut'), a.whys.join(' '));
+  assert.ok(w.removed.some((r) => r.by === 'A' && r.at > edited + 1000), 'the round went on after the edit');
+  const mine = w.removed.filter((r) => r.by === 'A').length;
+  assert.ok(mine > 5 && mine < ABOVE * 3, `${mine} removed: the window ends the round`);
+  const during = w.recWrites.slice(writes).filter((x) => x.at >= from);
+  if (process.env.CLEANUP_REPORT) console.log(JSON.stringify({ removed: mine, written: during.map((x) => x.by), reads: Object.fromEntries(w.recReads) }));
+  for (const d of ['B', 'C']) assert.ok(during.filter((x) => x.by === d).length <= 1, `${d} wrote ${during.filter((x) => x.by === d).length}`);
+  await w.end('typing through a round');
+});
