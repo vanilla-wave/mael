@@ -264,26 +264,28 @@ function treeOrder(ids: readonly string[], parentOf: (id: string) => string | nu
 const LATELY = 8;
 
 /**
- * Of `ids` (what a commit packages), those that go in its last packet: the pending ones a person touched lately,
- * marked by one of the last writes storage logs (`recent`) that marked few pages. When a commit has to be repeated the last packet is made again, with
- * every page written since, and the packets before it stand.
+ * Of `ids` (what a commit packages), those that go in its last packet. The rule: a page goes last only with every
+ * page under it, and in store() every page the replica holds goes last (`held`); so the packets before hold
+ * whole new branches and nothing else, and a reader after any of them sees of the commit either nothing or all
+ * that one packet would show, beside new branches that arrive complete.
  *
- * A page another device may hold is packed once, as it is at the end: its versions meet that device's, and one
- * on top of an earlier one of its own could make a copy a single one does not. Touched lately, it goes in the
- * last packet alone: its readers hold it already, so a page under it may come before it. So a page written since
- * that an earlier packet holds is packed there at most once: packed anew, it is in the last one.
- * A new page (`fresh`: no reader can hold it) takes every page under it along, so that after any prefix of the
- * packets no page names a parent that is not there yet. Where it may go on top of its earlier version (`alone`),
- * those groups take about `budget` bytes at most (or one page alone), the largest go before: written since, such
- * a page is packed again on top, where nothing meets it, once more at each attempt at most. Elsewhere a group
- * goes last whatever its size, and a repetition costs more.
+ * What goes last beyond that only decides what is made again: when a commit has to be repeated the last packet
+ * is made again, with every page written since, and the packets before it stand. So the pending pages a person
+ * touched lately (marked by one of the last writes storage logs, `recent`, that marked few pages) go last too. A
+ * page another device may hold is packed once, as it is at the end: one on top of an earlier version of its own
+ * could make a copy a single one does not; so a page written since that an earlier packet holds is packed there
+ * at most once: packed anew, it is in the last one. A new page (`fresh`: no reader can hold it) touched lately
+ * goes last with its branch, except where it may go on top of its earlier version (`alone`): those branches take
+ * about `budget` bytes at most (or one page alone), the largest go before, and written since, such a page is
+ * packed again on top, where nothing meets it, once more at each attempt at most.
  */
 function lastOf(
-  recent: SyncRead['recent'], pending: ReadonlySet<string>, ids: Iterable<string>, has: (id: string) => boolean, parentOf: (id: string) => string | null,
-  sizeOf: (id: string) => number, budget: number, fresh: (id: string) => boolean, alone: (id: string) => boolean,
+  recent: SyncRead['recent'], pending: ReadonlySet<string>, ids: readonly string[], has: (id: string) => boolean, parentOf: (id: string) => string | null,
+  sizeOf: (id: string) => number, budget: number, fresh: (id: string) => boolean, alone: (id: string) => boolean, held: (id: string) => boolean,
 ): Set<string> {
   const lately = new Set(recent.flatMap((marked) => (marked && marked.length <= LATELY ? marked : [])).filter((id) => pending.has(id) && has(id)));
   const last = new Set([...lately].filter((id) => !fresh(id)));
+  for (const id of ids) if (held(id)) last.add(id);
   // Per page, the highest new page touched lately it is under, or itself; null: none.
   const top = new Map<string, string | null>();
   const topOf = (id: string) => {
@@ -311,6 +313,21 @@ function lastOf(
   let total = kept.reduce((sum, g) => sum + g.size, 0);
   while (total > budget && kept.length && !(kept.length === 1 && kept[0].ids.length === 1)) total -= kept.pop()!.size;
   for (const g of [...kept, ...[...groups].filter(([t]) => !alone(t)).map(([, g]) => g)]) for (const id of g.ids) last.add(id);
+  // Closed downward: per page, whether it is under one that goes last.
+  const under = new Map<string, boolean>();
+  for (const id of ids) {
+    const chain: string[] = [];
+    let found = false;
+    for (let cur: string | null = id; cur !== null && has(cur) && !chain.includes(cur); cur = parentOf(cur)) {
+      if (last.has(cur) || under.has(cur)) {
+        found = last.has(cur) || under.get(cur)!;
+        break;
+      }
+      chain.push(cur);
+    }
+    for (const c of chain) under.set(c, found);
+  }
+  for (const [id, below] of under) if (below) last.add(id);
   return last;
 }
 
@@ -1215,7 +1232,7 @@ export class SyncEngine {
             }
           })(), signal);
           for (const id of pending) if (!raws.has(id)) changes[id] = null;
-          last = lastOf(read.recent, pending, Object.keys(changes), (id) => Object.hasOwn(changes, id), (id) => parentIn(changes[id]), (id) => size(raws.get(id)), this.portion, fresh, alone);
+          last = lastOf(read.recent, pending, Object.keys(changes), (id) => Object.hasOwn(changes, id), (id) => parentIn(changes[id]), (id) => size(raws.get(id)), this.portion, fresh, alone, () => false);
           for (const id of last) delete changes[id];
           own = { made: [], ids: new Set(Object.keys(changes)), rejected: new Set(), records: new Set() };
           for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)) {
@@ -1854,11 +1871,10 @@ export class SyncEngine {
           const known = new Set(Object.keys(changes).filter((id) => work!.record(id)));
           const fresh = unshared((id) => known.has(id), [...pulled.packets, ...work.waiting()], pulled.takes, this.seed);
           const alone = pulled.error || pulled.racy || leftUnread(pulled.files, pulled.packets) ? () => false : fresh;
-          last = lastOf(read.recent, pending, Object.keys(changes), (id) => Object.hasOwn(changes, id), (id) => parentIn(changes[id]), (id) => size(raws.get(id)), this.portion, fresh, alone);
           // Every page the replica holds goes last, together: a change of them is never cut, as with one packet. Cut,
           // the packets before could meet a cycle of old and new parents, which the replica breaks by moving a page
-          // back. The packets before hold new pages alone, parents first; one the replica holds may come under them.
-          for (const id of known) last.add(id);
+          // back. The packets before hold new pages alone, parents first, none under a page that goes last.
+          last = lastOf(read.recent, pending, Object.keys(changes), (id) => Object.hasOwn(changes, id), (id) => parentIn(changes[id]), (id) => size(raws.get(id)), this.portion, fresh, alone, (id) => known.has(id));
           const first: Record<string, unknown> = Object.create(null);
           for (const id of Object.keys(changes)) if (!last.has(id)) first[id] = changes[id];
           own = { results: [], ids: new Set(Object.keys(first)), rejected: new Set(), alone };

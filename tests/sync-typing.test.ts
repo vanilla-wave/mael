@@ -148,6 +148,7 @@ test('an import stored while someone types gets through at the second attempt an
   typed.on = false;
   assert.equal(y.stale.count, 1, 'one stale attempt');
   assert.equal(typed.letters, 1);
+  assert.equal((await y.backend.readSync([], { pendingNotes: false })).pending.length, 0, 'stored by this exchange');
   await settle(provider, [y]);
   const here = await shown(y);
   assert.equal(Object.keys(here).length, 320);
@@ -176,6 +177,8 @@ test('typing in a page an import just added, with many pages under it, while the
   await y.engine.sync();
   on = false;
   assert.ok(y.stale.count <= 2, 'stale attempts: ' + y.stale.count);
+  // Stored by this exchange: the letters typed after its last read are all that is left.
+  assert.deepEqual((await y.backend.readSync([], { pendingNotes: false })).pending.filter((id) => id !== 'i000'), [], 'stored by this exchange');
   await settle(provider, [y]);
   const here = await shown(y);
   assert.equal(Object.keys(here).length, 140);
@@ -461,7 +464,7 @@ test('typing that outruns every commit of an import ends exchanges; from the sec
   const timers: Array<{ run: () => void; at: number }> = [];
   const backend = memoryBackend({ notes: pages('p', 2).map((n) => [n.id, JSON.stringify(n)]), initialized: true });
   const engine = new SyncEngine({
-    backend, provider, account: 'google:1', locks: null, seed: {}, earlier: {}, quiet: 0, now: () => t,
+    backend, provider, account: 'google:1', locks: null, seed: {}, earlier: {}, quiet: 0, now: () => t, random: () => 0,
     setTimer: (run: () => void, ms: number) => {
       const x = { run, at: t + ms };
       timers.push(x);
@@ -485,8 +488,8 @@ test('typing that outruns every commit of an import ends exchanges; from the sec
     waits.push(Math.min(...timers.map((x) => x.at)) - t);
   }
   on = false;
-  assert.equal(waits[0], 0, 'the first end: the next exchange at once');
-  assert.ok(waits[1] > 0 && waits[2] >= waits[1] && waits[3] >= waits[2], 'then a growing wait: ' + waits.join(', '));
+  // The wait after a failure, with no jitter: one second, doubling.
+  assert.deepEqual(waits, [0, 1000, 2000, 4000]);
   await engine.sync();
   assert.equal((await backend.readSync([], { pendingNotes: false })).pending.length, 0, 'stored once the typing stops');
   assert.equal(engine.status().state, 'synced');
