@@ -4379,7 +4379,7 @@ test('a debt with a hole nobody fills: what is applied is paid once, the debt is
   await hours(a, 6);
   assert.equal(await snapshotsIn(c), 1, 'its applied part, once');
   assert.equal(stateOf(a).debt, null, 'settled for what was applied');
-  assert.deepEqual(stateOf(a).later, { X: 2 }, 'the waiting part is owed once it applies');
+  assert.deepEqual(stateOf(a).later, { X: [0, 2] }, 'the waiting part is owed once it applies');
   assert.equal(a.engine.status().state, 'damaged');
   assert.ok(namesOf(await newcomer(c)).includes('mine'));
 });
@@ -4776,7 +4776,7 @@ test('a packet nobody can complete neither holds a debt open nor stops housekeep
   await lose(c, (f) => f.name.startsWith(`p.${stateOf(a).device}.`));
   await hours(a, 2);
   assert.equal(stateOf(a).debt, null);
-  assert.deepEqual(stateOf(a).later, { X: 2 });
+  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
   for (let i = 0; i < 4; i++) {
     await edit(a, (s) => s.update('a', { title: 'v' + i }));
     await a.engine.sync();
@@ -6127,13 +6127,109 @@ test('an expired cursor, a clock set back, a state from before: the memory of re
     await unrelatedRemoval(c);
     await judge([d]);
     assert.equal(await snapshotsIn(c), how === 'expired' ? 1 : 1, how);
-    // A day later the listing answers again.
+    // A day later the listing answers again: an edit the recovery snapshot does not cover is there as a packet.
     clock.now += DAY + (how === 'clock' ? 2 * DAY : 0);
     await d.engine.sync();
+    await edit(d, (s) => s.update('mine', { title: 'v2' }));
+    await d.engine.sync();
+    const before = listings(c);
     await unrelatedRemoval(c);
     await judge([d]);
+    assert.ok(listings(c) > before, `${how}: listed`);
     assert.equal(await snapshotsIn(c), 1, `${how}: answered a day later`);
   }
+});
+
+test('a packet removed before the memory began, shown by listings after it: answered only a day after the last of them', async () => {
+  for (const how of ['joining', 'expired'] as const) {
+    const { c, ghosts, inner } = lagCloud();
+    let d: Device;
+    if (how === 'joining') {
+      // It joins from a recovery snapshot; the packet it holds went before, and the listings still show it.
+      const x = Replica.create('X');
+      const f = await putPacket(c, made(x, 'x1'));
+      await putSnapshot(c, x);
+      await inner.remove(f.id);
+      ghosts.push(f);
+      d = await device(c, { quiet: 60_000 }, {});
+      await d.engine.connect();
+      await d.engine.sync();
+    } else {
+      [d] = await dayOld(c, ['mine']);
+      const f = (await c.files()).find((g) => g.name.startsWith('p.'))!;
+      await inner.remove(f.id);
+      ghosts.push(f);
+      c.fault((x) => (x.op === 'changes' && x.name !== 'start' ? new CloudError('cursor', 'Expired') : undefined));
+      await judge([d]);
+    }
+    // The check an hour later still shows it.
+    clock.now += 3600_000;
+    await d.engine.sync();
+    // A day after the memory began, less than a day after that check, the recovery snapshot goes.
+    clock.now += 23.1 * 3600_000;
+    await lose(cloud(inner), (f) => f.name.startsWith('r.'));
+    await judge([d]);
+    assert.equal(await snapshotsIn(cloud(inner)), 1, `${how}: written again`);
+    ghosts.length = 0;
+    await hours(d, 10);
+    assert.deepEqual(namesOf(await newcomer(c)), namesOf(d), how);
+  }
+});
+
+test('a listing for a debt whose commit fails is made again: what it showed of a removed packet is not forgotten', async () => {
+  const { c, ghosts, inner } = lagCloud();
+  const [d] = await dayOld(c, ['mine']);
+  const f = (await c.files()).find((g) => g.name.startsWith('p.'))!;
+  await inner.remove(f.id);
+  ghosts.push(f);
+  await judge([d]);
+  assert.equal(await snapshotsIn(cloud(inner)), 1);
+  // 23 hours later another debt is judged; the listing still shows the packet, and the commit after it fails.
+  clock.now += 23 * 3600_000;
+  await edit(d, (s) => s.update('mine', { title: 'v2' }));
+  await d.engine.sync();
+  await unrelatedRemoval(c);
+  await d.engine.sync();
+  clock.now += 61_000;
+  const commit = d.backend.commitSync;
+  d.backend.commitSync = async () => {
+    throw new Error('write failed');
+  };
+  await d.engine.sync();
+  d.backend.commitSync = commit;
+  const before = listings(c);
+  await d.engine.sync();
+  assert.equal(listings(c) - before, 1, 'listed again');
+  // Two hours on, every recovery snapshot goes; the listing still shows the packet, seen 2 hours ago.
+  clock.now += 2 * 3600_000;
+  await lose(cloud(inner), (g) => g.name.startsWith('r.'));
+  await judge([d]);
+  assert.equal(await snapshotsIn(cloud(inner)), 1, 'written again');
+  ghosts.length = 0;
+  await hours(d, 10);
+  assert.deepEqual(namesOf(await newcomer(c)), namesOf(d));
+});
+
+test('a debt that becomes due during an exchange is judged by the listing of the next, made at once', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  await unrelatedRemoval(c);
+  await d.engine.sync();
+  const before = listings(c);
+  clock.now += 59_900;
+  // Its feed takes 150 ms: the debt is due before the exchange ends.
+  c.fault((x) => {
+    if (x.op === 'changes') clock.now += 150;
+    return undefined;
+  });
+
+  await d.engine.sync();
+  assert.equal(await snapshotsIn(c), 0, 'not settled without its listing');
+  assert.equal(d.timers.at(-1), 0, 'the next exchange starts at once');
+  await d.engine.sync();
+  assert.equal(listings(c) - before, 1);
+  assert.equal(await snapshotsIn(c), 0);
+  assert.equal(stateOf(d).debt, null);
 });
 
 test('a debt the live recovery snapshots cover needs no listing', async () => {
@@ -6160,7 +6256,7 @@ test('what only waited is owed once applied: a packet uploaded after all closes 
   await lose(c, (f) => f.name.startsWith(`p.${stateOf(a).device}.`));
   await judge([a]);
   assert.equal(await snapshotsIn(c), 1);
-  assert.deepEqual(stateOf(a).later, { X: 2 });
+  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
   assert.equal(a.engine.status().state, 'damaged');
   await putPacket(c, x1);
   await judge([a]);
@@ -6181,10 +6277,37 @@ test('what only waited is owed once applied: its own file gone, a recovery snaps
   await lose(c, (f) => f.name === 'p.X.2.json');
   await judge([a]);
   assert.equal(await snapshotsIn(c), 0, 'nothing applied is missing');
-  assert.deepEqual(stateOf(a).later, { X: 2 });
+  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
   await putPacket(c, x1);
   await judge([a]);
   assert.equal(await snapshotsIn(c), 1);
+  assert.equal(stateOf(a).later, null);
+  assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2']);
+});
+
+test('what only waited is owed once applied, also when an older version beside this one applied it', async () => {
+  const c = cloud();
+  const [a] = await dayOld(c, ['mine']);
+  const x = Replica.create('X');
+  const x1 = made(x, 'x1');
+  await putPacket(c, made(x, 'x2'));
+  await a.engine.sync();
+  await lose(c, (f) => f.name === 'p.X.2.json');
+  await judge([a]);
+  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
+  // An older version knows no `later`: it applies the late packet and keeps the field as it found it.
+  const kept = stateOf(a).later;
+  const drop = () => {
+    const { later: _l, ...old } = stateOf(a);
+    a.backend.data.records.set('state', JSON.stringify(old));
+  };
+  drop();
+  await putPacket(c, x1);
+  await a.engine.sync();
+  assert.deepEqual(stateOf(a).clock.X, 2);
+  a.backend.data.records.set('state', JSON.stringify({ ...stateOf(a), later: kept }));
+  await judge([a]);
+  assert.equal(await snapshotsIn(c), 1, 'what it applied of the dead packet is written');
   assert.equal(stateOf(a).later, null);
   assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2']);
 });
@@ -6227,7 +6350,7 @@ test('two devices with the same dead packet settle once and do not reopen it for
   assert.equal(await snapshotsIn(c), count);
   for (const d of ds) {
     assert.equal(stateOf(d).debt, null);
-    assert.deepEqual(stateOf(d).later, { X: 2 });
+    assert.deepEqual(stateOf(d).later, { X: [0, 2] });
     assert.equal(d.engine.status().state, 'damaged');
   }
 });

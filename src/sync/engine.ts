@@ -142,8 +142,12 @@ type State = {
   checkAt: number;
   /** Listed snapshots a gap search read, all they hold in: not read again while the gap stays. */
   looked: string[];
-  /** What of judged debts only waiting packets held: owed again once they are applied, unless a recovery snapshot read brings it. */
-  later?: Clock | null;
+  /**
+   * What of judged debts only waiting packets held, per device [applied when judged, top]: owed again once this
+   * device applies past the first, unless a recovery snapshot read brings it. The first is kept here, not read from
+   * `clock`, which an older version beside this one moves without knowing `later`.
+   */
+  later?: Later | null;
   /**
    * The record GONE holds every removal the feed reported from `since` up to `cursor`; absent in states written
    * before it. Another cursor in the state means a feed read without it (an older version).
@@ -158,6 +162,9 @@ type State = {
  * all the same; a batch goes `linger` after that (see remember).
  */
 type Batches = Array<[number, string[]]>;
+
+/** Per device: [applied when judged, top of what waits]. */
+type Later = Record<string, [number, number]>;
 
 /** A live recovery snapshot that was read: what it covers. */
 type Recovery = { name: string; clock: Clock };
@@ -442,6 +449,30 @@ const only = (clock: Clock, keep: (device: string, seq: number) => boolean): Clo
   const out = Object.entries(clock).filter(([d, s]) => keep(d, s));
   return out.length ? Object.fromEntries(out) : null;
 };
+/**
+ * What of `later` this device applied past where it was judged, and no recovery snapshot read gives: owed again;
+ * and what still waits, from where it is applied now.
+ */
+function reopened(later: Later | null, applied: Clock, given: Clock): { later: Later | null; back: Clock | null } {
+  if (!later) return { later: null, back: null };
+  const back: Clock = {};
+  const rest: Later = {};
+  for (const [d, [from, top]] of Object.entries(later)) {
+    const now = Math.min(top, applied[d] ?? 0);
+    if (now > from && now > (given[d] ?? 0)) back[d] = now;
+    if (top > (applied[d] ?? 0) && top > (given[d] ?? 0)) rest[d] = [Math.max(from, now), top];
+  }
+  return { later: Object.keys(rest).length ? rest : null, back: Object.keys(back).length ? back : null };
+}
+/** `later` with what of a judged debt only waits (`rest`), from where `applied` is. */
+function waits(later: Later | null, applied: Clock, rest: Clock): Later {
+  const out: Later = { ...later };
+  for (const [d, top] of Object.entries(rest)) {
+    const [from, was] = out[d] ?? [Infinity, 0];
+    out[d] = [Math.min(from, applied[d] ?? 0), Math.max(was, top)];
+  }
+  return out;
+}
 /** What the live recovery snapshots are known to give back. */
 const paid = (recs: Record<string, Recovery>) => joined(...Object.values(recs).map((r) => r.clock));
 const isSnapshot = (read: SyncSnapshot | string | null): read is SyncSnapshot => !!read && typeof read === 'object';
@@ -657,7 +688,7 @@ export class SyncEngine {
   private full: number | null = null;
   private snapshotAt = 0; // No snapshot before this: one failed.
   private recoveryAt = 0; // No recovery snapshot before this: writing one failed other than for the line.
-  /** The debt window (its debtAt) a listing was begun for: one that failed is not made again. */
+  /** The debt window (its debtAt) a listing was begun for: one that failed is not made again, one whose commit failed is. */
   private tried = 0;
 
   /** One job at a time; at most one exchange and one look wait, asking again joins the waiting one. */
@@ -1435,6 +1466,8 @@ export class SyncEngine {
     if (next.suspect) ms = Math.min(ms, Math.max(0, next.relistAt - this.now()));
     // A debt or a check wakes it when due; once past, the usual pace (two engines would wake each other).
     for (const at of [next.debt ? debtDue(next, this.quiet) : 0, next.checkAt]) if (at > this.now()) ms = Math.min(ms, at - this.now());
+    // A debt a listing is to judge, which this exchange became due too late to make.
+    if (this.listable(next, next.clock, this.now())) ms = 0;
     // An exchange just ran: its own next one replaces any scheduled before.
     this.clear();
     this.kick(ms);
@@ -1658,10 +1691,9 @@ export class SyncEngine {
     // The memory of removals goes on from the stored cursor; a listing answers for a debt only on a feed followed
     // `linger` long. A debt due that the live recovery snapshots do not cover is judged by one listing per window,
     // one that failed included: then a recovery snapshot is written.
-    const remembers = !!state.gone && state.cursor !== null && state.gone.cursor === state.cursor && state.gone.since <= began;
-    const trusted = remembers && began - state.gone!.since >= this.linger;
-    const judged = trusted && !!state.debt && this.owes(state, began) && state.listedFor !== state.debtAt && this.tried !== state.debtAt &&
-      !covers(paid(state.recs), appliedOf(state.debt!, clock));
+    const remembers = this.remembers(state, began);
+    const trusted = this.trusted(state, began);
+    const judged = this.listable(state, clock, began);
     if (judged) this.tried = state.debtAt;
     let full = state.cursor === null || relist || check || judged;
     let expired = false;
@@ -1781,6 +1813,25 @@ export class SyncEngine {
       loss: expired || removed.size > 0 || gone.length > 0, owed: owed && Object.keys(owed).length ? owed : null, checkAt: unchecked ? began + HOUR : listing && check ? 0 : state.checkAt,
       removed: [...removed], shown: still, expired, there, judged,
     };
+  }
+
+  /** The memory of removals goes on from the stored cursor. */
+  private remembers(state: State, time: number) {
+    return !!state.gone && state.cursor !== null && state.gone.cursor === state.cursor && state.gone.since <= time;
+  }
+
+  /** A listing answers: on a feed followed `linger` long, whose removals are remembered that long. */
+  private trusted(state: State, time: number) {
+    return this.remembers(state, time) && time - state.gone!.since >= this.linger;
+  }
+
+  /**
+   * A debt due that one listing judges: it can answer, none was made for this window, and the live recovery
+   * snapshots do not cover what of the debt is applied. Without that listing the debt is not settled.
+   */
+  private listable(state: State, clock: Clock, time: number) {
+    return !!state.debt && this.owes(state, time) && this.trusted(state, time) && state.listedFor !== state.debtAt && this.tried !== state.debtAt &&
+      !covers(paid(state.recs), appliedOf(state.debt, clock));
   }
 
   /** The removals remembered, as storage holds them; null when it holds none. */
@@ -1958,8 +2009,7 @@ export class SyncEngine {
         // What of a judged debt only waited is owed again once applied, unless a recovery snapshot read brings it.
         const applied = replica.applied();
         const given = paid(pulled.recs);
-        const later = state.later && only(state.later, (d, s) => s > (applied[d] ?? 0) && s > (given[d] ?? 0));
-        const back = state.later && only(appliedOf(state.later, applied), (d, s) => s > (state.clock[d] ?? 0) && s > (given[d] ?? 0));
+        const { later, back } = reopened(state.later ?? null, applied, given);
         const opens = pulled.loss || !!pulled.owed || !!back;
         const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}, back ?? {}) : state.debt;
         const elsewhere = (state.place ?? null) !== this.place;
@@ -1994,6 +2044,9 @@ export class SyncEngine {
           // attempt). If the commit was applied after all, the state's revision shows it, and the next exchange rebuilds.
           this.alive(signal);
           if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
+          // What the listing for the debt showed is not stored: it is made again, or a removed file it showed
+          // would be forgotten a day after an earlier sighting.
+          if (pulled.judged) this.tried = 0;
           throw e;
         }
         kept = true;
@@ -2024,7 +2077,9 @@ export class SyncEngine {
     const on = !!state.gone && state.cursor !== null && state.gone.cursor === state.cursor && state.gone.since <= now && !pulled.expired;
     const add = (batches: Batches): Batches => (pulled.removed.length ? [...batches, [now, pulled.removed]] : batches);
     if (!on) return { gone: { cursor: pulled.cursor, since: now }, batches: raw || pulled.removed.length ? add([]) : null };
-    const gone = { cursor: pulled.cursor, since: state.gone!.since };
+    // A listing it could not judge may have shown files removed before the memory began, as any listing within a
+    // day before may: the memory answers a day after the last such listing.
+    const gone = { cursor: pulled.cursor, since: pulled.full && !pulled.there ? now : state.gone!.since };
     if (!pulled.removed.length && pulled.shown === null) return { gone, batches: null };
     // A batch `linger` old goes; one dated ahead (a clock set back) stays.
     const still = new Set(pulled.shown);
@@ -2190,6 +2245,8 @@ export class SyncEngine {
     if (state.gen !== this.gen || !state.debt) return true;
     const [replica, recs] = [this.replica!, { ...state.recs }];
     const clock = replica.applied();
+    // Due during this exchange, after its pull: the next exchange lists for it, at once.
+    if (!there && this.listable(state, clock, this.now())) return true;
     const applied = appliedOf(state.debt, clock);
     // Every recovery snapshot still to read was tried in this exchange, unless the line went down: one that
     // failed or was not reached covers nothing. But an
@@ -2213,7 +2270,7 @@ export class SyncEngine {
     const settled = !lost || covers(paid(recs), applied);
     const rest = only(state.debt, (d, s) => s > (clock[d] ?? 0) && s > (paid(recs)[d] ?? 0));
     const debt = settled ? null : state.debt;
-    const later = settled && rest ? joined(state.later ?? {}, rest) : state.later;
+    const later = settled && rest ? waits(state.later ?? null, clock, rest) : state.later;
     // Not settled: it waits for its own recovery snapshot to read, or an hour, and the next removal opens a window of its own.
     if (debt && same(recs, state.recs) && !state.debtSince) return true;
     const gen = newId();
