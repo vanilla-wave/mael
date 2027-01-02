@@ -794,19 +794,18 @@ class LocalStore implements Store {
     parentId = typeof parentId === 'string' ? parentId : null;
     const note = this.live(id);
     if (!note || beforeId === id) return;
-    if (parentId !== null && (!isId(parentId) || isWithin(this.snap, parentId, id))) return;
-    // Where the note is shown. A parent that is not here or is in the trash comes only from Undo, for a note that
-    // had it: the note keeps it and is shown at the root meanwhile, like every note whose parent is away.
-    const shown = parentId === null || this.live(parentId) ? parentId : null;
-    const siblings = children(this.snap, shown).filter((n) => n.id !== id);
+    if (parentId !== null) {
+      if (!this.live(parentId) || isWithin(this.snap, parentId, id)) return;
+    }
+    const siblings = children(this.snap, parentId).filter((n) => n.id !== id);
     let at = siblings.length;
     if (beforeId !== undefined && beforeId !== null) {
       const i = siblings.findIndex((n) => n.id === beforeId);
       if (i >= 0) at = i;
     }
     // Nothing to do when the note already sits at that place.
-    if (parentOf(this.snap, id) === shown && (shown === parentId || note.parentId === parentId)) {
-      const current = children(this.snap, shown);
+    if (parentOf(this.snap, id) === parentId) {
+      const current = children(this.snap, parentId);
       const here = current.findIndex((n) => n.id === id);
       if (here === at) return;
     }
@@ -826,8 +825,7 @@ class LocalStore implements Store {
     if (fits) {
       notes[id] = { ...note, parentId, order, updatedAt: Math.max(t, note.updatedAt) };
     } else {
-      // No room between neighbours: renumber the siblings, one shown here only while its parent is away too: what
-      // the person sees must be what they did. It keeps its parent.
+      // No room between neighbours: renumber the siblings.
       const list = [...siblings];
       list.splice(at, 0, note);
       list.forEach((n, i) => {
@@ -839,7 +837,7 @@ class LocalStore implements Store {
       });
     }
     const expanded =
-      shown !== null && !this.snap.expanded.includes(shown) ? [...this.snap.expanded, shown] : undefined;
+      parentId !== null && !this.snap.expanded.includes(parentId) ? [...this.snap.expanded, parentId] : undefined;
     this.commit(notes, changed, expanded ? { expanded } : undefined);
   };
 

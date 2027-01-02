@@ -106,20 +106,14 @@ export function moveWithUndo(
 ) {
   const { store } = ui;
   const previous = store.getSnapshot();
-  /** `away`: the parent may be one that is not here or is in the trash; the note is then shown at the root. */
-  const canPlace = (s: Snapshot, parent: string | null, before?: string, away = false) => {
-    const shown = parent === null || live(s, parent) ? parent : away ? null : undefined;
-    return shown !== undefined && live(s, id) && (parent === null || !isWithin(s, parent, id)) &&
-      (before === undefined || (live(s, before) && parentOf(s, before) === shown));
-  };
+  const canPlace = (s: Snapshot, parent: string | null, before?: string) =>
+    live(s, id) && (parent === null || (live(s, parent) && !isWithin(s, parent, id))) &&
+    (before === undefined || (live(s, before) && parentOf(s, before) === parent));
   if (!canPlace(previous, parentId, beforeId)) {
     ui.toast('Место назначения изменилось. Выберите его ещё раз.');
     return;
   }
   const oldParent = parentOf(previous, id);
-  // Undo gives a note shown at the root while its parent is not here or is in the trash that parent back.
-  const had = previous.notes[id].parentId;
-  const home = had !== null && !live(previous, had) && !isWithin(previous, had, id) ? had : oldParent;
   const siblings = children(previous, oldParent);
   const next = siblings[siblings.findIndex((n) => n.id === id) + 1]?.id;
   if (oldParent === parentId && next === beforeId) return;
@@ -134,14 +128,12 @@ export function moveWithUndo(
       label: 'Отменить',
       run: () => ui.attempt(() => {
         const current = store.getSnapshot();
-        // That parent came back meanwhile: the note goes back under it.
-        const before = home !== oldParent && live(current, home!) ? undefined : next;
-        if (!canPlace(current, home, before, home !== oldParent) || parentOf(current, id) !== parentId ||
+        if (!canPlace(current, oldParent, next) || parentOf(current, id) !== parentId ||
             current.notes[id].order !== after.notes[id].order) {
           ui.toast('Порядок страниц изменился. Переместите заметку вручную.');
           return;
         }
-        store.move(id, home, before);
+        store.move(id, oldParent, next);
         revealNote(store, id);
       }, 'Не удалось отменить перенос'),
     });
