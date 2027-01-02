@@ -158,7 +158,12 @@ type State = {
    */
   followed?: number;
   stepped?: number;
+  /** The debt window (its debtAt) a listing was begun for, stored before it: a start that finds it lists no more. */
+  listing?: number;
 };
+
+/** What one full listing for a debt found there: the names, and the ids of the files. */
+type There = { names: Set<string>; ids: Set<string> };
 
 /** Removals remembered, above which the memory begins anew: about 360 KB of Drive ids. */
 const MAX_GONE = 10_000;
@@ -679,8 +684,7 @@ export class SyncEngine {
   private full: number | null = null;
   private snapshotAt = 0; // No snapshot before this: one failed.
   private recoveryAt = 0; // No recovery snapshot before this: writing one failed other than for the line.
-  /** The listing for a debt (its clock and window) and what it found there: a commit that fails needs no other. */
-  private listedThere: { debt: string; there: Set<string> } | null = null;
+
 
   /** One job at a time; at most one exchange and one look wait, asking again joins the waiting one. */
   private readonly jobs = new Jobs(() => this.next());
@@ -1696,7 +1700,8 @@ export class SyncEngine {
     const removed = new Set([...(listing?.removed ?? []), ...feeds.flatMap((f) => f.removed)]);
     // The removals remembered, where a listing after the old cursor may still show them: gone for good.
     const unchecked = !!listing && (state.cursor === null || expired);
-    const looks = !!listing && !unchecked && remembers;
+    // A removal the memory holds is gone for good, also for a listing after an expired cursor.
+    const looks = !!listing && remembers;
     const memory = looks ? parseGone(await this.remembered(signal)) : null;
     const before = new Set(memory);
     const seen = [...(listing?.files ?? []), ...feeds.flatMap((f) => f.files)].filter((f) => !removed.has(f.id) && !before.has(f.id));
@@ -2139,8 +2144,18 @@ export class SyncEngine {
     if (now.device !== state.device) return false;
     if (now.gen !== this.gen) return true;
     const time = this.now();
-    // A debt first, so that the stamp below sees it settled.
+    // A debt before the stamp below, so that it sees the debt settled.
     if (this.owes(now, time)) {
+      // What went up leaves storage before the judgement: a start that ends in it does not send it again.
+      const sent = outKeys(read).filter((key) => this.sent.has(key));
+      if (sent.length) {
+        await this.dropSent(read, now, sent, now.synced, signal);
+        read = await this.load(signal);
+        this.alive(signal);
+        now = this.check(read);
+        if (now.device !== state.device) return false;
+        if (now.gen !== this.gen) return true;
+      }
       await this.settleDebt(signal);
       read = await this.load(signal);
       this.alive(signal);
@@ -2154,23 +2169,7 @@ export class SyncEngine {
     if (complete) this.full = time;
     const done = outKeys(read).filter((key) => this.sent.has(key));
     const stamp = complete && (now.synced === null || time - now.synced >= HOUR);
-    if (done.length || stamp) {
-      const gen = newId();
-      try {
-        await this.write({
-          revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-          removeRecords: done,
-        }, { ...now, gen, synced: complete ? time : now.synced });
-        this.alive(signal);
-        this.gen = gen;
-        for (const key of done) this.sent.delete(key);
-      } catch (e) {
-        this.alive(signal);
-        // Storage moved: typing got in first. The next exchange drops what arrived and sends what is new.
-        if (!(e instanceof StaleWrite)) throw e;
-        this.edits++;
-      }
-    }
+    if (done.length || stamp) await this.dropSent(read, now, done, complete ? time : now.synced, signal);
     // Housekeeping, last: a failed snapshot touches nothing else and is tried an hour later.
     const replica = this.replica!;
     const covers = total(replica.applied());
@@ -2181,6 +2180,49 @@ export class SyncEngine {
       await this.cloud.create(`s.${covers}.${replica.device}.json`, bytes, signal).catch(() => (this.snapshotAt = time + HOUR));
     }
     return true;
+  }
+
+  /** Drops what arrived from storage and stamps `synced`. */
+  private async dropSent(read: SyncRead, now: State, done: string[], synced: number | null, signal: AbortSignal) {
+    const gen = newId();
+    try {
+      await this.write({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen, removeRecords: done }, { ...now, gen, synced });
+      this.alive(signal);
+      this.gen = gen;
+      for (const key of done) this.sent.delete(key);
+    } catch (e) {
+      this.alive(signal);
+      // Storage moved: typing got in first. The next exchange drops what arrived and sends what is new.
+      if (!(e instanceof StaleWrite)) throw e;
+      this.edits++;
+    }
+  }
+
+  /**
+   * Commits the state `make` gives from the one storage holds, again with a fresh read when typing got in first,
+   * while no other engine committed. False: another did, or it did not get through; the next exchange sees.
+   */
+  private async commitState(read: SyncRead, make: (state: State) => State, signal: AbortSignal): Promise<boolean> {
+    for (let attempt = 1; ; attempt++) {
+      const state = this.check(read);
+      if (state.gen !== this.gen) return false;
+      const gen = newId();
+      try {
+        await this.write({ revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen }, { ...make(state), gen });
+      } catch (e) {
+        this.alive(signal);
+        if (!(e instanceof StaleWrite) || attempt >= ATTEMPTS) {
+          if (e instanceof StaleWrite) return false;
+          throw e;
+        }
+        read = await this.load(signal);
+        this.alive(signal);
+        continue;
+      }
+      this.alive(signal);
+      this.gen = gen;
+      return true;
+    }
   }
 
   /** A debt due: removals quiet long enough, or a window that starts later than now (a clock set back). */
@@ -2199,8 +2241,11 @@ export class SyncEngine {
     let state = this.check(read);
     if (state.gen !== this.gen || !state.debt) return true;
     const replica = this.replica!;
-    let there: Set<string> | null = null;
-    if (this.trusted(state) && !covers(paid(state.recs), appliedOf(state.debt, replica.applied()))) {
+    let there: There | null = null;
+    // One listing per window, marked before it is made: a start that ends during it writes the recovery snapshot
+    // the next time, without one, as before.
+    if (this.trusted(state) && !covers(paid(state.recs), appliedOf(state.debt, replica.applied())) && state.listing !== state.debtAt) {
+      if (!(await this.commitState(read, (s) => ({ ...s, listing: s.debtAt }), signal))) return true;
       there = await this.listFor(state, signal);
       read = await this.load(signal);
       this.alive(signal);
@@ -2217,7 +2262,10 @@ export class SyncEngine {
     const name = `r.${total(clock)}.${replica.device}.json`;
     const mine = Object.entries(state.files).some(([n, f]) => RECOVERY.exec(n)?.[2] === replica.device && f.failed !== 'missing' &&
       this.now() - (f.at ?? 0) >= 0 && this.now() - (f.at ?? 0) < HOUR);
-    const lost = !covers(paid(recs), applied) && (!there || !!lone(applied, paid(recs), (n) => there.has(n)));
+    // What a recovery snapshot gives counts only for one the listing shows: one removed while the cursor had expired
+    // is still among those read.
+    const given = there ? paid(Object.fromEntries(Object.entries(recs).filter(([id]) => there.ids.has(id)))) : paid(recs);
+    const lost = !covers(paid(recs), applied) && (!there || !!lone(applied, given, (n) => there.names.has(n)));
     if (lost && !mine) {
       const file = await this.cloud.create(name, new TextEncoder().encode(encodeSnapshot(replica.snapshot())), signal).catch((e: unknown) => {
         if (signal.aborted || ofConnection(e)) throw e;
@@ -2235,18 +2283,9 @@ export class SyncEngine {
     const later = settled && rest ? joined(state.later ?? {}, rest) : state.later;
     // Not settled: it waits for its own recovery snapshot to read, or an hour, and the next removal opens a window of its own.
     if (debt && same(recs, state.recs) && !state.debtSince) return true;
-    const gen = newId();
-    try {
-      await this.write({
-        revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen,
-      }, { ...state, gen, recs, debt, later, debtSince: 0, debtAt: 0 });
-    } catch (e) {
-      this.alive(signal);
-      if (!(e instanceof StaleWrite)) throw e;
-      return true;
-    }
-    this.alive(signal);
-    this.gen = gen;
+    // The judgement stands while no other engine committed: typing that got in first only asks for a fresh read.
+    // A debt that stays keeps the mark of its listing, as its window's time goes to 0.
+    if (!(await this.commitState(read, (s) => ({ ...s, recs, debt, later, debtSince: 0, debtAt: 0, listing: s.listing === s.debtAt ? 0 : s.listing }), signal))) return true;
     // The status shows it now, not at the next exchange.
     const shown = await this.load(signal).catch(() => null);
     if (!signal.aborted) this.observe(shown);
@@ -2256,12 +2295,9 @@ export class SyncEngine {
   /**
    * The names there for a debt: listed, or added by the feed read after the listing from the stored cursor (which
    * does not move: what that feed brought is the next exchange's), minus every removal that feed reported and every
-   * one remembered. Null when it cannot tell: the listing or the record failed. One listing per debt.
+   * one remembered. Null when it cannot tell: the listing or the record failed.
    */
-  private async listFor(state: State, signal: AbortSignal): Promise<Set<string> | null> {
-    // A new removal opens a new window, also where it adds nothing to the clock owed.
-    const debt = JSON.stringify([state.debt, state.debtAt]);
-    if (this.listedThere?.debt === debt) return this.listedThere.there;
+  private async listFor(state: State, signal: AbortSignal): Promise<There | null> {
     try {
       const listing = await this.drain(null, signal);
       const feed = await this.drain(state.cursor, signal);
@@ -2269,9 +2305,8 @@ export class SyncEngine {
       if (!memory) return null;
       // The feed from the older stored cursor reports every removal the listing's own changes do, and more.
       const gone = new Set([...memory, ...feed.removed]);
-      const there = new Set([...listing.files, ...feed.files].filter((f) => !gone.has(f.id)).map((f) => f.name));
-      this.listedThere = { debt, there };
-      return there;
+      const live = [...listing.files, ...feed.files].filter((f) => !gone.has(f.id));
+      return { names: new Set(live.map((f) => f.name)), ids: new Set(live.map((f) => f.id)) };
     } catch (e) {
       if (signal.aborted || e instanceof UpdateNeeded) throw e;
       return null;
