@@ -847,7 +847,8 @@ test('a held Enter on "Отмена" closes the confirmation for good; a card ch
   assert.match(await page.evaluate(() => document.activeElement?.textContent ?? ''), /^Синхронизируйте заметки/);
 });
 
-test('a first exchange that failed and waits can be hurried: "Синхронизировать сейчас" is there once the connecting is over', async (t) => {
+test('a first exchange that failed and waits: "Синхронизировать сейчас" is there once the connecting is over, and pressing it calls sync(), which ends the wait', async (t) => {
+  freshCloud();
   const { page, net } = await profile(t);
   await openSettings(page);
   await allow(await signInWindow(page, 'Подключить Google Drive'));
@@ -861,8 +862,16 @@ test('a first exchange that failed and waits can be hurried: "Синхрониз
   }, HANDLE, { timeout: 15000 });
   await settings(page).getByText('Первая синхронизация…', { exact: true }).waitFor();
   await button(page, 'Синхронизировать сейчас').waitFor({ timeout: 15000 });
+  // The engine retries by itself after a while too: what the button adds is the call, counted here.
+  await page.evaluate((handle) => {
+    const sync = window[handle];
+    const real = sync.sync;
+    window.syncCalls = 0;
+    sync.sync = (...args) => (window.syncCalls++, real.apply(sync, args));
+  }, HANDLE);
   net.fail = 0;
   await button(page, 'Синхронизировать сейчас').click();
+  assert.equal(await page.evaluate(() => window.syncCalls), 1);
   await until(page, 'synced');
 });
 

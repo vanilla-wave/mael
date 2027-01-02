@@ -67,8 +67,8 @@ test('the first exchange has words of its own: it may take long, and nothing nee
   assert.equal(first.title, 'Первая синхронизация…');
   assert.match(first.detail, /может занять время/);
   assert.match(first.detail, /отправленные заметки останутся в Google Drive/);
-  // A closed tab forgets the sign-in; the apps go on when opened again.
-  assert.match(first.detail, /когда вы снова откроете mael/);
+  // A closed tab forgets the sign-in; the apps go on when opened again, some after signing in again.
+  assert.match(first.detail, /Когда вы снова откроете mael, синхронизация продолжится\. Возможно, потребуется снова войти в Google\./);
   assert.match(syncWords(status('working', { unsent: 40 }), title, 'browser').detail, /Если закрыть вкладку[^.]*\. Остальные отправятся, когда вы снова войдёте в Google\./);
   assert.doesNotMatch(first.detail, /\d/);
   assert.equal(syncWords(status('working', { synced: 1, unsent: 40 }), title).title, 'Идёт синхронизация…');
@@ -79,8 +79,8 @@ test('the first exchange has words of its own: it may take long, and nothing nee
 test('while connecting, before the connection is stored: closing the tab or the app leaves nothing connected', () => {
   const tab = connectingWords('browser');
   assert.equal(tab.title, 'Подключение…');
-  assert.match(tab.detail, /не закрывайте вкладку: иначе подключать придётся заново/);
-  assert.match(connectingWords('app').detail, /не закрывайте mael: иначе подключать придётся заново/);
+  assert.match(tab.detail, /оставьте вкладку открытой\. Если закрыть её сейчас, подключение может прерваться\./);
+  assert.match(connectingWords('app').detail, /оставьте mael открытым\. Если закрыть его сейчас, подключение может прерваться\./);
   assert.match(tab.detail, /Заметки на этом устройстве останутся\./);
   assert.equal(tab.retry, false);
   assert.equal(tab.attention, false);

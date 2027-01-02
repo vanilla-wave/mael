@@ -40,7 +40,7 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string 
       if (status.synced === null && status.unsent > 0) {
         const later = where === 'browser'
           ? 'Если закрыть вкладку, отправленные заметки останутся в Google Drive. Остальные отправятся, когда вы снова войдёте в Google.'
-          : 'Если закрыть mael, отправленные заметки останутся в Google Drive. Остальные отправятся, когда вы снова откроете mael.';
+          : 'Если закрыть mael, отправленные заметки останутся в Google Drive. Когда вы снова откроете mael, синхронизация продолжится. Возможно, потребуется снова войти в Google.';
         return { ...calm, title: 'Первая синхронизация…', detail: 'Это может занять время. Настройки можно закрыть. ' + later };
       }
       // `unsent` counts pages and packets together: how many pages, it does not say.
@@ -99,11 +99,10 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string 
  * the tab or the app leaves nothing connected.
  */
 export function connectingWords(where: 'browser' | 'app' = 'app'): SyncWords {
-  const stay = where === 'browser' ? 'не закрывайте вкладку' : 'не закрывайте mael';
+  const stay = where === 'browser' ? 'оставьте вкладку открытой. Если закрыть её' : 'оставьте mael открытым. Если закрыть его';
   return {
     title: 'Подключение…', step: null, retry: false, attention: false, alarm: false,
-    detail: 'mael читает заметки из Google Drive. Это может занять время. Настройки можно закрыть, но ' + stay
-      + ': иначе подключать придётся заново. Заметки на этом устройстве останутся.',
+    detail: 'Настройки можно закрыть. Пока идёт подключение, ' + stay + ' сейчас, подключение может прерваться. Заметки на этом устройстве останутся.',
   };
 }
 
