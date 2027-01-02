@@ -13,6 +13,7 @@ import { memoryBackend, openStoreWith, type Note, type Store, type SyncBackend }
 import { SyncEngine } from '../src/sync/engine';
 import { CloudError, memoryProvider, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
+import { waitingMismatch } from './support/waiting';
 
 /** A packet's name without the mark that more of its group follow: device and number alone. */
 const plainName = (name: string) => name.replace(/\.more\.json$/, '.json');
@@ -369,6 +370,9 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
 
   function check(when: string) {
     for (const d of devices) {
+      // Every waiting packet has its record, and no record is left without its entry.
+      const odd = waitingMismatch(d.backend.data.records);
+      if (odd) problems.push(`${when}: device ${devices.indexOf(d)} ${odd}`);
       if (typing.has(d)) continue;
       // On, connected, not halted: a job, a timer, or a wait for the lock. Otherwise nobody calls again.
       for (const t of d.committing ? [] : live(d)) {

@@ -10,6 +10,7 @@ import { memoryBackend, openStoreWith, type Note, type Store } from '../src/core
 import { SyncEngine } from '../src/sync/engine';
 import { CloudError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
+import { waitingMismatch } from './support/waiting';
 
 const INTERVAL = 600_000;
 const E = (n: string, d: number) => Number(process.env[n] ?? d);
@@ -171,6 +172,7 @@ async function run(seed: number, steps: number) {
   for (let before = ''; rounds < 60; rounds++) {
     clock.now += INTERVAL + 1;
     for (const d of devices) await d.engine.sync().catch(() => {});
+    for (const d of devices) assert.equal(waitingMismatch(d.backend.data.records), null, `seed ${seed}: waiting records`);
     const now = JSON.stringify([...files.keys()]); live = await snaps();
     if (now === before && clock.now > calm + 3600_000 && devices.every((d) => d.engine.status().state === 'synced' || lostForGood(d))) break;
     before = now;

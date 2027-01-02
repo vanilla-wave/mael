@@ -7,6 +7,7 @@ import { SyncEngine } from '../src/sync/engine';
 import { Replica, encodePacket, encodeSnapshot, type Packet } from '../src/sync/merge';
 import { CloudError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
+import { waitingMismatch } from './support/waiting';
 const E = (n: string, d: number) => Number(process.env[n] ?? d);
 const DEL = E('Q_DEL', 0), CUT = E('Q_CUT', 0), LAGP = E('Q_LAG', 0), WF = E('Q_WF', 0.02), EXP = E('Q_EXP', 0.02), TRACE = !!process.env.Q_TRACE;
 const MIN = 60_000, H = 60 * MIN;
@@ -176,6 +177,7 @@ async function run(seed: number) {
     if (!['synced', 'damaged'].includes(d.engine.status().state)) await fail(`STATE ${d.engine.status().state}`);
     if (d.engine.status().state === 'damaged') { const m = /^p\.(.+?)\.(\d+)(?:\.more)?\.json$/.exec(d.engine.status().file ?? ''); if (!m || [...files.values()].some((f) => f.name === d.engine.status().file) || devs.some((x) => (S(x).clock[m[1]] ?? 0) >= Number(m[2]))) await fail('DAMAGED ' + d.engine.status().file); }
   }
+  for (const d of devs) { const odd = waitingMismatch(d.backend.data.records); if (odd) await fail(`RECORDS ${d.name} ${odd}`); }
   const same = async (w: string) => { for (const d of devs) if (names(d).join() !== names(devs[0]).join()) await fail(`${w} differ ${d.name}`); };
   await same('PRESENT'); 
   if (files.size - before > 6 * devs.length + 4) await fail(`WRITES ${files.size - before}`);

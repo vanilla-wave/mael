@@ -9,6 +9,7 @@ import { SyncEngine } from '../src/sync/engine';
 import { Replica, encodePacket, encodeSnapshot, parsePacket, type Packet } from '../src/sync/merge';
 import { CloudError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
+import { until } from './support/until';
 
 const base = seedNotes(1).weekly;
 const note = (id: string, title: string, parentId: string | null = null, text = ''): Note => ({
@@ -71,6 +72,8 @@ function device(provider: CloudProvider, notes: Note[], portion?: number, more: 
 const shown = (d: Device): Record<string, Note> =>
   Object.fromEntries([...d.backend.data.notes].map(([id, raw]) => [id, JSON.parse(raw as string) as Note]));
 const state = (d: Device) => JSON.parse(d.backend.data.records.get('state')!);
+const stateRecord = (y: Device) => y.backend.data.records.get('state')!;
+const waitingRecords = (d: Device) => [...d.backend.data.records.keys()].filter((key) => key.startsWith('in:')).sort((a, b) => Number(a.split('.')[1]) - Number(b.split('.')[1]));
 
 async function files(provider: CloudProvider): Promise<CloudFile[]> {
   const out: CloudFile[] = [];
@@ -280,7 +283,7 @@ test('a group of more packets than a batch is read and taken in by one exchange'
   assert.deepEqual(state(y).waiting, []);
 });
 
-test('a part that does not read keeps nothing of its group in the state; it is read first again, the rest once more when it reads', async () => {
+test('a part that does not read: the others are kept, waiting, with their bytes out of the state, and only it is read again', async () => {
   const c = counted();
   const y = device(c.provider, []);
   await y.engine.connect();
@@ -294,9 +297,12 @@ test('a part that does not read keeps nothing of its group in the state; it is r
   await y.engine.sync();
   assert.equal(y.engine.status().state, 'damaged');
   assert.equal(y.engine.status().file, broken.name);
-  assert.deepEqual(state(y).waiting, [], 'no part waits in the state');
+  const id = broken.name.split('.')[1];
+  assert.deepEqual(state(y).waiting.map((w: { seq: number }) => w.seq), [1, 3, 4], 'the others wait');
+  assert.deepEqual(waitingRecords(y), [1, 3, 4].map((n) => `in:${id}.${n}`), 'each with its record');
+  assert.ok(!('pages' in state(y).waiting[0]), 'no bytes in the state');
   assert.deepEqual(shown(y), {});
-  // Listed again later: the part that failed first, and while it fails nothing else of the group.
+  // Listed again later: only the part that failed.
   const before = c.reads.length;
   for (let i = 0; i < 3; i++) {
     clock.now += 5 * 3600_000;
@@ -312,6 +318,8 @@ test('a part that does not read keeps nothing of its group in the state; it is r
   }
   assert.deepEqual(shown(y), shown(x));
   assert.equal(y.engine.status().state, 'synced');
+  assert.deepEqual(state(y).waiting, []);
+  assert.deepEqual(waitingRecords(y), [], 'the records go with the entries');
 });
 
 test('a group with its first, middle or last file gone is skipped by a device that takes in a snapshot covering it', async () => {
@@ -581,22 +589,32 @@ test('a part that does not read, with a snapshot that covers its group: the snap
   assert.equal(y.engine.status().state, 'synced');
 });
 
-test('the packets after a missing one of a group are no group: nothing of them read or kept, and the missing one named', async () => {
+test('the packets after a missing one of a group wait, each in a record of its own; the missing one is named, and the group goes in once it is there', async () => {
   const c = counted();
   const y = device(c.provider, []);
   await y.engine.connect();
   const f = Replica.create('F');
   const { packets } = complete(f.committing(Object.fromEntries(pages('x', 6).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
   for (const p of packets) if (p.seq !== 2) await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p);
-  const reads = c.reads.length;
   await y.engine.sync();
-  assert.deepEqual(c.reads.slice(reads), []);
-  assert.deepEqual(state(y).waiting, []);
+  assert.deepEqual(state(y).waiting.map((w: { seq: number }) => w.seq), [3, 4, 5, 6]);
+  assert.deepEqual(waitingRecords(y), ['in:F.3', 'in:F.4', 'in:F.5', 'in:F.6']);
+  assert.ok(stateRecord(y).length < 2000, 'the state holds no bytes of them: ' + stateRecord(y).length);
+  assert.deepEqual(shown(y), {});
   assert.equal(y.engine.status().state, 'damaged');
   assert.equal(y.engine.status().file, 'p.F.2.json');
+  await upload(c, 'p.F.2.more.json', packets[1]);
+  for (let i = 0; i < 2; i++) {
+    clock.now += 5 * 3600_000;
+    await y.engine.sync();
+  }
+  assert.equal(Object.keys(shown(y)).length, 6);
+  assert.deepEqual(state(y).waiting, []);
+  assert.deepEqual(waitingRecords(y), []);
+  assert.equal(y.engine.status().state, 'synced');
 });
 
-test('a part that timed out, then the last packet of its group gone, with a packet made on it: that last packet is named missing', async () => {
+test('parts that timed out, then the last packet of their group gone, with a packet made on it: that last packet is named missing', async () => {
   const c = counted();
   const y = device(c.provider, []);
   await y.engine.connect();
@@ -608,7 +626,8 @@ test('a part that timed out, then the last packet of its group gone, with a pack
   for (const p of packets) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
   await upload(c, 'p.M.1.json', m.commit({ x00: note('x00', 'Edited') }).packet!);
   const read = c.provider.read;
-  c.provider.read = (id, signal) => (id === ups[0].id ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
+  // None of the group reads: M's edit waits for it.
+  c.provider.read = (id, signal) => (ups.some((f) => f.id === id) ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
   await y.engine.sync();
   c.provider.read = read;
   await c.inner.remove(ups[2].id);
@@ -647,4 +666,72 @@ test('a copied profile uploads a packet made on its old unsent group after the w
   await y.engine.connect();
   assert.equal(y.engine.status().state, 'synced');
   assert.deepEqual(state(y).waiting, []);
+});
+
+test('a long read of a group keeps what it read as it goes: cut off, a restart reads only the rest', async () => {
+  const c = counted();
+  // A small portion: what was read is stored after about every packet.
+  const y = device(c.provider, [], 1);
+  await y.engine.connect();
+  const f = Replica.create('F');
+  const { packets } = complete(f.committing(Object.fromEntries(pages('x', 10).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+  const ups: CloudFile[] = [];
+  for (const p of packets) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
+  const read = c.provider.read;
+  // The seventh part never answers: the app goes to the background and is closed there.
+  let asked = false;
+  c.provider.read = (id, signal) => (id === ups[6].id ? ((asked = true), new Promise(() => {})) : read(id, signal));
+  const running = y.engine.sync();
+  await until('the seventh part asked for', () => asked);
+  y.engine.stop();
+  await running;
+  assert.deepEqual(state(y).waiting.map((w: { seq: number }) => w.seq), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(waitingRecords(y), [1, 2, 3, 4, 5, 6].map((n) => `in:F.${n}`));
+  assert.deepEqual(shown(y), {});
+  c.provider.read = read;
+  y.engine = y.make();
+  y.engine.start();
+  const again = c.reads.length;
+  await y.engine.sync();
+  assert.deepEqual(c.reads.slice(again).filter((n) => n.startsWith('p.')), ups.slice(6).map((u) => u.name));
+  assert.equal(Object.keys(shown(y)).length, 10);
+  assert.deepEqual(waitingRecords(y), []);
+  assert.equal(y.engine.status().state, 'synced');
+});
+
+test('a waiting packet without its record, a record without its entry, or a state with whole packets: read again, never a crash', async () => {
+  for (const damage of ['entry', 'record', 'whole'] as const) {
+    const c = counted();
+    const y = device(c.provider, []);
+    await y.engine.connect();
+    const f = Replica.create('F');
+    const { packets } = complete(f.committing(Object.fromEntries(pages('x', 4).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+    const m = Replica.create('M');
+    m.receive(packets);
+    // M's edit is the last thing that waits: nothing after it names it.
+    const edit = m.commit({ x00: note('x00', 'Edited') }).packet!;
+    for (const p of packets) if (p.seq !== 2) await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p);
+    await upload(c, 'p.M.1.json', edit);
+    await y.engine.sync();
+    assert.deepEqual(waitingRecords(y).sort(), ['in:F.3', 'in:F.4', 'in:M.1'], damage);
+    const records = y.backend.data.records;
+    const s = state(y);
+    if (damage === 'entry') records.delete('in:M.1');
+    if (damage === 'record') records.set('state', JSON.stringify({ ...s, waiting: s.waiting.filter((w: { device: string }) => w.device !== 'M') }));
+    if (damage === 'whole') {
+      records.set('state', JSON.stringify({ ...s, waiting: [...packets.filter((p) => p.seq > 2), edit] }));
+      for (const key of waitingRecords(y)) records.delete(key);
+    }
+    await upload(c, 'p.F.2.more.json', packets[1]);
+    y.engine.stop();
+    y.engine = y.make();
+    y.engine.start();
+    // No listing is due by the clock: only the damage asks for one.
+    for (let i = 0; i < 2; i++) await y.engine.sync();
+    assert.equal(Object.keys(shown(y)).length, 4, damage);
+    assert.equal(shown(y).x00.title, 'Edited', damage);
+    assert.deepEqual(waitingRecords(y), [], damage);
+    assert.deepEqual(state(y).waiting, [], damage);
+    assert.equal(y.engine.status().state, 'synced', damage);
+  }
 });
