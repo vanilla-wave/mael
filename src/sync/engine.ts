@@ -86,7 +86,8 @@ export type SyncOptions = {
   quiet?: number;
   /**
    * In ms, a day: how long a listing may still show a file after its removal was reported, or after the last
-   * listing that showed it so. A listing answers for a debt only on a feed followed at least this long.
+   * listing that showed it so. A listing answers for a debt only on a feed followed at least this long. Counted in
+   * the engine's own time, which runs no faster than real time (State.followed).
    */
   linger?: number;
   /**
@@ -149,19 +150,48 @@ type State = {
    */
   later?: Later | null;
   /**
-   * The record GONE holds every removal the feed reported from `since` up to `cursor`; absent in states written
-   * before it. Another cursor in the state means a feed read without it (an older version).
+   * The record GONE holds every removal the feed reported from `since` (in `followed` time) up to `cursor`; absent
+   * in states written before it. Another cursor in the state means a feed read without it (an older version).
    */
   gone?: { cursor: string | null; since: number };
+  /**
+   * A time of its own in ms, by which the memory of removals is measured: each exchange an hour or more after the
+   * last step (`stepped`, by the wall clock) adds the time since, at most four hours, never less than nothing. It
+   * runs no faster than real time, so a wrong clock moves it at most four hours.
+   */
+  followed?: number;
+  stepped?: number;
   /** The debt window (its debtAt) a listing was made for: one per window. Both absent as joining writes the state. */
   listedFor?: number;
 };
 
 /**
- * The GONE record: the ids of removed files in batches, by when the feed reported them or a listing last showed them
- * all the same; a batch goes `linger` after that (see remember).
+ * The GONE record: the ids of removed files in batches, by when (in `followed` time) the feed reported them or a
+ * listing last showed them all the same; a batch goes `linger` after that (see remember). Written as soon as the
+ * memory begins, so a record that is missing or does not read was lost: the memory begins anew.
  */
 type Batches = Array<[number, string[]]>;
+
+/** The GONE record as stored, or null when it is missing or does not read. */
+function parseBatches(raw: string | undefined): Batches | null {
+  if (raw === undefined) return null;
+  try {
+    const value: unknown = JSON.parse(raw);
+    const ok = Array.isArray(value) && value.every((b) => Array.isArray(b) && b.length === 2 && typeof b[0] === 'number' &&
+      Array.isArray(b[1]) && b[1].every((id: unknown) => typeof id === 'string'));
+    return ok ? (value as Batches) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The step a commit adds to `followed`, and the new `stepped`; none within an hour of the last. */
+function step(state: State, now: number): { followed: number; stepped: number } {
+  const [followed, stepped] = [state.followed ?? 0, state.stepped ?? 0];
+  if (!stepped || now < stepped) return { followed, stepped: now };
+  if (now - stepped < HOUR) return { followed, stepped };
+  return { followed: followed + Math.min(now - stepped, 4 * HOUR), stepped: now };
+}
 
 /** Per device: [applied when judged, top of what waits]. */
 type Later = Record<string, [number, number]>;
@@ -193,10 +223,9 @@ type Pulled = {
   owed: Clock | null;
   checkAt: number;
   looked: string[];
-  /** This pull's removals; the ids of earlier ones its listing still shows, if it looked. An expired cursor. */
+  /** This pull's removals; the ids of earlier ones its listing still shows, if it looked. */
   removed: string[];
   shown: string[] | null;
-  expired: boolean;
   /** The names there by this pull's listing, if it can tell (see lone); whether it was made for the debt. */
   there: Set<string> | null;
   judged: boolean;
@@ -1543,12 +1572,13 @@ export class SyncEngine {
   }
 
   /** Every change since `cursor`, to the end of the feed. */
-  private async drain(cursor: string | null, signal: AbortSignal) {
+  private async drain(cursor: string | null, signal: AbortSignal, answered?: () => void) {
     const files: CloudFile[] = [];
     const removed: string[] = [];
     for (;;) {
       const page = await this.cloud.changes(cursor, signal);
       this.alive(signal);
+      answered?.();
       files.push(...page.files);
       removed.push(...page.removed);
       cursor = page.cursor;
@@ -1690,11 +1720,10 @@ export class SyncEngine {
     const check = !!state.checkAt && (began >= state.checkAt || state.checkAt - began > HOUR);
     // The memory of removals goes on from the stored cursor; a listing answers for a debt only on a feed followed
     // `linger` long. A debt due that the live recovery snapshots do not cover is judged by one listing per window,
-    // one that failed included: then a recovery snapshot is written.
-    const remembers = this.remembers(state, began);
-    const trusted = this.trusted(state, began);
+    // one that answered and failed after included: then a recovery snapshot is written.
+    const remembers = this.remembers(state);
+    const trusted = this.trusted(state);
     const judged = this.listable(state, clock, began);
-    if (judged) this.tried = state.debtAt;
     let full = state.cursor === null || relist || check || judged;
     let expired = false;
     const feeds: Array<{ files: CloudFile[]; removed: string[]; cursor: string }> = [];
@@ -1708,11 +1737,16 @@ export class SyncEngine {
     };
     if (!full) await follow();
     // A full listing first, then the feed from the old cursor after it: nothing falls between the two.
-    const listing = full ? await this.drain(null, signal) : null;
+    // One for the debt that answered is not made again in this window; one the line did not answer costs nothing.
+    const listing = full ? await this.drain(null, signal, judged ? () => (this.tried = state.debtAt) : undefined) : null;
     if (listing && state.cursor !== null && !expired) await follow();
-    const unchecked = !!listing && (state.cursor === null || expired);
     const removed = new Set([...(listing?.removed ?? []), ...feeds.flatMap((f) => f.removed)]);
-    const seen = [...(listing?.files ?? []), ...feeds.flatMap((f) => f.files)].filter((f) => !removed.has(f.id));
+    // The removals remembered, where a listing after the old cursor may still show them: gone for good.
+    const unchecked = !!listing && (state.cursor === null || expired);
+    const looks = !!listing && !unchecked && remembers;
+    const memory = looks ? parseBatches(await this.remembered(signal)) : null;
+    const before = new Set((memory ?? []).flatMap(([, ids]) => ids));
+    const seen = [...(listing?.files ?? []), ...feeds.flatMap((f) => f.files)].filter((f) => !removed.has(f.id) && !before.has(f.id));
     // Only the feed says what went: after an old cursor a listing drops nothing. Without one, what it
     // does not show goes.
     const shown = new Set(listing?.files.map((f) => f.id));
@@ -1732,13 +1766,9 @@ export class SyncEngine {
     for (const id of gone) delete recs[id];
     // What is there by a listing after the old cursor: listed or added by the feed, and no removal reported of it,
     // by this pull or before. The removals it still shows stay remembered.
-    let there: Set<string> | null = null;
-    let still: string[] | null = null;
-    if (listing && !unchecked && remembers) {
-      const before = new Set(((await this.remembered(signal)) ?? []).flatMap(([, ids]) => ids));
-      still = [...shown].filter((id) => before.has(id));
-      if (trusted) there = new Set(seen.filter((f) => !before.has(f.id)).map((f) => f.name));
-    }
+    // A record lost or damaged shows nothing still: the commit reads it again and the memory begins anew.
+    const still = looks ? [...shown].filter((id) => before.has(id)) : null;
+    const listedThere = memory && trusted ? seen.map((f) => f.name) : null;
     let snapshot = listing ? 0 : state.snapshot;
     const listed: Clock = {};
     const snapshots: Array<[number, CloudFile]> = [];
@@ -1811,18 +1841,18 @@ export class SyncEngine {
       device: state.device, cursor: (feeds.length ? feeds[feeds.length - 1] : listing!).cursor, files, packets: [...got.packets.values()],
       listed, snapshot, full: !!listing, error: fail.error, racy: !!listing && listing.removed.length > 0, recs, takes, looked,
       loss: expired || removed.size > 0 || gone.length > 0, owed: owed && Object.keys(owed).length ? owed : null, checkAt: unchecked ? began + HOUR : listing && check ? 0 : state.checkAt,
-      removed: [...removed], shown: still, expired, there, judged,
+      removed: [...removed], shown: still, judged, there: listedThere && new Set(listedThere),
     };
   }
 
   /** The memory of removals goes on from the stored cursor. */
-  private remembers(state: State, time: number) {
-    return !!state.gone && state.cursor !== null && state.gone.cursor === state.cursor && state.gone.since <= time;
+  private remembers(state: State) {
+    return !!state.gone && state.cursor !== null && state.gone.cursor === state.cursor;
   }
 
-  /** A listing answers: on a feed followed `linger` long, whose removals are remembered that long. */
-  private trusted(state: State, time: number) {
-    return this.remembers(state, time) && time - state.gone!.since >= this.linger;
+  /** A listing answers: on a feed followed `linger` long (in `followed` time), whose removals are remembered that long. */
+  private trusted(state: State) {
+    return this.remembers(state) && (state.followed ?? 0) - state.gone!.since >= this.linger;
   }
 
   /**
@@ -1830,16 +1860,15 @@ export class SyncEngine {
    * snapshots do not cover what of the debt is applied. Without that listing the debt is not settled.
    */
   private listable(state: State, clock: Clock, time: number) {
-    return !!state.debt && this.owes(state, time) && this.trusted(state, time) && state.listedFor !== state.debtAt && this.tried !== state.debtAt &&
+    return !!state.debt && this.owes(state, time) && this.trusted(state) && state.listedFor !== state.debtAt && this.tried !== state.debtAt &&
       !covers(paid(state.recs), appliedOf(state.debt, clock));
   }
 
-  /** The removals remembered, as storage holds them; null when it holds none. */
-  private async remembered(signal: AbortSignal): Promise<Batches | null> {
+  /** The GONE record as storage holds it. */
+  private async remembered(signal: AbortSignal): Promise<string | undefined> {
     const read = await this.load(signal, [], { records: [GONE], pendingNotes: false });
     this.alive(signal);
-    const raw = read.records.find(([key]) => key === GONE)?.[1];
-    return raw ? (JSON.parse(raw) as Batches) : null;
+    return read.records.find(([key]) => key === GONE)?.[1];
   }
 
   /**
@@ -2014,12 +2043,13 @@ export class SyncEngine {
         const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}, back ?? {}) : state.debt;
         const elsewhere = (state.place ?? null) !== this.place;
         const now = this.now();
-        const { gone, batches } = this.remember(state, pulled, read, now);
+        const { followed, stepped } = step(state, now);
+        const { gone, batches } = this.remember(state, pulled, read, followed, memory);
         const next = this.settle({
           ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
           debtSince: opens && !(state.debt && state.debtSince) ? now : state.debtSince, debtAt: opens ? now : state.debtAt, checkAt: pulled.checkAt,
           looked: hole(replica.applied(), replica.waiting()) ? pulled.looked : [], later, gone,
-          listedFor: pulled.judged && !opens ? state.debtAt : state.listedFor,
+          listedFor: pulled.judged && !opens ? state.debtAt : state.listedFor, followed, stepped,
         }, replica, pulled.files, pulled.full, pulled.racy);
         const clear = [...pending].filter((id) => !rejected.has(id));
         const quiet = !clear.length && !putRecords.length && !put.length && !remove.length && !arrived.length && !batches &&
@@ -2067,28 +2097,30 @@ export class SyncEngine {
   }
 
   /**
-   * The memory of removals after a pull, and the GONE record when it changes. It goes on from the stored cursor:
-   * else (none yet, an expired cursor, a feed read by a version without it, a clock set back before it began) it
-   * begins anew with this pull. When removals come or a listing looked, the batches `linger` old go, but for the
-   * ids the listing still shows: they are remembered anew.
+   * The memory of removals after a pull, and the GONE record when it changes, all in `followed` time (`now`). It
+   * goes on from the stored cursor: else (none yet, a feed read by a version without it, a record lost or damaged)
+   * it begins anew with this pull, its record written at once. When removals come or a listing looked, the batches
+   * `linger` old go, but for the ids the listing still shows: they are remembered anew. `withRecord`: storage was
+   * read with the record.
    */
-  private remember(state: State, pulled: Pulled, read: SyncRead, now: number): { gone: State['gone']; batches: Batches | null } {
+  private remember(state: State, pulled: Pulled, read: SyncRead, now: number, withRecord: boolean): { gone: State['gone']; batches: Batches | null } {
     const raw = read.records.find(([key]) => key === GONE)?.[1];
-    const on = !!state.gone && state.cursor !== null && state.gone.cursor === state.cursor && state.gone.since <= now && !pulled.expired;
+    const stored = withRecord ? parseBatches(raw) : null;
+    // An expired cursor needs nothing of its own: its listing could not judge, so `since` moves below.
+    const on = this.remembers(state) && !(withRecord && !stored);
     const add = (batches: Batches): Batches => (pulled.removed.length ? [...batches, [now, pulled.removed]] : batches);
-    if (!on) return { gone: { cursor: pulled.cursor, since: now }, batches: raw || pulled.removed.length ? add([]) : null };
+    if (!on) return { gone: { cursor: pulled.cursor, since: now }, batches: add([]) };
     // A listing it could not judge may have shown files removed before the memory began, as any listing within a
     // day before may: the memory answers a day after the last such listing.
     const gone = { cursor: pulled.cursor, since: pulled.full && !pulled.there ? now : state.gone!.since };
-    if (!pulled.removed.length && pulled.shown === null) return { gone, batches: null };
-    // A batch `linger` old goes; one dated ahead (a clock set back) stays.
+    if (!withRecord) return { gone, batches: null };
     const still = new Set(pulled.shown);
-    let batches: Batches = (raw ? (JSON.parse(raw) as Batches) : [])
+    let batches: Batches = stored!
       .map(([at, ids]): [number, string[]] => [at, ids.filter((id) => !still.has(id))])
       .filter(([at, ids]) => ids.length && now - at < this.linger);
     if (still.size) batches.push([now, [...still]]);
     batches = add(batches);
-    return { gone, batches: raw === JSON.stringify(batches) || (!raw && !batches.length) ? null : batches };
+    return { gone, batches: raw === JSON.stringify(batches) ? null : batches };
   }
 
   /**
