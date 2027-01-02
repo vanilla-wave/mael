@@ -643,13 +643,16 @@ test('a letter typed at every attempt, joining or storing, also with a listed fi
     };
     for (const [id, parent] of parents) if (shown(x)[id] && !looped(id)) assert.equal(shown(x)[id].parentId, parent, `seed ${seed}: ${mode}${open ? ', a file unread' : ''}: ${id}`);
     assert.deepEqual(x.backend.data.pending.size, 0, `seed ${seed}: everything stored`);
+    // The page typed in holds its text with every letter typed, here and in what went up.
+    const typedText = tree.find((t) => t.id === typed)!.blocks[0].text + 'а'.repeat(letters);
+    assert.equal(shown(x)[typed].blocks[0].text, typedText, `seed ${seed}: the letters here`);
     // Sent: the last version of every page in the packets that went up is the page as it is here, the letters too.
     const sent = new Map<string, Note>();
     for (const p of [...after].sort((a, b) => a.seq - b.seq)) for (const c of p.pages) if ('note' in c) sent.set(c.id, c.note);
     for (const n of tree) {
       const here = shown(x)[n.id];
       assert.ok(sent.has(n.id), `seed ${seed}: ${n.id} sent`);
-      assert.equal(sent.get(n.id)!.blocks[0].text, here.blocks[0].text, `seed ${seed}: ${n.id} as it is here`);
+      assert.equal(sent.get(n.id)!.blocks[0].text, n.id === typed ? typedText : here.blocks[0].text, `seed ${seed}: ${n.id} as it is here`);
       if (!looped(n.id)) assert.equal(sent.get(n.id)!.parentId, here.parentId, `seed ${seed}: ${n.id} where it is here`);
     }
   }

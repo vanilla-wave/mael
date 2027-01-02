@@ -1228,8 +1228,8 @@ export class SyncEngine {
           for (const id of last) delete changes[id];
           own = { made: [], ids: new Set(Object.keys(changes)), rejected: new Set(), records: new Set() };
           const before = prior(Object.keys(changes), () => false);
-          const earlier = Object.keys(before).length ? [replica.commit(before as Record<string, Note | null>, this.seed, this.earlier)] : [];
-          for (const r of [...earlier.map((r) => ({ ...r, bytes: r.packet ? encodePacket(r.packet) : undefined })), ...await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)]) {
+          const earlier = await this.packaged(replica, before, (id) => size(seen.get(id)), signal);
+          for (const r of [...earlier, ...await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)]) {
             if (r.packet) own.made.push({ packet: r.packet, bytes: r.bytes! });
             for (const id of r.delta.records) own.records.add(id);
             for (const id of r.rejected) own.rejected.add(id);
@@ -1246,8 +1246,9 @@ export class SyncEngine {
         after = replica.checkpoint();
         // The last packets are made in a replica of the own versions of their pages alone, so that their bases name
         // own versions only; its numbers go on after those of the own packets and of a copy receiving the cloud made.
-        // An example page an own packet held has the shipped text that packet started from, not one the cloud has.
-        const owned = (id: string) => (replica.record(id) ?? []).filter((v) => v.device === device || (v.root && own!.ids.has(id) && Object.hasOwn(this.seed, id) && same(v.note, this.seed[id])));
+        // Of those only a page no other device can hold sits in an earlier packet too: never an example page, so no
+        // shipped text is taken along.
+        const owned = (id: string) => (replica.record(id) ?? []).filter((v) => v.device === device);
         const mine = Replica.restore({
           device, next: 1, waiting: [],
           snapshot: {
@@ -1261,20 +1262,13 @@ export class SyncEngine {
         for (const id of last) lastChanges[id] = raws.has(id) ? parseRaw(raws.get(id)) : null;
         const shown = prior(last, (id) => !!mine.record(id));
         const pre = Object.keys(shown).length ? mine.commit(shown as Record<string, Note | null>, this.seed, this.earlier) : null;
-        // The last set goes in packets of about a portion too, parents first, so that an upload goes on packet by
-        // packet; the pages of it the own replica holds already (written since an earlier packet held them) go
-        // together in the last of them, as in store(): a change of them is never cut.
-        const cut: Record<string, unknown> = Object.create(null);
-        const again: Record<string, unknown> = Object.create(null);
-        for (const id of Object.keys(lastChanges)) (mine.record(id) ? again : cut)[id] = lastChanges[id];
-        const made = await this.packaged(mine, cut, (id) => size(raws.get(id)), signal);
-        if (Object.keys(again).length) {
-          const r = mine.commit(again as Record<string, Note | null>, this.seed, this.earlier);
-          made.push({ ...r, bytes: r.packet ? encodePacket(r.packet) : undefined });
-        }
-        const got = replica.receive([pre?.packet, ...made.map((r) => r.packet)].filter((p): p is Packet => !!p));
+        // The last set is one commit, one packet: the pages touched lately that the cloud may hold, at most those of
+        // the 32 writes of at most 8 pages the log keeps. Cut, a page of it the own versions hold in an old version
+        // could meet a new parent in a loop that never was, and its repair would be written.
+        const made = mine.commit(lastChanges as Record<string, Note | null>, this.seed, this.earlier);
+        const got = replica.receive([pre?.packet, made.packet].filter((p): p is Packet => !!p));
         // Whether a page is not a valid one: its latest packaging says.
-        const left = new Set([...[...own.rejected].filter((id) => !last.has(id)), ...made.flatMap((r) => r.rejected)]);
+        const left = new Set([...[...own.rejected].filter((id) => !last.has(id)), ...made.rejected]);
         const copies = [...theirs, got].map((r) => r.packet).filter((p): p is Packet => !!p);
         const before = touched;
         touched = touchedBy([got], new Set(last));
@@ -1325,7 +1319,7 @@ export class SyncEngine {
         }
         for (const p of own.made) putRecords.push([outKey(p.packet), p.bytes]);
         if (pre?.packet) putRecords.push([outKey(pre.packet), encodePacket(pre.packet)]);
-        for (const r of made) if (r.packet) putRecords.push([outKey(r.packet), r.bytes!]);
+        if (made.packet) putRecords.push([outKey(made.packet), encodePacket(made.packet)]);
         for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
         const keep = new Set([STATE, ...putRecords.map(([key]) => key)]);
         this.alive(signal);
