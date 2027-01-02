@@ -226,7 +226,7 @@ const clock = () => globalThis.performance?.now() ?? Date.now();
 /** A page nobody sees: browsers hold its timers back to once a second or a minute, and nobody waits for it. */
 const hidden = () => (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
 const MAX_BACKOFF = 10 * 60_000;
-/** Packets read per exchange: what was read is stored before the next batch. */
+/** Packets read per exchange, a group counting as one: what was read is stored before the next batch. */
 const BATCH = 50;
 const FIRST_RELIST = 5000;
 const MAX_RELIST = 4 * 3600_000;
@@ -420,22 +420,23 @@ function unfinished(names: Iterable<string>, waiting: readonly Packet[]): Set<st
 /** Whether anything listed can be read: a snapshot, or the listed parts of a group all here, none failed. */
 function readable(files: Record<string, Listed>, waiting: readonly Packet[], clock: Clock): boolean {
   if (Object.entries(files).some(([name, f]) => !PACKET.test(name) && !f.failed)) return true;
-  return listedParts(files, waiting).some((names) => !names.some((name) => files[name].failed) &&
+  return listedParts(files, waiting, clock).some((names) => !names.some((name) => files[name].failed) &&
     Number(PACKET.exec(names[names.length - 1])![2]) > (clock[PACKET.exec(names[0])![1]] ?? 0));
 }
 
 /** Per group all here, listed or waiting (read before, as a listing may lag), the parts still to read. */
-function listedParts(files: Record<string, Listed>, waiting: readonly Packet[]): string[][] {
+function listedParts(files: Record<string, Listed>, waiting: readonly Packet[], clock: Clock): string[][] {
   const read = new Set(waiting.map((p) => packetName(p.device, p.seq, !!p.more)));
-  return groupsOf(new Set([...Object.keys(files), ...read]))
+  return groupsOf(new Set([...Object.keys(files), ...read]), clock)
     .map((names) => names.filter((name) => files[name] && !read.has(name))).filter((names) => names.length);
 }
 
 /**
  * The packets among `names` by group, as the names show them: a device's run of numbers without a gap, up to one
- * that ends a group. A run with a number missing, or not ended yet, is no group (yet).
+ * that ends a group, from one after `clock` or after one that ends a group. A run with a number missing, not
+ * ended yet, or after a number missing (it may be the rest of a group), is no group (yet).
  */
-function groupsOf(names: Iterable<string>): string[][] {
+function groupsOf(names: Iterable<string>, clock: Clock): string[][] {
   const devices = new Map<string, Array<[number, string, boolean]>>();
   for (const name of names) {
     const m = PACKET.exec(name);
@@ -444,21 +445,26 @@ function groupsOf(names: Iterable<string>): string[][] {
     devices.get(m[1])!.push([Number(m[2]), name, !!m[3]]);
   }
   const out: string[][] = [];
-  for (const list of devices.values()) {
+  for (const [device, list] of devices) {
     let run: string[] = [];
-    let last = 0;
+    let last = -1;
+    let sound = false;
     for (const [seq, name, more] of list.sort((a, b) => a[0] - b[0])) {
-      if (run.length && seq !== last + 1) run = [];
+      if (seq !== last + 1) [run, sound] = [[], seq - 1 <= (clock[device] ?? 0)];
       run.push(name);
       last = seq;
-      if (!more) [out[out.length], run] = [run, []];
+      if (!more) {
+        if (sound) out.push(run);
+        [run, sound] = [[], true];
+      }
     }
   }
   return out;
 }
 
 /**
- * The first packet a device is known to have made that is neither applied nor here, if any, as `files` lists it.
+ * The first packet a device is known to have made (by the packets here, what they are made on, and the listed
+ * packets that end a group) that is neither applied nor here, if any, as `files` lists it.
  * One listed that neither failed nor timed out is on its way: a part of a group waits for the rest of it, unless
  * what is needed ends in that group and the rest is not listed.
  */
@@ -466,6 +472,11 @@ function hole(clock: Clock, packets: readonly Packet[], files: Record<string, Li
   const have = new Set(packets.map((p) => p.device + '.' + p.seq));
   const parts = new Set(packets.filter((p) => p.more).map((p) => p.device + '.' + p.seq));
   const top = tops(packets);
+  // A listed packet that ends a group says that its device made every packet before it.
+  for (const name of Object.keys(files)) {
+    const m = PACKET.exec(name);
+    if (m && !m[3]) top[m[1]] = Math.max(top[m[1]] ?? 0, Number(m[2]));
+  }
   const here = (d: string, s: number) => {
     const f = files[listedName(files, d, s)];
     return have.has(d + '.' + s) || (!!f && !f.failed && !f.late);
@@ -491,6 +502,7 @@ export function inOrder(outbox: Array<[string, string]>, parse: typeof parsePack
   const stored = outbox.map(([key, bytes]) => ({ key, bytes, device: key.slice(OUT.length).split('.')[0], seq: Number(key.split('.')[1]) }))
     .sort((x, y) => (x.device < y.device ? -1 : x.device > y.device ? 1 : x.seq - y.seq));
   if (new Set(stored.map((p) => p.device)).size < 2) return stored;
+  const parts = new Set(stored.filter((p) => p.key.endsWith('.more')).map((p) => p.device + '.' + p.seq));
   const left = stored.map((p) => {
     const parsed = parse(p.bytes);
     // A page at a time: a packet may hold more pages than a call takes arguments.
@@ -498,6 +510,8 @@ export function inOrder(outbox: Array<[string, string]>, parse: typeof parsePack
     for (const c of parsed.ok ? parsed.value.pages : []) {
       for (const [d, s] of Object.entries('root' in c ? c.after ?? {} : c.base)) needs[d] = Math.max(needs[d] ?? 0, s);
     }
+    // A packet of a group is taken in with all of it: one made on it goes after its last packet.
+    for (const d of Object.keys(needs)) while (d !== p.device && parts.has(d + '.' + needs[d])) needs[d]++;
     return { ...p, needs };
   });
   const order: typeof left = [];
@@ -1360,6 +1374,12 @@ export class SyncEngine {
       const m = PACKET.exec(name);
       return !m || (Number(m[2]) > (clock[m[1]] ?? 0) && !read.has(m[1] + '.' + m[2]));
     }));
+    // A part of a group not all listed is not read, so its timeout says nothing: it is listed, no more.
+    for (const name of unfinished(Object.keys(files), waiting)) {
+      if (files[name].late === undefined) continue;
+      const { late: _, ...rest } = files[name];
+      files[name] = rest;
+    }
     const gap = hole(clock, waiting, files);
     // Only a full listing that finds nothing missing clears it.
     // A gap whose packet failed for the line is left to a full listing too: a snapshot may fill it.
@@ -1404,7 +1424,7 @@ export class SyncEngine {
 
   /**
    * Reads the files still to read: a housekeeping snapshot joining could not read, the recovery snapshots
-   * (largest first), then packets by number, a group whole or nothing, until `limit` packets are read; every copy
+   * (largest first), then packets by number, a group whole or nothing and as one, until `limit` are read; every copy
    * of a name. A packet whose group is not all listed yet is not read. What reads leaves the
    * list: a packet into `got`, a recovery snapshot into `recs` and `takes`, a housekeeping snapshot into
    * `based`. A name that gives nothing stays, marked, for the next full listing; one a failure of the line
@@ -1413,11 +1433,14 @@ export class SyncEngine {
    */
   private async readFiles(files: Record<string, Listed>, waiting: readonly Packet[], base: Clock, limit: number, signal: AbortSignal, fail: Fail, got: Got, only?: (names: string[]) => boolean) {
     // One that timed out goes last, the one that timed out longest ago first: slow files do not starve the rest.
-    // A group goes by its part that timed out last.
+    // A group goes where its one packet would, by its first number, or by its part that timed out last.
     const rank = (name: string) => files[name].late ??
       (SNAPSHOT.test(name) ? -3e14 : RECOVERY.test(name) ? -1e14 - Number(RECOVERY.exec(name)![1]) : -1e13 + Number(PACKET.exec(name)![2]));
-    const units = [...Object.keys(files).filter((name) => !PACKET.test(name)).map((name) => [name]), ...listedParts(files, waiting)]
-      .map((names) => ({ names, rank: Math.max(...names.map(rank)) })).sort((x, y) => x.rank - y.rank);
+    const units = [...Object.keys(files).filter((name) => !PACKET.test(name)).map((name) => [name]), ...listedParts(files, waiting, base)]
+      .map((names) => ({ names, rank: names.some((name) => files[name].late) ? Math.max(...names.map(rank)) : rank(names[0]) }))
+      .sort((x, y) => x.rank - y.rank);
+    // A group counts as the one packet it stands for.
+    const groups = () => [...got.packets.values()].filter((p) => !p.more).length;
     for (const { names } of units) {
       // Called for a part alone: what had not timed out, or what had.
       if (only && !only(names)) continue;
@@ -1446,7 +1469,7 @@ export class SyncEngine {
       const seq = (name: string) => Number(PACKET.exec(name)![2]);
       const left = names.filter((name) => seq(name) > (known[device] ?? 0) || void delete files[name]);
       if (!left.length || left.some((name) => files[name].failed || got.packets.has(device + '.' + seq(name)))) continue;
-      if (got.packets.size >= limit) continue;
+      if (groups() >= limit) continue;
       if (fail.stop || fail.down) break;
       // What failed before first: nothing else of the group is read again while it fails.
       const read: Packet[] = [];

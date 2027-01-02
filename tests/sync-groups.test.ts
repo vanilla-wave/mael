@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note } from '../src/core';
 import { SyncEngine } from '../src/sync/engine';
-import { Replica, encodePacket, parsePacket, type Packet } from '../src/sync/merge';
+import { Replica, encodePacket, encodeSnapshot, parsePacket, type Packet } from '../src/sync/merge';
 import { CloudError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
 import { notes as seedNotes } from './sync-seed';
 
@@ -428,10 +428,13 @@ test('everything a device stores in one transaction is one group: a join, the pa
     .sort((a, b) => Number(a.split('.')[2]) - Number(b.split('.')[2]));
   const packets = await Promise.all(own.map(async (name) => {
     const f = (await files(c.provider)).find((g) => g.name === name)!;
-    return parsePacket(new TextDecoder().decode(await c.inner.read(f.id))).ok;
+    const parsed = parsePacket(new TextDecoder().decode(await c.inner.read(f.id)));
+    assert.ok(parsed.ok, name);
+    return parsed.value;
   }));
-  assert.ok(packets.every(Boolean));
   assert.ok(own.length >= 7, 'five pages, two saved on top, a copy: ' + own.join());
+  // The copy of the shared page, made on receiving X's version, closes the group: no other device made it yet.
+  assert.ok(packets[packets.length - 1].pages.some((c) => 'root' in c && c.note.conflictOf === 's1'), 'the copy in the group');
   assert.deepEqual(own.map((n) => n.endsWith('.more.json')), own.map((_, i) => i < own.length - 1), own.join());
   await settle(c.provider, [x, y]);
   assert.deepEqual(shown(x), shown(y));
@@ -539,4 +542,109 @@ test('a part of a group that timed out is on its way, under its own name, not mi
   }
   assert.equal(y.engine.status().state, 'synced');
   assert.equal(shown(y).a.title, 'A, edited');
+});
+
+test('a group goes in the batches where its one packet would, as one: the same copies whatever the number of packets', async () => {
+  for (const bytes of [1e9, 1]) {
+    const c = counted();
+    const r = device(c.provider, []);
+    await r.engine.connect();
+    const z = Replica.create('Z');
+    const b = Replica.create('B');
+    const { packets } = complete(z.committing(Object.fromEntries([...pages('x', 24), note('p', 'Z')].map((n) => [n.id, n])), {}, {}, { bytes, size: () => 1 }));
+    assert.equal(packets.length, bytes === 1 ? 25 : 1);
+    for (const p of packets) await upload(c, `p.Z.${p.seq}${p.more ? '.more' : ''}.json`, p);
+    // Another device's edits of the same page, more than a batch holds beside the group's parts.
+    for (let i = 1; i <= 26; i++) await upload(c, `p.B.${i}.json`, b.commit({ p: note('p', 'B' + i) }).packet!);
+    await settle(c.provider, [r]);
+    const copies = Object.values(shown(r)).filter((n) => n.conflictOf).map((n) => n.title);
+    assert.deepEqual(copies, ['B26'], `${packets.length} packets`);
+  }
+});
+
+test('a part that does not read, with a snapshot that covers its group: the snapshot fills it', async () => {
+  const c = counted();
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  const f = Replica.create('F');
+  const { packets } = complete(f.committing(Object.fromEntries(pages('x', 3).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+  const ups: CloudFile[] = [];
+  for (const p of packets) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
+  await c.inner.create('s.3.F.json', new TextEncoder().encode(encodeSnapshot(f.snapshot())));
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === ups[1].id ? Promise.resolve(new TextEncoder().encode('{"broken"')) : read(id, signal));
+  for (let i = 0; i < 2; i++) {
+    clock.now += 5 * 3600_000;
+    await y.engine.sync();
+  }
+  assert.deepEqual(Object.keys(shown(y)).sort(), ['x00', 'x01', 'x02']);
+  assert.equal(y.engine.status().state, 'synced');
+});
+
+test('the packets after a missing one of a group are no group: nothing of them read or kept, and the missing one named', async () => {
+  const c = counted();
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  const f = Replica.create('F');
+  const { packets } = complete(f.committing(Object.fromEntries(pages('x', 6).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+  for (const p of packets) if (p.seq !== 2) await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p);
+  const reads = c.reads.length;
+  await y.engine.sync();
+  assert.deepEqual(c.reads.slice(reads), []);
+  assert.deepEqual(state(y).waiting, []);
+  assert.equal(y.engine.status().state, 'damaged');
+  assert.equal(y.engine.status().file, 'p.F.2.json');
+});
+
+test('a part that timed out, then the last packet of its group gone, with a packet made on it: that last packet is named missing', async () => {
+  const c = counted();
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  const f = Replica.create('F');
+  const { packets } = complete(f.committing(Object.fromEntries(pages('x', 3).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+  const m = Replica.create('M');
+  m.receive(packets);
+  const ups: CloudFile[] = [];
+  for (const p of packets) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
+  await upload(c, 'p.M.1.json', m.commit({ x00: note('x00', 'Edited') }).packet!);
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === ups[0].id ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
+  await y.engine.sync();
+  c.provider.read = read;
+  await c.inner.remove(ups[2].id);
+  for (let i = 0; i < 3; i++) {
+    clock.now += 5 * 3600_000;
+    await y.engine.sync();
+  }
+  assert.deepEqual(shown(y), {});
+  assert.equal(y.engine.status().state, 'damaged');
+  assert.equal(y.engine.status().file, 'p.F.3.json');
+});
+
+test('a copied profile uploads a packet made on its old unsent group after the whole group', async () => {
+  const c = counted();
+  const x = device(c.provider, pages('x', 2), 1, { place: 'old' });
+  const create = c.provider.create;
+  c.provider.create = () => Promise.reject(new CloudError('offline', 'Line cut'));
+  await withIds('ffff', () => x.engine.connect());
+  x.engine.stop();
+  const k = device(c.provider, [], 1, { place: 'copy' });
+  Object.assign(k.backend.data, structuredClone({ ...x.backend.data }));
+  await write(k, [note('x00', 'Edited on the copy')]);
+  const uploads: string[] = [];
+  // The upload stops before the old group's last packet.
+  c.provider.create = (name, data, signal) => {
+    uploads.push(name);
+    return name.startsWith('p.ffff') && name.endsWith('.2.json') ? Promise.reject(new CloudError('offline', 'Line cut')) : create(name, data, signal);
+  };
+  await withIds('aaaa', async () => {
+    k.engine.start();
+    await k.engine.sync();
+  });
+  assert.ok(uploads.some((n) => n.startsWith('p.ffff') && n.endsWith('.1.more.json')), uploads.join());
+  assert.ok(!uploads.some((n) => n.startsWith('p.aaaa')), 'nothing made on the group before its end: ' + uploads.join());
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  assert.equal(y.engine.status().state, 'synced');
+  assert.deepEqual(state(y).waiting, []);
 });
