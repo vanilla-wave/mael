@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { mock, test } from 'node:test';
-import { memoryBackend, openStoreWith, type Note, type Store, type SyncBackend, type SyncCommit } from '../src/core';
+import { StaleWrite, memoryBackend, openStoreWith, type Note, type Store, type SyncBackend, type SyncCommit } from '../src/core';
 import { SyncEngine, UpdateNeeded, exampleSeed, type SyncOptions } from '../src/sync/engine';
 import { Replica, encodePacket, encodeSnapshot, parsePacket, parseSnapshot, type Packet } from '../src/sync/merge';
 import { CloudError, abortError, memoryProvider, type CloudFile, type CloudProvider } from '../src/sync/provider';
@@ -4379,7 +4379,7 @@ test('a debt with a hole nobody fills: what is applied is paid once, the debt is
   await hours(a, 6);
   assert.equal(await snapshotsIn(c), 1, 'its applied part, once');
   assert.equal(stateOf(a).debt, null, 'settled for what was applied');
-  assert.deepEqual(stateOf(a).later, { X: [0, 2] }, 'the waiting part is owed once it applies');
+  assert.deepEqual(stateOf(a).later, { X: 2 }, 'the waiting part is owed once it applies');
   assert.equal(a.engine.status().state, 'damaged');
   assert.ok(namesOf(await newcomer(c)).includes('mine'));
 });
@@ -4776,7 +4776,7 @@ test('a packet nobody can complete neither holds a debt open nor stops housekeep
   await lose(c, (f) => f.name.startsWith(`p.${stateOf(a).device}.`));
   await hours(a, 2);
   assert.equal(stateOf(a).debt, null);
-  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
+  assert.deepEqual(stateOf(a).later, { X: 2 });
   for (let i = 0; i < 4; i++) {
     await edit(a, (s) => s.update('a', { title: 'v' + i }));
     await a.engine.sync();
@@ -6029,7 +6029,7 @@ async function dayOld(c: Cloud, names: string[]) {
     ds.push(d);
   }
   await settle(c, ds);
-  await follow(ds, DAY + 4 * 3600_000);
+  await follow(ds, DAY + 8 * 3600_000);
   return ds;
 }
 
@@ -6164,7 +6164,7 @@ test('an expired cursor, a state from before, a feed an older version read, a re
     await judge([d]);
     assert.equal(await snapshotsIn(c), 1, how);
     // A day later the listing answers again: an edit the recovery snapshot does not cover is there as a packet.
-    await follow([d], DAY + 4 * 3600_000);
+    await follow([d], DAY + 8 * 3600_000);
     await edit(d, (s) => s.update('mine', { title: 'v2' }));
     await d.engine.sync();
     const before = listings(c);
@@ -6175,38 +6175,32 @@ test('an expired cursor, a state from before, a feed an older version read, a re
   }
 });
 
-test("a wrong clock moves the engine's own time four hours at most: the memory neither goes nor answers early", async () => {
-  for (const jump of [2 * DAY, -2 * DAY]) {
-    const { c, ghosts, inner } = lagCloud();
+test("a wrong clock moves the engine's own time four hours at most: ahead once, back and right again, or to and fro", async () => {
+  for (const how of ['ahead', 'back', 'to and fro'] as const) {
+    const c = cloud();
     const [d] = await dayOld(c, ['mine']);
-    const f = (await c.files()).find((g) => g.name.startsWith('p.'))!;
-    await inner.remove(f.id);
-    ghosts.push(f);
-    await judge([d]);
-    assert.equal(await snapshotsIn(cloud(inner)), 1);
     const followed = stateOf(d).followed;
-    // The clock jumps, an unrelated removal comes, and the clock is right again.
-    clock.now += jump;
-    await unrelatedRemoval(c);
-    await judge([d]);
-    assert.ok(stateOf(d).followed - followed <= 4 * 3600_000, `${jump}: four hours at most`);
-    clock.now -= jump;
+    if (how === 'ahead') {
+      clock.now += 2 * DAY;
+      await d.engine.sync();
+      clock.now -= 2 * DAY;
+    } else if (how === 'back') {
+      clock.now -= 2 * DAY;
+      await d.engine.sync();
+      clock.now += 2 * DAY;
+    } else {
+      for (let i = 0; i < 12; i++) {
+        clock.now += 5 * 3600_000;
+        await d.engine.sync();
+        clock.now -= 5 * 3600_000;
+        await d.engine.sync();
+      }
+    }
     await d.engine.sync();
-    // The recovery snapshot goes while the listing still shows the packet: it is written again.
-    await lose(cloud(inner), (g) => g.name.startsWith('r.'));
-    await judge([d]);
-    assert.equal(await snapshotsIn(cloud(inner)), 1, `${jump}: written again`);
-    ghosts.length = 0;
-    await hours(d, 10);
-    assert.deepEqual(namesOf(await newcomer(c)), namesOf(d), `${jump}`);
+    // Ahead two days: four hours at most. Back and right again: nothing. Five hours to and fro twelve times: four.
+    const most = { ahead: 4, back: 0, 'to and fro': 4 }[how] * 3600_000;
+    assert.ok(stateOf(d).followed - followed <= most, `${how}: ${(stateOf(d).followed - followed) / 3600_000} h`);
   }
-  // A clock set back for good: its own time goes on from there.
-  const c = cloud();
-  const [d] = await dayOld(c, ['mine']);
-  const followed = stateOf(d).followed;
-  clock.now -= 2 * DAY;
-  await follow([d], 12 * 3600_000);
-  assert.ok(stateOf(d).followed - followed >= 7 * 3600_000);
 });
 
 test('a packet removed before the memory began, shown by listings after it: answered only a day after the last of them', async () => {
@@ -6244,7 +6238,7 @@ test('a packet removed before the memory began, shown by listings after it: answ
   }
 });
 
-test('a listing for a debt whose commit fails is made again: what it showed of a removed packet is not forgotten', async () => {
+test('a removed packet the listings keep showing stays gone for good, also after a commit that failed', async () => {
   const { c, ghosts, inner } = lagCloud();
   const [d] = await dayOld(c, ['mine']);
   const f = (await c.files()).find((g) => g.name.startsWith('p.'))!;
@@ -6252,8 +6246,8 @@ test('a listing for a debt whose commit fails is made again: what it showed of a
   ghosts.push(f);
   await judge([d]);
   assert.equal(await snapshotsIn(cloud(inner)), 1);
-  // 23 hours later another debt is judged; the listing still shows the packet, and the commit after it fails.
-  await follow([d], 23 * 3600_000);
+  // Another debt is judged by a listing that still shows the packet, and the commit after it fails.
+  await follow([d], 20 * 3600_000);
   await edit(d, (s) => s.update('mine', { title: 'v2' }));
   await d.engine.sync();
   await unrelatedRemoval(c);
@@ -6265,11 +6259,9 @@ test('a listing for a debt whose commit fails is made again: what it showed of a
   };
   await d.engine.sync();
   d.backend.commitSync = commit;
-  const before = listings(c);
   await d.engine.sync();
-  assert.equal(listings(c) - before, 1, 'listed again');
-  // Two hours on, every recovery snapshot goes; the listing still shows the packet, seen 2 hours ago.
-  await follow([d], 2 * 3600_000);
+  // Days on, every recovery snapshot goes; the listing still shows the packet: it is written again.
+  await follow([d], 3 * DAY);
   await lose(cloud(inner), (g) => g.name.startsWith('r.'));
   await judge([d]);
   assert.equal(await snapshotsIn(cloud(inner)), 1, 'written again');
@@ -6330,10 +6322,13 @@ test('a packet whose removal comes in the feed read after the listing is not the
   await d.engine.sync();
   clock.now += 61_000;
   // Between the listing and the feed after it, the device's packets go.
-  let listed = false;
+  // In this small cloud the listing is two requests (its page and the changes during it); the third reads the
+  // feed from the old cursor.
+  assert.ok((await c.files()).length < 50);
+  let calls = 0;
   c.fault((x) => {
-    if (x.op === 'changes' && x.name === 'start') listed = true;
-    else if (listed && x.op === 'changes') return lose(c, (f) => f.name.startsWith(`p.${stateOf(d).device}.`)).then(() => undefined);
+    if (x.op === 'changes' && x.name === 'start') calls = 1;
+    else if (calls && x.op === 'changes' && ++calls === 3) return lose(c, (f) => f.name.startsWith(`p.${stateOf(d).device}.`)).then(() => undefined);
     return undefined;
   });
   await judge([d]);
@@ -6411,14 +6406,17 @@ test('removals that go on ten minutes: a packet the feed after the listing repor
   }
   assert.ok(stateOf(d).debt);
   // Between the listing and the feed after it, the device's packets go.
-  let listed = false;
+  // In this small cloud the listing is two requests (its page and the changes during it); the third reads the
+  // feed from the old cursor.
+  assert.ok((await c.files()).length < 50);
+  let calls = 0;
   c.fault((x) => {
-    if (x.op === 'changes' && x.name === 'start') listed = true;
-    else if (listed && x.op === 'changes') return lose(c, (f) => f.name.startsWith(`p.${stateOf(d).device}.`)).then(() => undefined);
+    if (x.op === 'changes' && x.name === 'start') calls = 1;
+    else if (calls && x.op === 'changes' && ++calls === 3) return lose(c, (f) => f.name.startsWith(`p.${stateOf(d).device}.`)).then(() => undefined);
     return undefined;
   });
   await d.engine.sync();
-  assert.ok(listed, 'judged by a listing');
+  assert.equal(calls, 3, 'judged by a listing, the feed read after it');
   assert.equal(await snapshotsIn(c), 1);
   assert.deepEqual(namesOf(await newcomer(c)), namesOf(d));
 });
@@ -6436,12 +6434,113 @@ test('a record of removals lost while a debt waits: the listing cannot answer, a
   assert.equal(await snapshotsIn(c), 1, 'the listing could not answer');
   assert.ok(d.backend.data.records.get('gone'), 'written again');
   // A day on, the listing answers again.
-  await follow([d], DAY + 4 * 3600_000);
+  await follow([d], DAY + 8 * 3600_000);
   await edit(d, (s) => s.update('mine', { title: 'v3' }));
   await d.engine.sync();
   await unrelatedRemoval(c);
   await judge([d]);
   assert.equal(await snapshotsIn(c), 1);
+});
+
+test('the memory that begins within an hour of a step counts that part of the hour: no listing answers before a day', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  await follow([d], 3600_000);
+  // 55 minutes after the last step the record is found lost: the memory begins anew.
+  clock.now += 55 * 60_000;
+  d.backend.data.records.delete('gone');
+  await unrelatedRemoval(c);
+  await d.engine.sync();
+  // 23 hours and a half on, exchanges every half hour: not a day yet.
+  for (let i = 0; i < 47; i++) {
+    clock.now += 30 * 60_000;
+    await d.engine.sync();
+  }
+  await edit(d, (s) => s.update('mine', { title: 'v2' }));
+  await d.engine.sync();
+  const before = listings(c);
+  await unrelatedRemoval(c);
+  await judge([d]);
+  assert.equal(listings(c), before, 'no listing');
+  assert.equal(await snapshotsIn(c), 2, 'written as before');
+});
+
+test('before a listing it cannot judge, the memory is stored moving on; if that commit fails, no listing is made', async () => {
+  const c = cloud();
+  const d = await device(c, { quiet: 60_000 }, { mine: plain('mine') });
+  await d.engine.connect();
+  await d.engine.sync();
+  // The check an hour after joining: its commit of the memory is stale once.
+  clock.now += 3600_000 + 1;
+  const commit = d.backend.commitSync.bind(d.backend);
+  let failed = 0;
+  d.backend.commitSync = async (change) => {
+    const state = change.putRecords?.find(([key]) => key === 'state')?.[1];
+    if (!failed && state && JSON.parse(state).gone?.since > 0) {
+      failed++;
+      throw new StaleWrite();
+    }
+    return commit(change);
+  };
+  const before = listings(c);
+  await d.engine.sync();
+  assert.equal(failed, 1);
+  assert.equal(listings(c), before, 'no listing after the failed commit');
+  await d.engine.sync();
+  assert.equal(listings(c), before + 1, 'the next exchange lists');
+  assert.ok(stateOf(d).gone.since > stateOf(d).followed, 'stored before it, an hour ahead');
+});
+
+test('two engines without locks check after joining: one commit moves the memory, neither undoes the other', async () => {
+  live.clear();
+  const c = cloud();
+  const a = await device(c, { quiet: 60_000 }, { mine: plain('mine') });
+  await a.engine.connect();
+  await settle(c, [a]);
+  a.engine.stop();
+  const engines: SyncEngine[] = [];
+  const backendOf = (i: number): SyncBackend => ({
+    ...a.backend,
+    commitSync: async (change) => {
+      const r = await a.backend.commitSync(change);
+      engines[1 - i]?.start();
+      for (let k = 0; k < 6; k++) await tick();
+      return r;
+    },
+  });
+  engines.push(engineFor(backendOf(0), c.provider, { quiet: 60_000 }), engineFor(backendOf(1), c.provider, { quiet: 60_000 }));
+  for (const e of engines) e.start();
+  await spin();
+  clock.now += 3600_000 + 1;
+  const before = listings(c);
+  for (let i = 0; i < 2000; i++) {
+    clock.now += 1;
+    fire();
+    await tick();
+  }
+  assert.ok(listings(c) - before <= 2, `${listings(c) - before} listings`);
+  assert.equal(JSON.parse(a.backend.data.records.get('state')!).checkAt, 0, 'the check is done');
+  engines.forEach((e) => e.stop());
+});
+
+test('a listing for a debt that does not answer for an hour is not tried again: the packets go up, the recovery snapshot is written', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  await unrelatedRemoval(c);
+  await d.engine.sync();
+  clock.now += 61_000;
+  await edit(d, (s) => s.update('mine', { title: 'v2' }));
+  const before = listings(c);
+  for (let i = 0; i < 3; i++) c.fault((x) => (x.op === 'changes' && x.name === 'start' ? new CloudError('offline', 'Timed out') : undefined));
+  // Within the hour it is tried again; an hour after the first, once more, and then not.
+  for (const wait of [0, 30 * 60_000, 30 * 60_000, 60_000]) {
+    clock.now += wait;
+    await d.engine.sync().catch(() => {});
+  }
+  assert.equal(listings(c) - before, 3);
+  assert.equal(await snapshotsIn(c), 1);
+  assert.equal(stateOf(d).debt, null);
+  assert.equal(stored((await newcomer(c)).backend), stored(d.backend), 'its edit went up');
 });
 
 test('a debt the live recovery snapshots cover needs no listing', async () => {
@@ -6468,7 +6567,7 @@ test('what only waited is owed once applied: a packet uploaded after all closes 
   await lose(c, (f) => f.name.startsWith(`p.${stateOf(a).device}.`));
   await judge([a]);
   assert.equal(await snapshotsIn(c), 1);
-  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
+  assert.deepEqual(stateOf(a).later, { X: 2 });
   assert.equal(a.engine.status().state, 'damaged');
   await putPacket(c, x1);
   await judge([a]);
@@ -6489,7 +6588,7 @@ test('what only waited is owed once applied: its own file gone, a recovery snaps
   await lose(c, (f) => f.name === 'p.X.2.json');
   await judge([a]);
   assert.equal(await snapshotsIn(c), 0, 'nothing applied is missing');
-  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
+  assert.deepEqual(stateOf(a).later, { X: 2 });
   await putPacket(c, x1);
   await judge([a]);
   assert.equal(await snapshotsIn(c), 1);
@@ -6497,31 +6596,73 @@ test('what only waited is owed once applied: its own file gone, a recovery snaps
   assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2']);
 });
 
-test('what only waited is owed once applied, also when an older version beside this one applied it', async () => {
+test('what only waited is owed once applied: a dead packet of a device some of whose packets are applied', async () => {
   const c = cloud();
   const [a] = await dayOld(c, ['mine']);
   const x = Replica.create('X');
-  const x1 = made(x, 'x1');
-  await putPacket(c, made(x, 'x2'));
+  await putPacket(c, made(x, 'x1'));
+  const x2 = made(x, 'x2');
+  await putPacket(c, made(x, 'x3'));
   await a.engine.sync();
-  await lose(c, (f) => f.name === 'p.X.2.json');
+  assert.equal(stateOf(a).clock.X, 1);
+  await lose(c, (f) => f.name === 'p.X.3.json');
   await judge([a]);
-  assert.deepEqual(stateOf(a).later, { X: [0, 2] });
-  // An older version knows no `later`: it applies the late packet and keeps the field as it found it.
-  const kept = stateOf(a).later;
-  const drop = () => {
-    const { later: _l, ...old } = stateOf(a);
-    a.backend.data.records.set('state', JSON.stringify(old));
-  };
-  drop();
-  await putPacket(c, x1);
-  await a.engine.sync();
-  assert.deepEqual(stateOf(a).clock.X, 2);
-  a.backend.data.records.set('state', JSON.stringify({ ...stateOf(a), later: kept }));
+  assert.equal(await snapshotsIn(c), 0, 'nothing applied is missing');
+  assert.deepEqual(stateOf(a).later, { X: 3 });
+  // What it applied before does not open it again.
+  await hours(a, 3);
+  assert.equal(stateOf(a).debt, null);
+  await putPacket(c, x2);
   await judge([a]);
-  assert.equal(await snapshotsIn(c), 1, 'what it applied of the dead packet is written');
+  assert.equal(await snapshotsIn(c), 1, 'what of it now applies is written');
   assert.equal(stateOf(a).later, null);
-  assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2']);
+  assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2', 'x3']);
+});
+
+test('what only waited is owed once applied: two dead packets of two devices, each owed when it applies', async () => {
+  const c = cloud();
+  const [a] = await dayOld(c, ['mine']);
+  const [x, y] = [Replica.create('X'), Replica.create('Y')];
+  const [x1, y1] = [made(x, 'x1'), made(y, 'y1')];
+  await putPacket(c, made(x, 'x2'));
+  await putPacket(c, made(y, 'y2'));
+  await a.engine.sync();
+  await lose(c, (f) => f.name === 'p.X.2.json' || f.name === 'p.Y.2.json');
+  await judge([a]);
+  assert.deepEqual(stateOf(a).later, { X: 2, Y: 2 });
+  await putPacket(c, x1);
+  await judge([a]);
+  assert.equal(await snapshotsIn(c), 1);
+  assert.deepEqual(stateOf(a).later, { Y: 2 });
+  await putPacket(c, y1);
+  await judge([a]);
+  assert.equal(await snapshotsIn(c), 2);
+  assert.equal(stateOf(a).later, null);
+  assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2', 'y1', 'y2']);
+});
+
+test('an own recovery snapshot whose answer was lost does not settle a debt it does not cover', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  // The packets go; the recovery snapshot is made, its answer lost.
+  await lose(c, (f) => f.name.startsWith('p.'));
+  c.fault((x) => (x.op === 'create' && x.name?.startsWith('r.') ? 'lose' : undefined));
+  await judge([d]);
+  assert.equal(await snapshotsIn(c), 1);
+  // It does not read for the line. Within the hour an edit, and its packet goes too: the unread one of its own
+  // is not written again, and it does not cover the edit.
+  let offline = true;
+  c.fault((x) => (offline && x.op === 'read' && x.name?.startsWith('r.') ? 'reject' : undefined));
+  const keep = () => c.fault((x) => (offline && x.op === 'read' && x.name?.startsWith('r.') ? 'reject' : undefined));
+  for (let i = 0; i < 20; i++) keep();
+  await edit(d, (s) => s.update('mine', { title: 'v2' }));
+  await d.engine.sync();
+  await lose(c, (f) => f.name.startsWith('p.'));
+  await judge([d]);
+  assert.ok(stateOf(d).debt, 'owed until it writes');
+  offline = false;
+  await hours(d, 3);
+  assert.equal(stored((await newcomer(c)).backend), stored(d.backend), 'the edit reaches a new device');
 });
 
 test('what only waited is owed once applied: a recovery snapshot that brings it closes it at once', async () => {
@@ -6562,12 +6703,12 @@ test('two devices with the same dead packet settle once and do not reopen it for
   assert.equal(await snapshotsIn(c), count);
   for (const d of ds) {
     assert.equal(stateOf(d).debt, null);
-    assert.deepEqual(stateOf(d).later, { X: [0, 2] });
+    assert.deepEqual(stateOf(d).later, { X: 2 });
     assert.equal(d.engine.status().state, 'damaged');
   }
 });
 
-test('the removals remembered live in a record of their own, written only when they change', async () => {
+test('the removals remembered live in a record of their own, written only when removals come, and none is forgotten', async () => {
   const c = cloud();
   const [d] = await dayOld(c, ['mine']);
   const junk = [];
@@ -6575,8 +6716,8 @@ test('the removals remembered live in a record of their own, written only when t
   await d.engine.sync();
   for (const f of junk) await c.inner.remove(f.id);
   await d.engine.sync();
-  const gone = d.backend.data.records.get('gone')!;
-  assert.equal((JSON.parse(gone) as Array<[number, string[]]>).flatMap(([, ids]) => ids).length, 2000);
+  const remembered = () => (JSON.parse(d.backend.data.records.get('gone')!) as string[]).length;
+  assert.equal(remembered(), 2000);
   assert.ok(d.backend.data.records.get('state')!.length < 2000, 'the state stays small');
   const commit = d.backend.commitSync.bind(d.backend);
   let writes = 0;
@@ -6589,14 +6730,30 @@ test('the removals remembered live in a record of their own, written only when t
     clock.now += 5000;
     await d.engine.sync();
   }
+  // Days on, a listing judges a debt: the record is written only for the removal that came.
+  await follow([d], 3 * DAY);
   assert.equal(writes, 0);
-  // The listing that judges the debt a day later drops what it no longer shows.
-  await follow([d], DAY + 4 * 3600_000);
   await unrelatedRemoval(c);
   await judge([d]);
   d.backend.commitSync = commit;
+  assert.equal(writes, 1);
   assert.equal(await snapshotsIn(c), 0);
-  assert.equal((JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>).flatMap(([, ids]) => ids).length, 1);
+  assert.equal(remembered(), 2001);
+});
+
+test('above ten thousand removals the memory begins anew: it drops none one by one, and for a day the listing cannot answer', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  d.backend.data.records.set('gone', JSON.stringify(Array.from({ length: 9999 }, (_, i) => 'x' + i)));
+  await unrelatedRemoval(c);
+  await d.engine.sync();
+  assert.equal((JSON.parse(d.backend.data.records.get('gone')!) as string[]).length, 10_000, 'ten thousand still');
+  await edit(d, (s) => s.update('mine', { title: 'v2' }));
+  await d.engine.sync();
+  await unrelatedRemoval(c);
+  await judge([d]);
+  assert.equal(d.backend.data.records.get('gone'), '[]', 'begun anew');
+  assert.equal(await snapshotsIn(c), 1, 'written as before');
 });
 
 test('three devices type while 2000 files are removed: no recovery snapshot written or read', async () => {
@@ -6605,7 +6762,8 @@ test('three devices type while 2000 files are removed: no recovery snapshot writ
   const m = Replica.create('M');
   const old = [];
   for (let i = 0; i < 2000; i++) old.push(await putPacket(c, m.commit({ ['m' + (i % 50)]: { ...plain('m' + (i % 50)), title: 'm' + i } }).packet!));
-  await putSnapshot(c, m);
+  // Through the provider, so that a read of it is counted by name.
+  await c.provider.create(`r.${total(m)}.M.json`, bytes(encodeSnapshot(m.snapshot())));
   const ds = await dayOld(c, ['a', 'b', 'c']);
   const [written, read] = [recoveryCalls(c, 'create'), recoveryCalls(c, 'read')];
   for (let i = 0; i < 20; i++) {
@@ -6628,26 +6786,4 @@ test('three devices type while 2000 files are removed: no recovery snapshot writ
   assert.deepEqual(counts, { written: 0, read: 0 });
   for (const d of ds) assert.equal(stateOf(d).debt, null);
   assert.equal(stored((await newcomer(c)).backend), stored(ds[0].backend));
-});
-
-test('the removals remembered keep a day, also where no listing looks at them', async () => {
-  const c = cloud();
-  const [d] = await dayOld(c, ['mine']);
-  await lose(c, (f) => f.name.startsWith('p.'));
-  await judge([d]);
-  assert.equal(await snapshotsIn(c), 1);
-  const remembered = () => (JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>).flatMap(([, ids]) => ids).length;
-  const before = listings(c);
-  for (let day = 0; day < 3; day++) {
-    const junk = [];
-    for (let i = 0; i < 100; i++) junk.push(await c.inner.create(`junk${i}`, bytes('{}')));
-    await d.engine.sync();
-    for (const f of junk) await c.inner.remove(f.id);
-    await judge([d]);
-    // The first day holds the packets that went as well.
-    if (day) assert.equal(remembered(), 100, `day ${day}`);
-    await follow([d], DAY + 4 * 3600_000);
-  }
-  assert.equal(listings(c), before, 'the recovery snapshot covers every debt');
-  assert.equal(await snapshotsIn(c), 1);
 });
