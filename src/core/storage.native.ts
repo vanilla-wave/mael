@@ -1,8 +1,8 @@
 // Native storage (iOS, Android): expo-sqlite. Metro picks this file over storage.ts on native.
 import * as SQLite from 'expo-sqlite';
 import {
-  StaleWrite, changesNotes, listeners, notesChange, syncToken, touched, type Loaded, type LoadedNotes, type NotesChange,
-  type SyncBackend, type SyncRead, type WriteBatch, type Written,
+  StaleWrite, changesNotes, listeners, logged, notesChange, readLog, syncToken, touched, writtenSince, writtenToken, type Loaded,
+  type LoadedNotes, type NotesChange, type SyncBackend, type SyncRead, type WriteBatch, type Written,
 } from './backend';
 
 const DB_FILE = 'listy.db';
@@ -13,6 +13,8 @@ const INIT_KEY = 'initialized';
 const REVISION_KEY = 'revision';
 const SYNC_REVISION_KEY = 'syncRevision';
 const LOCAL_WRITES_KEY = 'localWrites';
+// The last local writes and what they marked (see WriteLog), as JSON; older versions leave it alone.
+const LOG_KEY = 'writeLog';
 
 type Row = { id: string; data: string };
 type MetaRow = { key: string; value: string };
@@ -166,7 +168,12 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
         await each(tx, 'INSERT OR REPLACE INTO notes (id, data) VALUES (?, ?)', batch.put);
         await each(tx, 'DELETE FROM notes WHERE id = ?', batch.remove.map((id) => [id]));
         await each(tx, 'INSERT OR IGNORE INTO pending (id) VALUES (?)', marks.map((id) => [id]));
-        if (marks.length) await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', LOCAL_WRITES_KEY, String(await localWrites(tx) + 1));
+        if (marks.length) {
+          const number = await localWrites(tx) + 1;
+          await each(tx, 'INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', [
+            [LOCAL_WRITES_KEY, String(number)], [LOG_KEY, JSON.stringify(logged(await meta(tx, LOG_KEY), number, marks))],
+          ]);
+        }
         if (batch.ui !== undefined) {
           await tx.runAsync('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', UI_KEY, batch.ui);
         }
@@ -179,16 +186,25 @@ export function sqliteBackend(file: string = DB_FILE): SyncBackend {
 
     async readSync(ids = [], query = {}): Promise<SyncRead> {
       const d = await open();
-      const read: SyncRead = { revision: '', syncRevision: '', pending: [], notes: [], records: [], keys: [] };
+      const read: SyncRead = { revision: '', syncRevision: '', pending: [], recent: [], written: '', notes: [], records: [], keys: [] };
       await transaction(file, d, async (tx) => {
         read.revision = await meta(tx, REVISION_KEY);
-        read.syncRevision = syncToken(await meta(tx, SYNC_REVISION_KEY), await localWrites(tx));
-        read.pending = (await tx.getAllAsync<{ id: string }>('SELECT id FROM pending')).map((r) => r.id);
+        const sync = await meta(tx, SYNC_REVISION_KEY);
+        const writes = await localWrites(tx);
+        const log = readLog(await meta(tx, LOG_KEY));
+        read.syncRevision = syncToken(sync, writes);
+        read.written = writtenToken(sync, writes);
+        read.recent = log.map(([, marked]) => marked);
+        // The marks the writes since `since` set, when the log holds them all; otherwise every mark.
+        const since = writtenSince(query.since, sync, writes, log);
+        if (since) {
+          read.changed = read.pending = (await tx.getAllAsync<{ id: string }>('SELECT id FROM pending WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(since))).map((r) => r.id);
+        } else read.pending = (await tx.getAllAsync<{ id: string }>('SELECT id FROM pending')).map((r) => r.id);
         const rows = ids === 'all'
           ? await tx.getAllAsync<Row>('SELECT id, data FROM notes')
           : await tx.getAllAsync<Row>(
-            `SELECT id, data FROM notes WHERE id IN (${query.pendingNotes === false ? '' : 'SELECT id FROM pending UNION '}SELECT value FROM json_each(?))`,
-            JSON.stringify(ids),
+            `SELECT id, data FROM notes WHERE id IN (${query.pendingNotes === false ? '' : since ? '' : 'SELECT id FROM pending UNION '}SELECT value FROM json_each(?))`,
+            JSON.stringify([...(since && query.pendingNotes !== false ? read.pending : []), ...ids]),
           );
         read.notes = rows.map((r) => [r.id, r.data]);
         for (const pattern of query.records ?? ['*']) {

@@ -8,7 +8,7 @@ import { after, before, describe, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { IDBKeyRange, IDBObjectStore, indexedDB } from 'fake-indexeddb';
-import { StaleWrite, memoryBackend, type SyncBackend, type WriteBatch } from '../src/core/backend';
+import { LOG_IDS, LOG_WRITES, StaleWrite, memoryBackend, type SyncBackend, type WriteBatch } from '../src/core/backend';
 import { exportArchive } from '../src/core/archive';
 import { newId, openStoreWith, type Note, type Snapshot, type Store } from '../src/core/index';
 import { indexedDbBackend } from '../src/core/storage';
@@ -354,6 +354,50 @@ for (const [name, kit] of Object.entries(kits)) {
         }
       });
     }
+
+    test('a read since an earlier one returns the pages marked since and their notes, while the log holds every write since', async () => {
+      const backend = kit.make('since');
+      const write = (put: string[], remove: string[] = []) =>
+        backend.write({ put: put.map((id) => [id, json(page(id, null, 0, id + ' ' + newId()))]), remove, nextRevision: newId() });
+      await write(['a', 'b', 'c', 'd']);
+      const first = await backend.readSync();
+      assert.deepEqual(first.recent.at(-1)?.slice().sort(), ['a', 'b', 'c', 'd']);
+      assert.equal(first.changed, undefined, 'without since');
+      await write(['b']);
+      // A deletion is a write like any other.
+      await write(['e'], ['c']);
+      const next = await backend.readSync(['a'], { since: first.written });
+      assert.deepEqual(sorted(next.changed!), ['b', 'c', 'e']);
+      assert.deepEqual(sorted(next.pending), ['b', 'c', 'e'], 'only those: the rest are the earlier read\'s');
+      assert.deepEqual(sorted(next.notes.map(([id]) => id)), ['a', 'b', 'e']);
+      const quiet = await backend.readSync([], { since: next.written });
+      assert.deepEqual([quiet.changed, quiet.notes], [[], []]);
+      // A read since one that went before is as strict a base as any: a write after it makes a commit stale.
+      await write(['d']);
+      await assert.rejects(backend.commitSync({ revision: quiet.revision, syncRevision: quiet.syncRevision, nextRevision: newId(), clear: ['a'] }), StaleWrite);
+      // A sync commit puts notes and clears marks, and logs nothing: storage cannot tell any more.
+      await commit(backend, { put: [['f', json(page('f', null, 0))]], clear: [] });
+      const after = await backend.readSync([], { since: quiet.written });
+      assert.equal(after.changed, undefined);
+      assert.deepEqual(sorted(after.pending), ['a', 'b', 'c', 'd', 'e']);
+      assert.deepEqual(sorted(after.notes.map(([id]) => id)), ['a', 'b', 'd', 'e']);
+      assert.deepEqual((await backend.readSync([], { since: 'not a point' })).changed, undefined);
+    });
+
+    test('a write of many pages leaves a gap in the log, and so does a log exactly one write short', async () => {
+      const backend = kit.make('gaps');
+      const write = (put: string[]) => backend.write({ put: put.map((id) => [id, json(page(id, null, 0, newId()))]), remove: [], nextRevision: newId() });
+      await write(['a']);
+      const first = await backend.readSync();
+      await write(Array.from({ length: LOG_IDS + 1 }, (_, i) => 'many' + i));
+      assert.equal((await backend.readSync([], { since: first.written })).changed, undefined, 'a write of many');
+      const second = await backend.readSync();
+      for (let i = 0; i < LOG_WRITES; i++) await write(['w' + i]);
+      const covered = await backend.readSync([], { since: second.written });
+      assert.equal(covered.changed?.length, LOG_WRITES, 'the log holds every write since');
+      await write(['last']);
+      assert.equal((await backend.readSync([], { since: second.written })).changed, undefined, 'one write short');
+    });
   });
 }
 
@@ -400,6 +444,76 @@ test('replaying a closed tab\'s journal marks what it writes, also after a sync 
   assert.equal(restored.notes.a.title, 'Из облака');
   assert.equal(restored.notes.b.title, 'Тоже перед закрытием');
   assert.deepEqual(await pending(engine), sorted(['b', copy.id]));
+});
+
+/** What a version before the log writes to IndexedDB: the note, a mark, one more local write, no log entry. */
+async function olderWrite(db: IDBDatabase, id: string, title: string) {
+  const tx = db.transaction(['notes', 'meta', 'pending'], 'readwrite');
+  tx.objectStore('notes').put(json(page(id, null, 2, title)), id);
+  tx.objectStore('pending').put(true, id);
+  const count = tx.objectStore('meta').get('localWrites');
+  count.onsuccess = () => tx.objectStore('meta').put((count.result ?? 0) + 1, 'localWrites');
+  tx.objectStore('meta').put(newId(), 'revision');
+  await new Promise((resolve) => (tx.oncomplete = resolve));
+}
+
+test('IndexedDB: a write of an older version, or a log cleared or broken, leaves a gap; the older version reads the marks as before', async () => {
+  const name = 'old-log';
+  const backend = indexedDbBackend(name, indexedDB, IDBKeyRange);
+  await backend.write({ put: [['a', json(page('a', null, 0))], ['b', json(page('b', null, 1))]], remove: [], nextRevision: 'r1' });
+  const db = await openIdb(name);
+  const first = await backend.readSync();
+  await olderWrite(db, 'a', 'A от старой вкладки');
+  const gap = await backend.readSync([], { since: first.written });
+  assert.equal(gap.changed, undefined, 'an older version logs nothing');
+  assert.deepEqual(sorted(gap.pending), ['a', 'b']);
+  assert.equal(JSON.parse(gap.notes.find(([id]) => id === 'a')![1] as string).title, 'A от старой вкладки');
+  // After it, the log covers the writes again.
+  await backend.write({ put: [['b', json(page('b', null, 1, 'B2'))]], remove: [], nextRevision: 'r2' });
+  assert.deepEqual((await backend.readSync([], { since: gap.written })).changed, ['b']);
+  for (const value of [undefined, '{', [['x']]]) {
+    const before = await backend.readSync();
+    await backend.write({ put: [['c', json(page('c', null, 3, newId()))]], remove: [], nextRevision: newId() });
+    const tx = db.transaction('meta', 'readwrite');
+    if (value === undefined) tx.objectStore('meta').delete('writeLog');
+    else tx.objectStore('meta').put(value, 'writeLog');
+    await new Promise((resolve) => (tx.oncomplete = resolve));
+    assert.equal((await backend.readSync([], { since: before.written })).changed, undefined, `log ${JSON.stringify(value)}`);
+  }
+  // The older version reads the marks by their keys and clears them by deleting: the log is nothing to it.
+  const keys = await new Promise<IDBValidKey[]>((resolve) => {
+    const req = db.transaction('pending').objectStore('pending').getAllKeys();
+    req.onsuccess = () => resolve(req.result);
+  });
+  assert.deepEqual(keys.map(String).sort(), ['a', 'b', 'c']);
+  db.close();
+});
+
+test('SQLite: a write past this storage, or a log cleared or broken, leaves a gap; another backend of the file logs its writes too', async () => {
+  const one = sqliteBackend('since-two.db');
+  const two = sqliteBackend('since-two.db');
+  await one.write({ put: [['a', json(page('a', null, 0))], ['b', json(page('b', null, 1))]], remove: [], nextRevision: 'r1' });
+  const first = await one.readSync();
+  await two.write({ put: [['b', json(page('b', null, 1, 'B2'))]], remove: [], nextRevision: 'r2' });
+  const next = await one.readSync([], { since: first.written });
+  assert.deepEqual(next.changed, ['b']);
+  const raw = new DatabaseSync(path.join(directory, 'since-two.db'));
+  // What a version before the log writes: a mark, the note, one more local write.
+  raw.exec(`INSERT OR IGNORE INTO pending (id) VALUES ('a');
+    INSERT OR REPLACE INTO notes (id, data) VALUES ('a', '${json(page('a', null, 0, 'A извне'))}');
+    UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'localWrites';
+    UPDATE meta SET value = 'r3' WHERE key = 'revision';`);
+  const gap = await two.readSync([], { since: next.written });
+  assert.equal(gap.changed, undefined);
+  assert.equal(JSON.parse(gap.notes.find(([id]) => id === 'a')![1] as string).title, 'A извне');
+  for (const value of [null, '{', '[["x"]]']) {
+    const before = await one.readSync();
+    await one.write({ put: [['c', json(page('c', null, 3, newId()))]], remove: [], nextRevision: newId() });
+    if (value === null) raw.exec(`DELETE FROM meta WHERE key = 'writeLog'`);
+    else raw.prepare(`UPDATE meta SET value = ? WHERE key = 'writeLog'`).run(value);
+    assert.equal((await two.readSync([], { since: before.written })).changed, undefined, `log ${value}`);
+  }
+  raw.close();
 });
 
 // ---- upgrades ----------------------------------------------------------------------------
