@@ -4,12 +4,12 @@
 // settings. It takes no space while hidden, announces nothing and never takes the focus.
 
 import { useEffect, useRef, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { CloudAlert } from '../icons';
 import { useUi } from './context';
 import { Tap } from './primitives';
 import { syncWords } from './syncText';
-import { font, themed, useTheme } from './theme';
+import { font, isTouchScreen, themed, useTheme } from './theme';
 import { useCloudSync, useSyncView } from './useSync';
 
 /** Unsent edits for this long show the sign, whatever the status. */
@@ -38,28 +38,48 @@ export function SyncSign() {
   // No page title here: the sign is on every screen; the settings name the page.
   const words = syncWords(view.status, () => '');
   if (!words.attention && !(unsent && late)) return null;
-  const label = !words.attention ? 'Изменения давно не отправлены'
+  const label = !words.attention ? 'Изменения давно не отправлены в Google Drive'
     : view.status.state === 'damaged' && view.status.page ? 'Одну страницу не удаётся отправить'
     : words.title;
   return <Mark label={label} alarm={words.alarm} />;
 }
 
+/** The words never come closer than this to the window's edge. */
+const EDGE = 8;
+const TIP = 220;
+
 function Mark({ label, alarm }: { label: string; alarm: boolean }) {
   const ui = useUi();
   const styles = useStyles();
   const { color } = useTheme();
+  const { width } = useWindowDimensions();
   // The words show on keyboard focus too, not only on hover.
   const [focused, setFocused] = useState(false);
+  // Where the mark ends on the window, measured when the words show: they hang from its right edge,
+  // moved right as far as a narrow window needs.
+  const mark = useRef<View>(null);
+  const [end, setEnd] = useState<number | null>(null);
+  const measure = () => mark.current?.measureInWindow((x, _y, w) => setEnd(x + w));
+  useEffect(() => {
+    if (focused) measure();
+  }, [focused, width]);
+  const tip = Math.min(TIP, width - 2 * EDGE);
+  const shift = end === null ? 0 : Math.max(0, EDGE - (end - tip));
+  // A finger gets 44 px (the web has no hitSlop); the mark inside stays as small as the bar's other icons.
+  const box = ui.compact || isTouchScreen() ? 44 : 28;
   return (
-    <Tap accessibilityRole="button" accessibilityLabel={label + '. Настройки синхронизации'}
+    <Tap ref={mark} accessibilityRole="button" accessibilityLabel={label + '. Настройки синхронизации'}
       onPress={() => ui.open({ type: 'settings', section: 'sync' })}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
-      style={({ hovered, pressed }) => [styles.mark, (hovered || pressed) && { backgroundColor: color.hoverMain }]}>
-      {({ hovered }) => (
+      onHoverIn={measure}
+      style={[styles.box, { width: box, height: box }]}>
+      {({ hovered, pressed }) => (
         <>
-          <CloudAlert size={16} color={alarm ? color.danger : color.textMuted} strokeWidth={1.9} />
+          <View style={[styles.mark, (hovered || pressed) && { backgroundColor: color.hoverMain }]}>
+            <CloudAlert size={16} color={alarm ? color.danger : color.textMuted} strokeWidth={1.9} />
+          </View>
           {(hovered || focused) && (
-            <View pointerEvents="none" style={styles.tip}>
+            <View pointerEvents="none" style={[styles.tip, { top: box - (box - 28) / 2 + 4, width: tip, right: -shift - (box - 28) / 2 }]}>
               <Text style={styles.tipText}>{label}</Text>
             </View>
           )}
@@ -70,9 +90,10 @@ function Mark({ label, alarm }: { label: string; alarm: boolean }) {
 }
 
 const useStyles = themed(({ color }) => StyleSheet.create({
+  box: { alignItems: 'center', justifyContent: 'center' },
   mark: { alignItems: 'center', justifyContent: 'center', width: 28, height: 28, borderRadius: 6 },
   tip: {
-    position: 'absolute', top: 32, right: 0, zIndex: 30, width: 220, paddingHorizontal: 10, paddingVertical: 7,
+    position: 'absolute', zIndex: 30, paddingHorizontal: 10, paddingVertical: 7,
     borderRadius: 7, backgroundColor: color.toast,
   },
   tipText: { fontFamily: font.regular, fontSize: 12.5, lineHeight: 17, color: color.toastText },

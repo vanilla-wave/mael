@@ -1,6 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import config from '../../../app.json';
-import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { AccessibilityInfo, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import Moon from 'lucide-react-native/icons/moon';
 import Monitor from 'lucide-react-native/icons/monitor';
 import Sun from 'lucide-react-native/icons/sun';
@@ -27,8 +27,20 @@ export default function WorkspaceSettings({ section }: { section?: 'sync' }) {
   const name = draft?.name ?? workspaceName;
   const [error, setError] = useState('');
   const [focused, setFocused] = useState(false);
-  // While an offer waits for "Подключить", that is the main button, not "Готово".
-  const [offering, setOffering] = useState(false);
+  // While the sync section shows a main button ("Подключить", "Войти снова"…), that leads, not "Готово".
+  const [syncLeads, setSyncLeads] = useState(false);
+  // The section is scrolled to without motion when the person asked for less of it.
+  const still = useRef(false);
+  useEffect(() => {
+    let on = true;
+    const set = (reduce: boolean) => void (on && (still.current = reduce));
+    AccessibilityInfo.isReduceMotionEnabled().then(set, () => {});
+    const listener = AccessibilityInfo.addEventListener('reduceMotionChanged', set);
+    return () => {
+      on = false;
+      listener?.remove();
+    };
+  }, []);
   const sync = useCloudSync();
   const scroll = useRef<ScrollView>(null);
   // Where the sync section begins; opened from the sign, it is scrolled to once, not on every change.
@@ -37,7 +49,7 @@ export default function WorkspaceSettings({ section }: { section?: 'sync' }) {
   const typing = () => isWeb
     ? document.activeElement instanceof HTMLInputElement || document.activeElement instanceof HTMLTextAreaElement
     : !!TextInput.State.currentlyFocusedInput?.();
-  const reveal = () => !typing() && scroll.current?.scrollTo({ y: syncAt.current.y, animated: true });
+  const reveal = () => !typing() && scroll.current?.scrollTo({ y: syncAt.current.y, animated: !still.current });
   const submit = () => {
     if (!name.trim()) return setError('Введите название пространства.');
     if (draft && draft.base !== workspaceName && name.trim() !== workspaceName) {
@@ -88,11 +100,11 @@ export default function WorkspaceSettings({ section }: { section?: 'sync' }) {
             scroll.current?.scrollTo({ y: syncAt.current.y, animated: false });
           }}>
             <Text style={text.label} accessibilityRole="header">Синхронизация</Text>
-            <SyncSection sync={sync} reveal={reveal} offering={setOffering} />
+            <SyncSection sync={sync} reveal={reveal} leading={setSyncLeads} />
           </View>
         )}
         {!!error && <Text accessibilityRole="alert" style={[text.body, { color: color.dangerText }]}>{error}</Text>}
-        <Button label="Готово" kind={offering ? 'secondary' : 'primary'} onPress={submit} style={{ minHeight: 42 }} />
+        <Button label="Готово" kind={syncLeads ? 'secondary' : 'primary'} onPress={submit} style={{ minHeight: 42 }} />
       </ScrollView>
     </Dialog>
   );
