@@ -6015,6 +6015,9 @@ async function follow(ds: Device[], ms: number) {
   }
 }
 
+/** The ids the record of removals holds, whatever their batches. */
+const goneOf = (d: Device) => (JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>).flatMap(([, ids]) => ids);
+
 /** Devices that joined and followed their feed three days: a listing answers for them. */
 async function dayOld(c: Cloud, names: string[]) {
   const ds: Device[] = [];
@@ -6193,7 +6196,7 @@ test('an expired cursor, a state from before, a feed an older version read, a re
   }
 });
 
-test("a wrong clock moves the engine's own time four hours at most: ahead once, back and right again, or to and fro", async () => {
+test("a wrong clock moves the engine's own time twelve hours at most: ahead once, back and right again, or to and fro", async () => {
   for (const how of ['ahead', 'back', 'to and fro'] as const) {
     // A device whose memory does not answer yet: its own time still steps.
     const c = cloud();
@@ -6218,8 +6221,8 @@ test("a wrong clock moves the engine's own time four hours at most: ahead once, 
       }
     }
     await d.engine.sync();
-    // Ahead two days: four hours at most. Back and right again: nothing. Five hours to and fro twelve times: four.
-    const most = { ahead: 4, back: 0, 'to and fro': 4 }[how] * 3600_000;
+    // Ahead two days: twelve hours at most. Back and right again: nothing. Five hours to and fro twelve times: five.
+    const most = { ahead: 12, back: 0, 'to and fro': 5 }[how] * 3600_000;
     assert.ok(stateOf(d).followed - followed <= most, `${how}: ${(stateOf(d).followed - followed) / 3600_000} h`);
   }
 });
@@ -6411,7 +6414,7 @@ test('a memory that begins with removals in the same pull holds them', async () 
   d.backend.data.records.delete('gone');
   await c.inner.remove(other.id);
   await d.engine.sync();
-  assert.deepEqual(JSON.parse(d.backend.data.records.get('gone')!), [other.id]);
+  assert.deepEqual(JSON.parse(d.backend.data.records.get('gone')!), [[stateOf(d).followed, [other.id]]]);
 });
 
 test('a packet this exchange uploaded before its listing is there', async () => {
@@ -6727,7 +6730,7 @@ test('a listing after an expired cursor takes out what the memory holds: a remov
   // It goes, the removal is remembered, and the listing after an expired cursor still shows it.
   await inner.remove(r.id);
   await a.engine.sync();
-  assert.ok((JSON.parse(a.backend.data.records.get('gone')!) as string[]).includes(r.id));
+  assert.ok(goneOf(a).includes(r.id));
   ghosts.push(r);
   const reads = () => c.calls.filter((q) => q.op === 'read' && q.name === r.name).length;
   const before = reads();
@@ -6956,7 +6959,7 @@ test('two devices with the same dead packet settle once and do not reopen it for
   }
 });
 
-test('the removals remembered live in a record of their own, written only when removals come, and none is forgotten', async () => {
+test('the removals remembered live in a record of their own, written only when removals come; a batch goes three days after its report, no sooner', async () => {
   const c = cloud();
   const [d] = await dayOld(c, ['mine']);
   const junk = [];
@@ -6964,8 +6967,10 @@ test('the removals remembered live in a record of their own, written only when r
   await d.engine.sync();
   for (const f of junk) await c.inner.remove(f.id);
   await d.engine.sync();
-  const remembered = () => (JSON.parse(d.backend.data.records.get('gone')!) as string[]).length;
+  const remembered = () => goneOf(d).length;
   assert.equal(remembered(), 2000);
+  const dated = stateOf(d).followed;
+  assert.deepEqual((JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>).map(([at]) => at), [dated], 'one batch, dated by its report');
   assert.ok(d.backend.data.records.get('state')!.length < 2000, 'the state stays small');
   const commit = d.backend.commitSync.bind(d.backend);
   let writes = 0;
@@ -6978,24 +6983,83 @@ test('the removals remembered live in a record of their own, written only when r
     clock.now += 5000;
     await d.engine.sync();
   }
-  // Days on, a listing judges a debt: the record is written only for the removal that came.
+  // Days on without a commit: the own time lags, and a removal that comes keeps the old batch.
   await follow([d], 3 * DAY);
   assert.equal(writes, 0);
   await unrelatedRemoval(c);
   await judge([d]);
-  d.backend.commitSync = commit;
   assert.equal(writes, 1);
   assert.equal(await snapshotsIn(c), 0);
-  assert.equal(remembered(), 2001);
+  assert.equal(remembered(), 2001, 'the own time ran half a day: nothing is three days old');
+  // Edits every four hours for three days: the own time steps with those commits, and the next removal drops the
+  // batch three days old, in the same write.
+  for (let h = 0; h < 80; h += 4) {
+    await edit(d, (s) => s.update('mine', { title: 'h' + h }));
+    clock.now += 4 * 3600_000;
+    await d.engine.sync();
+  }
+  assert.ok(stateOf(d).followed - dated >= 3 * DAY, 'the own time ran on with the commits made anyway');
+  assert.equal(writes, 1, 'the record is not written for the time alone');
+  await unrelatedRemoval(c);
+  await judge([d]);
+  d.backend.commitSync = commit;
+  assert.equal(writes, 2);
+  assert.deepEqual((JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>).map(([t, ids]) => [stateOf(d).followed - t, ids.length]), [[0, 1]], 'the batches three days old went; the last removal stays');
 });
 
-test('above ten thousand removals the memory begins anew: it drops none one by one, and for three days the listing cannot answer', async () => {
+test('once a listing answers, the own time makes no commit of its own, and a batch keeps the date of its report', async () => {
   const c = cloud();
   const [d] = await dayOld(c, ['mine']);
-  d.backend.data.records.set('gone', JSON.stringify(Array.from({ length: 9999 }, (_, i) => 'x' + i)));
+  const other = await c.inner.create('other.json', bytes('{}'));
+  await d.engine.sync();
+  await c.inner.remove(other.id);
+  await judge([d]);
+  const [[at]] = JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>;
+  const commit = d.backend.commitSync.bind(d.backend);
+  // A commit that changes nothing but the own time (and its revision) is one of its own.
+  const rest = (state: string) => JSON.stringify({ ...JSON.parse(state), followed: 0, stepped: 0, gen: '' });
+  let own = 0;
+  d.backend.commitSync = async (change) => {
+    const state = change.putRecords?.find(([key]) => key === 'state')?.[1];
+    const only = state && change.putRecords!.length === 1 && !change.put?.length && !change.remove?.length && !change.clear?.length;
+    if (only && rest(state) === rest(d.backend.data.records.get('state')!)) own++;
+    return commit(change);
+  };
+  await follow([d], 2 * DAY);
+  d.backend.commitSync = commit;
+  assert.equal(own, 0, 'no commit for the time alone');
+  await edit(d, (s) => s.update('mine', { title: 'later' }));
+  clock.now += 12 * 3600_000;
+  await d.engine.sync();
   await unrelatedRemoval(c);
   await d.engine.sync();
-  assert.equal((JSON.parse(d.backend.data.records.get('gone')!) as string[]).length, 10_000, 'ten thousand still');
+  const batches = JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>;
+  assert.equal(batches[0][0], at, 'the first batch keeps its date');
+  assert.ok(batches[0][1].includes(other.id));
+  assert.equal(batches.length, 2);
+});
+
+test('an app opened once a day comes to trust a listing in about six days', async () => {
+  const c = cloud();
+  const d = await device(c, { quiet: 60_000, judgeByListing: true }, { mine: plain('mine') });
+  await d.engine.connect();
+  const trusted = () => (d.engine as unknown as { trusted(s: unknown): boolean }).trusted(stateOf(d));
+  let days = 0;
+  for (; days < 12 && !trusted(); days++) {
+    clock.now += DAY;
+    await edit(d, (s) => s.update('mine', { title: 'day ' + days }));
+    await d.engine.sync();
+  }
+  assert.ok(days >= 6 && days <= 7, `${days} days`);
+});
+
+test('above twenty thousand removals the memory begins anew: it drops none one by one, and for three days the listing cannot answer', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  d.backend.data.records.set('gone', JSON.stringify([[stateOf(d).followed, Array.from({ length: 19_999 }, (_, i) => 'x' + i)]]));
+  await unrelatedRemoval(c);
+  await d.engine.sync();
+  assert.equal(goneOf(d).length, 20_000, 'twenty thousand still');
   await edit(d, (s) => s.update('mine', { title: 'v2' }));
   await d.engine.sync();
   await unrelatedRemoval(c);

@@ -19,8 +19,8 @@
 // that went as ever, the debt is judged for what of it this device has applied: what the live recovery snapshots
 // read cover is safe, and so is a packet that is there by one full listing, with the feed read after it from the
 // stored cursor, which does not move: listed or added by that feed, and never reported removed (see lone). Only for
-// the rest a recovery snapshot is written. A listing answers only once the memory of removals (which forgets none)
-// has run `linger` long; else, or when the listing fails, the recovery snapshot is written. Judged, the debt goes;
+// the rest a recovery snapshot is written. A listing answers only once the memory of removals (which keeps each one
+// `linger` long, dated by its report) has run `linger` long; else, or when the listing fails, the recovery snapshot is written. Judged, the debt goes;
 // what of it only waits (a packet nobody can complete yet) is owed again once applied. All this is off by default
 // (SyncOptions.judgeByListing says why): then every debt the live recovery snapshots do not cover gets one. Every device reads each live recovery
 // snapshot once and takes it in. Every file still to read is in one list, read by one reader.
@@ -175,15 +175,18 @@ type State = {
   /** What of judged debts only waiting packets held: owed again once they are applied, unless a recovery snapshot read brings it. */
   later?: Clock | null;
   /**
-   * The record GONE holds every removal the feed reported since the memory began up to `cursor`; absent in states
-   * written before it. Another cursor in the state means a feed read without it. `since` (in `followed` time): when
-   * the memory began.
+   * The record GONE holds every removal the feed reported up to `cursor` in the last `linger` (see Gone); absent in
+   * states written before it. Another cursor in the state means a feed read without it. `since` (in `followed` time):
+   * when the memory began.
    */
   gone?: { cursor: string | null; since: number };
   /**
-   * A time of its own in ms, by which `since` is measured: each exchange an hour or more after the last step
-   * (`stepped`, the highest wall time seen) adds the time since, at most four hours, until a listing answers. It
-   * runs no faster than real time: a clock set back and right again adds nothing, one set ahead four hours at most.
+   * A time of its own in ms, by which `since` and the batches of GONE are measured: each exchange an hour or more
+   * after the last step (`stepped`, the highest wall time seen) adds the time since, at most twelve hours. It runs no
+   * faster than real time: a clock set back and right again adds nothing, one set ahead twelve hours at most, so a
+   * wrong clock takes half a day off the three a listing waits, where one day is needed. An app opened once a day
+   * comes to trust a listing in about six days. Once a listing answers, it steps only with a commit made anyway:
+   * lagging, it keeps removals longer.
    */
   followed?: number;
   stepped?: number;
@@ -197,22 +200,30 @@ type State = {
 /** What one full listing for a debt found there: the names, and the ids of the files. */
 type There = { names: Set<string>; ids: Set<string> };
 
-/** Removals remembered, above which the memory begins anew: about 360 KB of Drive ids. */
-const MAX_GONE = 10_000;
+/**
+ * Removals remembered, above which the memory begins anew: about 720 KB of Drive ids, a backlog that cleanup takes at
+ * 2 000 a day on a device opened briefly each day included.
+ */
+const MAX_GONE = 20_000;
 
 /**
- * The GONE record: the ids of every removal the memory holds, never forgotten. Written as the memory begins and
- * when removals come, so a record that is missing or does not read was lost: the memory begins anew.
+ * The GONE record: the removals the memory holds, in batches dated in `followed` time by when the feed reported them.
+ * A batch goes once it is `linger` old, and only when the record is written anyway because removals came: no listing
+ * shows a removed file a day after its removal, and nothing renews a date. Written as the memory begins and when
+ * removals come, so a record that is missing or does not read was lost: the memory begins anew.
  */
-function parseGone(raw: string | undefined): string[] | null {
+type Gone = Array<[at: number, ids: string[]]>;
+function parseGone(raw: string | undefined): Gone | null {
   if (raw === undefined) return null;
   try {
     const value: unknown = JSON.parse(raw);
-    return Array.isArray(value) && value.every((id) => typeof id === 'string') ? (value as string[]) : null;
+    const batch = (b: unknown) => Array.isArray(b) && b.length === 2 && typeof b[0] === 'number' && Array.isArray(b[1]) && b[1].every((id) => typeof id === 'string');
+    return Array.isArray(value) && value.every(batch) ? (value as Gone) : null;
   } catch {
     return null;
   }
 }
+const goneIds = (gone: Gone | null) => new Set((gone ?? []).flatMap(([, ids]) => ids));
 
 /**
  * `followed` and `stepped` after a commit at `now`: a step an hour or more after the last, or at once when `since`
@@ -222,7 +233,7 @@ function step(state: State, now: number, begin = false): { followed: number; ste
   const [followed, stepped] = [state.followed ?? 0, state.stepped ?? 0];
   if (!stepped) return { followed, stepped: now };
   if (now <= stepped || (now - stepped < HOUR && !begin)) return { followed, stepped };
-  return { followed: followed + Math.min(now - stepped, 4 * HOUR), stepped: now };
+  return { followed: followed + Math.min(now - stepped, 12 * HOUR), stepped: now };
 }
 
 /** A live recovery snapshot that was read: what it covers. */
@@ -1809,7 +1820,7 @@ export class SyncEngine {
     // A removal the memory holds is gone for good, also for a listing after an expired cursor.
     const looks = this.judging && !!listing && remembers;
     const memory = looks ? parseGone(await this.remembered(signal)) : null;
-    const before = new Set(memory);
+    const before = goneIds(memory);
     const seen = [...(listing?.files ?? []), ...feeds.flatMap((f) => f.files)].filter((f) => !removed.has(f.id) && !before.has(f.id));
     // Only the feed says what went: after an old cursor a listing drops nothing. Without one, what it
     // does not show goes.
@@ -2096,10 +2107,8 @@ export class SyncEngine {
         const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}, back ?? {}) : state.debt;
         const elsewhere = (state.place ?? null) !== this.place;
         const now = this.now();
-        const { anew, ids } = this.judging ? this.remember(state, pulled, read, memory) : { anew: false, ids: null };
-        // Once a listing answers, nothing asks for the own time: it stops until the memory begins anew.
-        const { followed, stepped } = !this.judging ? { followed: state.followed, stepped: state.stepped }
-          : anew || !this.trusted(state) ? step(state, now, anew) : { followed: state.followed!, stepped: state.stepped! };
+        const { anew, ids, followed, stepped } = this.judging ? this.remember(state, pulled, read, memory, now)
+          : { anew: false, ids: null, followed: state.followed, stepped: state.stepped };
         const gone = !this.judging ? state.gone : { cursor: pulled.cursor, since: anew ? followed! : state.gone!.since };
         const next = this.settle({
           ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
@@ -2108,8 +2117,10 @@ export class SyncEngine {
           followed, stepped,
         }, replica, pulled.files, pulled.full, pulled.racy);
         const clear = [...pending].filter((id) => !rejected.has(id));
+        // Once a listing answers, the own time steps only with a commit made anyway.
+        const time = this.judging && !anew && this.trusted(state) ? { followed: 0, stepped: 0 } : {};
         const quiet = !clear.length && !putRecords.length && !put.length && !remove.length && !arrived.length && !ids &&
-          same({ ...next, gen: '' }, { ...state, gen: '' });
+          same({ ...next, gen: '', ...time }, { ...state, gen: '', ...time });
         const made = new Map(putRecords.filter(([key]) => key.startsWith(OUT)));
         const outbox = [...stored.filter((key) => !arrived.includes(key)), ...made.keys()];
         if (quiet) {
@@ -2149,17 +2160,29 @@ export class SyncEngine {
   }
 
   /**
-   * The memory of removals after a pull: whether it begins anew, and the GONE record when it changes. It goes on
-   * from the stored cursor; else (none yet, a feed read by a version without it, an expired cursor, a record lost
-   * or damaged, more than MAX_GONE removals) it begins anew with this pull. `withRecord`: storage was read with it.
+   * The memory of removals after a pull at `now`: whether it begins anew, the own time after it, and the GONE record
+   * when it is written. It goes on from the stored cursor; else (none yet, a feed read by a version without it, an
+   * expired cursor, a record lost or damaged, more than MAX_GONE removals) it begins anew with this pull. Removals
+   * come in a batch dated by the own time; batches `linger` old go then, as the record is written anyway. An id a
+   * batch holds keeps its date. `withRecord`: storage was read with it.
    */
-  private remember(state: State, pulled: Pulled, read: SyncRead, withRecord: boolean): { anew: boolean; ids: string[] | null } {
+  private remember(state: State, pulled: Pulled, read: SyncRead, withRecord: boolean, now: number) {
     const stored = withRecord ? parseGone(read.records.find(([key]) => key === GONE)?.[1]) : null;
     const on = this.remembers(state) && !pulled.expired && !(withRecord && !stored);
-    if (!on) return { anew: true, ids: pulled.removed.length <= MAX_GONE ? pulled.removed : [] };
-    if (!pulled.removed.length) return { anew: false, ids: null };
-    const ids = [...new Set([...stored!, ...pulled.removed])];
-    return ids.length <= MAX_GONE ? { anew: false, ids } : { anew: true, ids: [] };
+    const removed = [...new Set(pulled.removed)];
+    const begin = () => {
+      const time = step(state, now, true);
+      return { anew: true, ids: removed.length && removed.length <= MAX_GONE ? [[time.followed, removed]] as Gone : [], ...time };
+    };
+    if (!on) return begin();
+    const time = step(state, now);
+    if (!removed.length) return { anew: false, ids: null, ...time };
+    const kept = stored!.filter(([at]) => time.followed - at < this.linger);
+    const known = goneIds(kept);
+    const fresh = removed.filter((id) => !known.has(id));
+    const ids: Gone = fresh.length ? [...kept, [time.followed, fresh]] : kept;
+    // Above the cap the memory begins anew, empty: it drops none one by one.
+    return known.size + fresh.length <= MAX_GONE ? { anew: false, ids, ...time } : { ...begin(), ids: [] as Gone };
   }
 
   /**
@@ -2748,7 +2771,7 @@ export class SyncEngine {
     const memory = parseGone(await this.remembered(signal));
     if (!memory) return null;
     // The feed from the older stored cursor reports every removal the listing's own changes do, and more.
-    const gone = new Set([...memory, ...feed.removed]);
+    const gone = new Set([...goneIds(memory), ...feed.removed]);
     return { files: [...listing.files, ...feed.files].filter((f) => !gone.has(f.id)), gone, cursor: feed.cursor };
   }
 
