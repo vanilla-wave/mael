@@ -1168,6 +1168,8 @@ export class SyncEngine {
         let read = await this.load(signal, written === undefined ? 'all' : [], { records: [STATE], keys: ['*'], since: written });
         this.alive(signal);
         if (written !== undefined && !read.changed) {
+          // A note may have gone meanwhile with its mark (a sync commit elsewhere): every page is worked out again.
+          out.clear();
           read = await this.load(signal, 'all', { records: [STATE], keys: ['*'] });
           this.alive(signal);
         }
@@ -1181,11 +1183,7 @@ export class SyncEngine {
             if (notes.has(id)) raws.set(id, notes.get(id));
             else raws.delete(id);
           }
-        } else {
-          [raws, pending] = [new Map(read.notes), new Set(read.pending)];
-          // A note may have gone meanwhile with its mark (a sync commit elsewhere): every page is worked out again.
-          out.clear();
-        }
+        } else [raws, pending] = [new Map(read.notes), new Set(read.pending)];
         // Ids are data: no prototype to meet one.
         const changes: Record<string, unknown> = Object.create(null);
         // An example page that shows its shipped text, now or from an earlier version, reads as untouched

@@ -155,7 +155,7 @@ const letter = (id: string, text: string) => (b: Backend) => {
   return save(b, [{ ...c, blocks: [{ ...c.blocks[0], text: c.blocks[0].text + text }] }]);
 };
 
-test('connecting while someone types: a repeated attempt reads only the notes written since, and gets through at the second', async () => {
+test('connecting while someone types: a repeated attempt reads only the notes written since, works out only the pages it touches, and gets through at the second', async () => {
   const provider = memoryProvider();
   const x = device(provider, [note('s1', 'Общая X'), note('x1', 'Только X')]);
   await x.engine.connect();
@@ -182,8 +182,24 @@ test('connecting while someone types: a repeated attempt reads only the notes wr
       throw e;
     }
   };
-  await y.engine.connect();
+  // What the second attempt works out again: the pages it touches, not every page.
+  const worked = { note: 0, record: 0 };
+  const { note: noteOf, record: recordOf } = Replica.prototype;
+  Replica.prototype.note = function (this: Replica, ...args) {
+    if (stale) worked.note++;
+    return noteOf.apply(this, args);
+  };
+  Replica.prototype.record = function (this: Replica, ...args) {
+    if (stale) worked.record++;
+    return recordOf.apply(this, args);
+  };
+  try {
+    await y.engine.connect();
+  } finally {
+    Object.assign(Replica.prototype, { note: noteOf, record: recordOf });
+  }
   assert.equal(stale, 1, 'one stale attempt');
+  assert.ok(worked.note <= 10 && worked.record <= 10, 'of 303 pages the second attempt worked out ' + JSON.stringify(worked));
   assert.equal(letters, 1);
   assert.deepEqual(reads.slice(-1), [1], 'the second attempt read the page typed in alone');
   assert.equal(stored(y.backend, 'p001')?.blocks[0].text, 'а');
