@@ -111,6 +111,8 @@ function world() {
   const engineFor = (d: Device) => new SyncEngine({
     backend: d.backend, provider: providerFor(d), account: 'google:1', locks: null, editDelay: 3000, interval: 10 * MIN,
     snapshotEvery: 1e9, quiet: MIN, now: () => clock.now, cleanup: { above: ABOVE, rest: REST, most: 2000 },
+    // Cleanup runs only where a listing judges a debt; here one answers from the first exchange on.
+    judgeByListing: true, linger: 0,
     setTimer: (run, ms) => {
       const t = {};
       timers.set(t, { run, at: clock.now + ms, device: d });
@@ -311,7 +313,8 @@ test('cleanup: an R that reads back otherwise is removed at once, and nothing el
   await w.history([b, c], ABOVE + 5);
   await w.pass(REST + 30 * MIN, 10 * MIN);
   w.hooks.read = undefined;
-  assert.deepEqual(w.removed.map((r) => r.name[0]), ['r'], 'only the R that did not read back');
+  // Every try a rest apart makes an R that does not read back, and removes it: nothing else goes.
+  assert.ok(w.removed.length > 0 && w.removed.every((r) => r.name.startsWith('r.') && r.by === 'A'), w.removed.map((r) => r.name).join(' '));
   await w.end('R read back otherwise');
 });
 
@@ -424,18 +427,10 @@ test('cleanup: an app without cleanup beside one that cleans', async () => {
 const stateOf = (d: Device) => JSON.parse(d.backend.data.records.get('state')!) as { device: string; clean: { id: string } | null; rejected: string[] };
 const removedBy = (w: World, d: Device) => w.removed.filter((r) => r.by === d.name);
 const providerOf = (d: Device) => (d.engine as unknown as { cloud: CloudProvider }).cloud;
-/** The goes of a device's removals: runs of removals a rest apart at least. */
-const goesOf = (w: World, d: Device) => {
-  const goes: number[][] = [];
-  for (const r of removedBy(w, d)) {
-    const last = goes[goes.length - 1];
-    if (last && r.at - last[last.length - 1] < REST / 2) last.push(r.at);
-    else goes.push([r.at]);
-  }
-  return goes;
-};
+/** The goes of a device's removals: a go is one exchange, and the clock stands still in it here. */
+const goesOf = (w: World, d: Device) => [...Map.groupBy(removedBy(w, d), (r) => r.at).values()];
 
-test('cleanup: a go costs the others at most one recovery snapshot each while two people type; the window stops it', async () => {
+test('cleanup: a round costs the others no recovery snapshot while two people type through it', async () => {
   const w = world();
   const { a, b, c } = await three(w);
   await w.history([b, c], ABOVE * 3);
@@ -443,34 +438,24 @@ test('cleanup: a go costs the others at most one recovery snapshot each while tw
     if (t % 10_000 === 0) await w.edit(b);
     if (t % 13_000 === 0) await w.edit(c);
   };
-  // B and C type every 10 and 13 s all through the go, and a removal takes 20 s: the go is longer than a debt window
-  // would allow, and the window stops it.
+  // B and C type every 10 and 13 s all through the round, and a removal takes 20 s.
   w.hooks.removed = async (d) => {
     if (d === a) await w.pass(20_000, 1000, typing);
   };
-  // R is written and rests; typing begins before its rest ends, and goes on until the go is over.
   await w.passUntil('R rests', () => a.whys.includes('resting'));
-  const r = stateOf(a).clean!.id;
   await w.pass(REST - 10 * MIN, 10 * MIN);
   const from = w.clock.now;
   const writes = w.recWrites.length;
-  await w.pass(30 * MIN, 1000, typing);
+  await w.pass(90 * MIN, 1000, typing);
   w.hooks.removed = undefined;
-  const mine = removedBy(w, a);
-  assert.ok(mine.length > 5 && mine.length < ABOVE * 3, `${mine.length} removed: the window stops the go`);
-  assert.ok(mine[mine.length - 1].at - mine[0].at <= 8 * MIN + 20_000, 'inside the window');
-  const during = w.recWrites.slice(writes).filter((x) => x.at >= from);
-  if (process.env.CLEANUP_REPORT) console.log(JSON.stringify({ removed: mine.length, written: during.map((x) => x.by), reads: Object.fromEntries(w.recReads) }));
-  for (const d of ['B', 'C']) assert.ok(during.filter((x) => x.by === d).length <= 1, `${d} wrote ${during.filter((x) => x.by === d).length}`);
-  // What is left goes a rest later, under the same R.
-  assert.equal(stateOf(a).clean?.id, r, 'the same R goes on');
-  await w.pass(2 * REST, 10 * MIN);
-  assert.ok(removedBy(w, a).length > mine.length, 'the rest went');
-  assert.ok(a.whys.includes('done'), a.whys.join(' '));
+  assert.ok(removedBy(w, a).length > ABOVE, `${removedBy(w, a).length} removed`);
+  const during = w.recWrites.slice(writes).filter((x) => x.at >= from && x.by !== 'A');
+  if (process.env.CLEANUP_REPORT) console.log(JSON.stringify({ removed: removedBy(w, a).length, written: during.map((x) => x.by), reads: Object.fromEntries(w.recReads) }));
+  assert.deepEqual(during, [], 'the others judge the removals by a listing');
   await w.end('typing through a round');
 });
 
-test('cleanup: an edit on the cleaner stops the go, which never resumes before a rest', async () => {
+test('cleanup: an edit on the cleaner stops the go, and the next quiet exchange goes on', async () => {
   const w = world();
   const { a, b, c } = await three(w);
   await w.history([b, c], ABOVE + 5);
@@ -482,10 +467,11 @@ test('cleanup: an edit on the cleaner stops the go, which never resumes before a
   };
   await w.passUntil('the edit', () => edited > 0);
   w.hooks.removed = undefined;
-  await w.pass(REST - 10 * MIN, MIN);
-  assert.equal(removedBy(w, a).length, 3, 'nothing more before a rest');
-  await w.pass(30 * MIN, 10 * MIN);
+  assert.equal(removedBy(w, a).length, 3, 'the go stopped at once');
+  assert.equal(goesOf(w, a).length, 1);
+  await w.pass(30 * MIN, MIN);
   assert.ok(removedBy(w, a).length > 3, 'the rest went');
+  assert.ok(removedBy(w, a).every((r) => r.at <= edited || r.at - edited < 20 * MIN), 'at the next quiet exchange, not a rest later');
   await w.end('an edit stops the go');
 });
 
@@ -629,13 +615,9 @@ test('cleanup: a go reads snapshots for no more than R\'s length twice; the rest
   const under = w.names().filter((n) => n.startsWith('s.') && Number(n.split('.')[1]) <= Number(r.name.split('.')[1])).length;
   assert.ok(under >= 6, `${under} snapshots under R`);
   await w.passUntil('the round ends', () => a.whys.includes('done'));
-  const reads = w.snapReads.slice(rest).filter((x) => x.by === 'A');
-  // One go at a time: reads a rest apart belong to different goes.
-  const goes: number[] = [];
-  for (const x of reads) {
-    if (!goes.length || x.at - reads[reads.indexOf(x) - 1].at > REST / 2) goes.push(0);
-    goes[goes.length - 1] += x.size;
-  }
+  // A go is one exchange, and the clock stands still in it here: reads of R itself left aside.
+  const reads = w.snapReads.slice(rest).filter((x) => x.by === 'A' && x.name !== r.name);
+  const goes = [...Map.groupBy(reads, (x) => x.at).values()].map((g) => g.reduce((n, x) => n + x.size, 0));
   assert.ok(goes.length >= 3, `${goes.length} goes`);
   for (const bytes of goes) assert.ok(bytes <= 2 * r.text.length + r.text.length, `${bytes} read in a go, R ${r.text.length}`);
   assert.equal(w.names().filter((n) => n.startsWith('s.') && Number(n.split('.')[1]) <= Number(r.name.split('.')[1])).length, 0, 'every snapshot R covers went');
@@ -683,7 +665,8 @@ test('cleanup: R the full listing does not show yet waits, and looks again an ho
   await w.pass(REST + 2 * HOUR, 10 * MIN);
   assert.ok(a.whys.includes('unlisted'), a.whys.join(' '));
   assert.equal(w.removed.length, 0, 'nothing goes while R is not listed');
-  assert.ok((w.lists.get('A') ?? 0) - lists <= 4, `${(w.lists.get('A') ?? 0) - lists} full listings in two hours`);
+  // A look an hour, besides the hourly check of the listing: every exchange would be eighteen.
+  assert.ok((w.lists.get('A') ?? 0) - lists <= 8, `${(w.lists.get('A') ?? 0) - lists} full listings in three hours`);
   hide = false;
   w.hooks.changes = undefined;
   await w.pass(2 * HOUR, 10 * MIN);
@@ -723,8 +706,12 @@ test('cleanup: a round with a debt open here does not begin its removals', async
   w.hooks.removed = async (d) => {
     if (d === a && (stateOf(a) as { debt?: unknown }).debt) early++;
   };
-  await a.engine.sync();
-  assert.ok((stateOf(a) as { debt?: unknown }).debt, 'a debt is open');
+  let opened = false;
+  for (let t = 0; t < 20 && !opened; t++) {
+    await w.pass(MIN, MIN);
+    opened = !!(stateOf(a) as { debt?: unknown }).debt;
+  }
+  assert.ok(opened, 'a debt is open');
   assert.equal(early, 0, 'no removal while the debt is open');
   await w.pass(30 * MIN, MIN);
   w.hooks.removed = undefined;
@@ -753,7 +740,7 @@ test('cleanup: an R whose clock claims one packet more than it holds refuses', a
   assert.equal(w.removed.length, 0);
 });
 
-test('cleanup: the app closed in a go does not go on when opened again', async () => {
+test('cleanup: the app closed in a go goes on when opened again', async () => {
   const w = world();
   const { a, b, c } = await three(w);
   await w.history([b, c], ABOVE + 5);
@@ -765,11 +752,12 @@ test('cleanup: the app closed in a go does not go on when opened again', async (
   await w.passUntil('three removals', () => removedBy(w, a).length === 3);
   await w.pass(MIN, MIN);
   w.hooks.removed = undefined;
+  assert.equal(removedBy(w, a).length, 3);
+  const closed = w.clock.now;
   w.reopen(a);
-  await w.pass(REST - 10 * MIN, MIN);
-  assert.equal(removedBy(w, a).length, 3, 'nothing more before a rest');
-  await w.pass(30 * MIN, 10 * MIN);
+  await w.pass(30 * MIN, MIN);
   assert.ok(removedBy(w, a).length > 3, 'the rest went');
+  assert.ok(removedBy(w, a).slice(3).every((r) => r.at - closed < 30 * MIN), 'soon after it opened again');
   await w.end('closed in a go');
 });
 
@@ -803,9 +791,8 @@ test('cleanup: a packet deleted while the listing runs is not the newest kept', 
   const newest = [...w.cloud].find(([, f]) => f.name === `p.${dev}.${clock[dev]}.json`)![0];
   // An exchange just before the rest ends takes any check of the listing that is due: the first full listing after
   // the rest is the go's.
-  w.clock.now += REST - 2 * MIN;
-  await a.engine.sync();
-  w.clock.now += 3 * MIN;
+  w.clock.now += REST - 12 * MIN;
+  await w.pass(10 * MIN, 10 * MIN);
   // The person deletes B's newest packet R covers once a page of the go's listing showed it: the feed after the
   // listing reports it removed.
   let done = false;
@@ -816,7 +803,7 @@ test('cleanup: a packet deleted while the listing runs is not the newest kept', 
     await providerOf(b).remove(newest);
     return page;
   };
-  await a.engine.sync();
+  await w.pass(20 * MIN, MIN);
   w.hooks.changes = undefined;
   assert.ok(done && removedBy(w, a).length > 0, `${done} ${a.whys.join(' ')}`);
   assert.ok(w.names().some((n) => n.startsWith(`p.${dev}.`) && Number(PACKET.exec(n)![2]) <= clock[dev]), 'a packet R covers of B is left');
@@ -890,9 +877,10 @@ for (const call of ['sync', 'wake'] as const) {
       void a.engine[call]();
     };
     await w.passUntil('asked', () => asked);
-    await w.pass(REST - 10 * MIN, MIN);
     w.hooks.removed = undefined;
-    assert.equal(removedBy(w, a).length, 2, 'the go stopped');
+    assert.equal(removedBy(w, a).length, 2, 'the go stopped, and the exchange asked for removes nothing');
+    await w.pass(30 * MIN, MIN);
+    assert.ok(removedBy(w, a).length > 2, 'a quiet exchange goes on');
     await w.end(`${call}() in a go`);
   });
 }
@@ -914,4 +902,53 @@ test('cleanup: R that cannot go up for the line is tried again an hour later', a
   assert.equal(tries, 2, 'one an hour later');
   w.hooks.create = undefined;
   await w.end('R after the line failed');
+});
+
+test('cleanup: off by default, and off without judgeByListing, which the report names', async () => {
+  for (const [options, because] of [[{ cleanup: undefined }, undefined], [{ cleanup: true, judgeByListing: false }, 'judgeByListing'], [{ cleanup: { above: ABOVE }, judgeByListing: false }, 'judgeByListing']] as const) {
+    const w = world();
+    const { a, b, c } = await three(w, { a: options });
+    await w.history([b, c], ABOVE + 5);
+    await w.pass(REST + 30 * MIN, 10 * MIN);
+    assert.deepEqual(a.engine.cleanupReport(), { why: 'off', removed: 0, ...(because ? { because } : {}) }, JSON.stringify(options));
+    assert.equal(w.removed.length, 0);
+    assert.ok(!w.recWrites.some((x) => x.by === 'A'), 'no R');
+    const state = JSON.parse(a.backend.data.records.get('state')!) as Record<string, unknown>;
+    assert.ok(!('clean' in state) && !('cleanAt' in state), 'nothing of cleanup in the state');
+  }
+});
+
+test('cleanup: no round before a listing answers for a debt', async () => {
+  const w = world();
+  // A listing answers once the memory of removals ran three days, in the engine's own time.
+  const { a, b, c } = await three(w, { a: { linger: 72 * HOUR } });
+  await w.history([b, c], ABOVE + 5);
+  for (let i = 0; i < 12; i++) await w.pass(4 * HOUR, 10 * MIN);
+  assert.equal(w.recWrites.filter((x) => x.by === 'A').length, 0, 'no R in two days');
+  assert.ok(a.whys.includes('later'), a.whys.join(' '));
+  for (let i = 0; i < 12; i++) await w.pass(4 * HOUR, 10 * MIN);
+  assert.ok(w.recWrites.some((x) => x.by === 'A') && w.removed.length > 0, a.whys.join(' '));
+  await w.end('a listing answers first');
+});
+
+test('cleanup: a removal that fails stops the go; an hour later it goes on', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  const remove = providerOf(a).remove;
+  let failed = 0;
+  providerOf(a).remove = async (id, signal) => {
+    if (!failed && removedBy(w, a).length === 2) {
+      failed = w.clock.now;
+      throw new CloudError('other', 'Forbidden');
+    }
+    return remove(id, signal);
+  };
+  await w.passUntil('the failure', () => failed > 0);
+  await w.pass(50 * MIN, MIN);
+  assert.equal(removedBy(w, a).length, 2, 'nothing more within the hour');
+  await w.pass(30 * MIN, MIN);
+  assert.ok(removedBy(w, a).length > 2, 'an hour later it goes on');
+  await w.end('a removal fails');
 });

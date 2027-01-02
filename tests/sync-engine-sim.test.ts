@@ -2,8 +2,8 @@
 // a fake clock and fake timers; random edits, restarts, kills at awaits, disconnects, lost, late
 // and rate-limited answers, expired cursors, files that go missing and come back, files and the whole
 // folder deleted for good, a device away while that happens, and devices copied at any moment into a place
-// of their own (a restored backup, a copied profile) that go on beside the original. Every device but one cleans
-// the folder (one as an app from before cleanup never does), in short rounds. After every
+// of their own (a restored backup, a copied profile) that go on beside the original. Every device but one judges a
+// debt by a listing and cleans the folder, in short rounds; one runs as by default, with neither. After every
 // step the status may say "synced" only when storage agrees, no request goes out before the
 // cloud's retryAfter, and what a device applied never goes back. At the end, with faults off and
 // a flaky read left on, all devices agree, everything is uploaded, idle devices only check, and a
@@ -79,8 +79,8 @@ type Device = {
   committing: number;
   /** Where it runs: a copy runs in another place; null: unknown. Tabs started from now on take it. */
   place: string | null;
-  /** An app from before cleanup: it never removes a file. */
-  old?: boolean;
+  /** As by default: no cleanup, no judging of a debt by a listing. */
+  plain?: boolean;
 };
 
 async function simulate(seed: number, steps: number, slow: boolean) {
@@ -314,7 +314,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     tab.engine = new SyncEngine({
       backend: backendFor(tab, d), provider: providerFor(tab, d), account: 'google:1', locks: d.locks, place: d.place,
       random: rnd, editDelay: EDIT, interval: INTERVAL, snapshotEvery: d.snapshotEvery, now: () => clock.now,
-      cleanup: d.old ? false : { above: 3, rest: 3600_000, most: 8 },
+      ...(d.plain ? {} : { cleanup: { above: 3, rest: 3600_000, most: 8 }, judgeByListing: true, linger: 3 * 3600_000 }),
       setTimer: (run, ms) => {
         const t = {};
         timers.set(t, { run, at: clock.now + ms });
@@ -334,7 +334,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     return tab;
   }
 
-  async function makeDevice(tabs: number, refusesSnapshots = false, snapshotEvery = 1e9, old = false): Promise<Device> {
+  async function makeDevice(tabs: number, refusesSnapshots = false, snapshotEvery = 1e9, plain = false): Promise<Device> {
     const backend = memoryBackend();
     if (slow) {
       let turn: Promise<unknown> = Promise.resolve();
@@ -354,7 +354,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     }
     const store = await openStoreWith({ notes: seedNotes(clock.now), selectedId: null, expanded: [] }, backend, { saveDelay: 1e9 });
     await store.flush();
-    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, awayUntil: 0, snapshotEvery, committing: 0, place: `place${places++}`, old };
+    const d: Device = { backend, store, tabs: [], locks: tabs > 1 ? webLocks(() => faults && rnd() < 0.03) : null, clock: {}, id: '', refusesSnapshots, awayUntil: 0, snapshotEvery, committing: 0, place: `place${places++}`, plain };
     for (let i = 0; i < tabs; i++) d.tabs.push(tabFor(d));
     return d;
   }
@@ -767,12 +767,15 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
   }
   // A cleanup round under way ends first, and the debts its removals open are settled and read: its rest, its
   // removals and the recovery snapshots they bring are no idle exchange.
+  // A round yet to begin (a listing that answers only now, the day after the last) is no idle exchange either: every
+  // device that cleans has few packets to clean.
   const cleaning = () => devices.some((d) => {
     const state = stateOf(d) as { clean?: unknown; debt?: unknown } | null;
-    return state?.clean || state?.debt;
+    const why = holder(d)?.engine.cleanupReport().why;
+    return state?.clean || state?.debt || (why !== undefined && why !== 'few' && why !== 'off');
   });
   const settleCleaning = async () => {
-    for (let i = 0, after = 0; i < 30 && after < 2; i++) {
+    for (let i = 0, after = 0; i < 60 && after < 2; i++) {
       after = cleaning() ? 0 : after + 1;
       clock.now += INTERVAL;
       fire();

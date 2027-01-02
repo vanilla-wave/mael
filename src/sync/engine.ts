@@ -28,13 +28,15 @@
 // Cleanup keeps the folder from growing for ever, and a deletion is a loss to every other device, healed as
 // above. So a round first writes a recovery snapshot R of all this device applied, proved before it goes up (a
 // replica built from its bytes alone holds the same notes and versions) and read back with the same bytes; R then
-// rests a day. After that, if R reads the same and a full listing shows it, one go of removals without a pause,
-// within one debt window: the packets R covers, then the snapshots R covers, each read. Never R, nor the newest
-// packet R covers of a device id (the place rule below reads it), nor the files of a maker with two copies of a
-// name that differ, nor a name of no known kind. R in the trash counts as gone, and the feed shows R still there
-// every 200 removals and before the first snapshot. An edit, sync(), wake(), an error, the cap or the window stops the
-// go, and it never resumes: what is left goes a day later under the same R. The next round, with a new R, comes a
-// day after the last; after a failure of the line, or while the listing does not show R, the next look is an hour on.
+// rests a day. After that, if R reads the same and a full listing shows it, goes of removals at quiet exchanges:
+// the packets R covers, then the snapshots R covers, each read. Never R, nor the newest packet R covers of a device
+// id (the place rule below reads it), nor the files of a maker with two copies of a name that differ, nor a name of
+// no known kind. What a listing shows is what a judgement of a debt takes as there (see listFor): so cleanup runs
+// only with judgeByListing on, and a removal costs another device a listing, not a recovery snapshot. R in the trash
+// counts as gone, and the feed shows R still there every 200 removals and before the first snapshot. An edit,
+// sync(), wake(), an error or the cap stops a go; the next quiet exchange goes on. The next round, with a new R,
+// comes a day after the last; after a failure of the line or of a removal, or while the listing does not show R, the
+// next look is an hour on.
 //
 // A restored backup or a copied profile would go on under the id of the original, and two devices under one
 // id make versions nobody can tell apart. So a copy is recognised before it makes anything: the state keeps
@@ -95,11 +97,12 @@ export type SyncOptions = {
   /** Packets beyond the newest snapshot after which this device writes one. */
   snapshotEvery?: number;
   /**
-   * Cleanup of the cloud folder (see the head comment); false: none. `above`: packets applied beyond the newest
-   * live recovery snapshot before a round; `rest`: ms between R and its removals, and between rounds; `most`:
-   * removals in a round.
+   * Off by default: cleanup of the cloud folder (see the head comment). It runs when given and judgeByListing is on,
+   * as without it every removal costs every other device a recovery snapshot; what turns it on is the same check of a
+   * real account as for judgeByListing. `above`: packets applied beyond the newest live recovery snapshot before a
+   * round; `rest`: ms between R and its removals, and between rounds; `most`: removals in a go.
    */
-  cleanup?: false | { above?: number; rest?: number; most?: number };
+  cleanup?: boolean | { above?: number; rest?: number; most?: number };
   /** In ms: a debt waits for removals to be quiet this long, so that a deletion reported in parts is one loss. */
   quiet?: number;
   /**
@@ -226,22 +229,23 @@ function step(state: State, now: number, begin = false): { followed: number; ste
 type Recovery = { name: string; clock: Clock };
 
 /**
- * A cleanup round: its R (file id, name, what it covers, its length and checksum), when it was written or the last go
- * of removals stopped with files left, when the go under way began (0: none), and the snapshots read that R does not
- * cover, not read again.
+ * A cleanup round: its R (file id, name, what it covers, when it was written, its length and checksum), whether R
+ * was read back after its rest, and the snapshots read that R does not cover, not read again.
  */
-type Round = { id: string; name: string; clock: Clock; at: number; size: number; sum: string; started: number; kept?: string[] };
+type Round = { id: string; name: string; clock: Clock; at: number; size: number; sum: string; read?: boolean; kept?: string[] };
 
 /**
- * Why the last look at cleanup did nothing more, or what it did: off; busy (something unsent or pending, a debt, a
- * read left); few (packets since the newest recovery snapshot); later (the day after a round, or an hour after the line failed or
- * R was not listed); refused (R did not
- * prove); failed (R could not be written); resting; unlisted (the listing does not show R yet); gone (R missing or
- * changed: the round ends); cut (an edit, an error, the cap or the window stopped the removals with files left: the
- * same R goes on a rest later); done (the round ended).
+ * Why the last look at cleanup did nothing more, or what it did: off (not asked for, or `because` judgeByListing is
+ * off); busy (something unsent or pending, a debt, a read left, sync() or wake() just now); few (packets since the
+ * newest recovery snapshot); later (the day after a round, an hour after the line or a removal failed or R was not
+ * listed, or a listing does not answer yet); refused (R did not prove); failed (R could not be written); resting;
+ * unlisted (the listing does not show R yet); gone (R removed, trashed or changed: the round ends); cut (an edit,
+ * sync(), wake(), an error or the cap stopped the go with files left: the next quiet exchange goes on); done (the
+ * round ended).
  */
 export type CleanupReport = {
   why: 'off' | 'busy' | 'few' | 'later' | 'refused' | 'failed' | 'resting' | 'unlisted' | 'gone' | 'cut' | 'done';
+  because?: 'judgeByListing';
   /** Removals of the last go. */
   removed: number;
 };
@@ -335,12 +339,10 @@ const MAX_RELIST = 4 * 3600_000;
 const HOUR = 3600_000;
 /** A debt waits for the first removal behind it this long at most. */
 const MAX_QUIET = 10 * 60_000;
-/** Cleanup: packets since the newest recovery snapshot before a round, the rest, removals a round. */
+/** Cleanup: packets since the newest recovery snapshot before a round, the rest, removals a go. */
 const CLEAN_ABOVE = 2000;
 const CLEAN_REST = 24 * HOUR;
 const CLEAN_MOST = 2000;
-/** The longest a round removes after its first removal: inside one debt window of every device (MAX_QUIET). */
-const CLEAN_WINDOW = 8 * 60_000;
 /** Removals between two looks whether R is still there. */
 const CLEAN_CHECK = 200;
 /** A length and two FNV-1a hashes of a text, a slice at a time: R read after its rest is the R written. */
@@ -537,7 +539,7 @@ function parseRaw(raw: unknown): unknown {
 function readState(read: SyncRead): State | null {
   const raw = read.records.find(([key]) => key === STATE)?.[1];
   return raw
-    ? ({ debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: 0, looked: [], clean: null, cleanAt: 0, ...(JSON.parse(raw) as Partial<State>) } as State)
+    ? ({ debt: null, debtSince: 0, debtAt: 0, recs: {}, checkAt: 0, looked: [], ...(JSON.parse(raw) as Partial<State>) } as State)
     : null;
 }
 
@@ -757,8 +759,9 @@ export class SyncEngine {
   private seen = 0;
   /** Likewise, times the facts became old (storage announced as moved, a job cut short) and how many a read can show. */
   private told = 0;
-  /** sync() and wake() calls: each stops a go of cleanup removals. */
+  /** sync() and wake() calls: each stops a go of cleanup removals, and the exchange it asks for cleans nothing. */
   private asked = 0;
+  private heardAsk = 0;
   private heard = 0;
   private readonly marks = new WeakMap<SyncRead, [edits: number, told: number]>();
   private get dirty() { return this.edits > this.seen; }
@@ -812,12 +815,14 @@ export class SyncEngine {
     this.editDelay = options.editDelay ?? 3000;
     this.interval = options.interval ?? 10 * 60_000;
     this.snapshotEvery = options.snapshotEvery ?? 200;
-    this.cleanup = options.cleanup === false ? null : {
-      above: options.cleanup?.above ?? CLEAN_ABOVE, rest: options.cleanup?.rest ?? CLEAN_REST, most: options.cleanup?.most ?? CLEAN_MOST,
-    };
     this.quiet = options.quiet ?? 60_000;
     this.linger = options.linger ?? 72 * HOUR;
     this.judging = options.judgeByListing ?? false;
+    const clean = options.cleanup === true ? {} : options.cleanup || null;
+    this.cleanup = clean && this.judging ? {
+      above: clean.above ?? CLEAN_ABOVE, rest: clean.rest ?? CLEAN_REST, most: clean.most ?? CLEAN_MOST,
+    } : null;
+    if (clean && !this.judging) this.cleaned.because = 'judgeByListing';
     this.portion = Math.max(1, options.portion ?? 1 << 20);
     const nav = (globalThis as { navigator?: { locks?: LockManager } }).navigator;
     this.locks = options.locks === undefined ? nav?.locks ?? null : options.locks;
@@ -2305,7 +2310,9 @@ export class SyncEngine {
     if (!last.clean && total(this.replica!.applied()) - Math.max(0, ...Object.values(last.recs).map((r) => Number(of(r)[1]))) < this.cleanup!.above) {
       return void (this.cleaned.why = 'few');
     }
-    if (f?.bound !== 'this' || f.due || this.dirty || this.stale) return void (this.cleaned.why = 'busy');
+    const asked = this.asked !== this.heardAsk;
+    this.heardAsk = this.asked;
+    if (f?.bound !== 'this' || f.due || this.dirty || this.stale || asked) return void (this.cleaned.why = 'busy');
     // Storage as it is now, read without acting on it: another connection or engine is the next exchange's to meet.
     const read = await this.load(signal);
     this.alive(signal);
@@ -2316,8 +2323,9 @@ export class SyncEngine {
     const { rest } = this.cleanup!;
     const time = this.now();
     const round = state.clean ?? null;
-    // A go the app was closed in is stopped even beside the debt its own removals open.
-    if (!round?.started && (state.debt || Object.values(state.files).some((x) => !x.failed))) return void (this.cleaned.why = 'busy');
+    if (state.debt || Object.values(state.files).some((x) => !x.failed)) return void (this.cleaned.why = 'busy');
+    // What goes rests on a listing: none before one answers for a debt.
+    if (!this.trusted(state)) return void (this.cleaned.why = 'later');
     if (!round) {
       // A time further away than a rest comes from a wrong clock.
       const at = state.cleanAt ?? 0;
@@ -2382,7 +2390,7 @@ export class SyncEngine {
     const sum = await this.slices(checksum(text), signal);
     const stored = await this.keep((now) => ({
       recs: { ...now.recs, [file.id]: { name, clock } },
-      clean: { id: file.id, name, clock, at: this.now(), size: text.length, sum, started: 0 },
+      clean: { id: file.id, name, clock, at: this.now(), size: text.length, sum },
     }), signal);
     // Not stored (storage moved): R is an ordinary recovery snapshot, and a later round dominates it.
     this.cleaned = { why: stored ? 'resting' : 'busy', removed: 0 };
@@ -2414,11 +2422,11 @@ export class SyncEngine {
   }
 
   /**
-   * One go of removals, R having rested: R shown by a full listing (the cursor stays as it is) and reading as
-   * written. The packets R covers, then the snapshots it covers, all chosen before the first removal, so that the go
-   * has no pause; at most `most`, inside the window after the first, stopped by an edit or an error. A go never
-   * resumes, as another device settles its debt once removals are quiet a minute: files left wait a rest, and the
-   * same R goes on then. A go the app was closed in counts as stopped.
+   * One go of removals, R having rested: R shown by the files there (see `there`: the cursor stays as it is), not
+   * in the trash, and read back as written once in the round. The packets R covers, then the snapshots it covers,
+   * all chosen before the first removal; at most `most`, stopped by an edit, sync(), wake() or an error, and by R
+   * gone or trashed, as the feed from there on tells every CLEAN_CHECK removals and before the first snapshot. What
+   * is left goes at the next quiet exchange; an hour on after an error.
    */
   private async remove(state: State, round: Round, signal: AbortSignal) {
     const { most, rest } = this.cleanup!;
@@ -2427,34 +2435,39 @@ export class SyncEngine {
       await this.keep({ clean: null, cleanAt: this.now() + rest }, signal);
     };
     let kept = round.kept ?? [];
-    const stop = async (removed: number) => {
+    const stop = async (removed: number, wait = 0) => {
       this.cleaned = { why: 'cut', removed };
-      await this.keep({ clean: { ...round, at: this.now(), started: 0, kept } }, signal);
+      await this.keep({ clean: { ...round, read: true, kept }, ...(wait ? { cleanAt: this.now() + wait } : {}) }, signal);
     };
-    if (round.started) return stop(0);
     const asked = this.asked;
-    const listing = await this.drain(null, signal);
-    const removed = new Set(listing.removed);
+    const there = await this.there(state, signal);
+    this.alive(signal);
+    if (!there) return stop(0, HOUR);
+    if (there.gone.has(round.id)) return end('gone');
     const byName = new Map<string, string[]>();
     const sizes = new Map<string, number>();
+    let listed = false;
     let trashed = false;
-    for (const f of listing.files) {
-      if (!removed.has(f.id) && !(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
+    for (const f of there.files) {
+      if (!(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
       sizes.set(f.id, f.size);
-      if (f.id === round.id) trashed = !!f.trashed;
+      // The last word on R: the feed after the listing.
+      if (f.id === round.id) [listed, trashed] = [true, !!f.trashed];
     }
     // In the trash, R is deleted with it: the round ends.
     if (trashed) return end('gone');
-    // Read again by id, not as the state remembers it: a larger recovery snapshot of this device drops R from the
-    // live ones there, and R still covers what it covers. Gone, the round ends; not listed yet, it waits.
-    const back = await this.read(round.id, signal).catch((e: unknown) => {
-      if (signal.aborted || e instanceof UpdateNeeded || ofConnection(e)) throw e;
-      return null;
-    });
-    if (back === null || back.length !== round.size || (await this.slices(checksum(back), signal)) !== round.sum) return end('gone');
-    if (!byName.get(round.name)?.includes(round.id)) {
+    if (!listed) {
       this.cleaned.why = 'unlisted';
       return void (await this.keep({ cleanAt: this.now() + HOUR }, signal));
+    }
+    // Read again by id once, not as the state remembers it: a larger recovery snapshot of this device drops R from
+    // the live ones there, and R still covers what it covers. Files do not change: later goes need not read it.
+    if (!round.read) {
+      const back = await this.read(round.id, signal).catch((e: unknown) => {
+        if (signal.aborted || e instanceof UpdateNeeded || ofConnection(e)) throw e;
+        return null;
+      });
+      if (back === null || back.length !== round.size || (await this.slices(checksum(back), signal)) !== round.sum) return end('gone');
     }
     const { packets, clash } = await this.packetsToGo(byName, round, signal);
     // Snapshots are read only when the packets leave room for them, and no more of them than R's length twice.
@@ -2463,11 +2476,8 @@ export class SyncEngine {
     if (snapshots) kept = snapshots.kept;
     const doomed = [...packets, ...(snapshots?.ids ?? [])];
     if (!doomed.length) return full ? stop(0) : end('done');
-    const started = this.now();
-    if (!(await this.keep({ clean: { ...round, started } }, signal))) return void (this.cleaned.why = 'busy');
-    // R still there, neither removed nor in the trash, as the feed from the listing on tells: every so many
-    // removals, and before the first snapshot.
-    let cursor = listing.cursor;
+    // R still there, neither removed nor in the trash, as the feed from there on tells.
+    let cursor = there.cursor;
     const present = async () => {
       const feed = await this.drain(cursor, signal);
       cursor = feed.cursor;
@@ -2475,19 +2485,20 @@ export class SyncEngine {
     };
     let count = 0;
     for (const id of doomed) {
-      if (count >= most || this.now() - started > CLEAN_WINDOW || this.dirty || this.stale || this.asked !== asked) return stop(count);
+      if (count >= most || this.dirty || this.stale || this.asked !== asked) return stop(count);
       if ((count && count % CLEAN_CHECK === 0) || (count === packets.length && snapshots?.ids.length)) {
-        const there = await present().catch((e: unknown) => {
+        const still = await present().catch((e: unknown) => {
           if (signal.aborted) throw e;
-          return false;
+          return null;
         });
-        if (!there) return stop(count);
+        if (still === null) return stop(count, HOUR);
+        if (!still) return end('gone', count);
       }
       try {
         await this.cloud.remove(id, signal);
       } catch (e) {
         if (signal.aborted) throw e;
-        return stop(count);
+        return stop(count, HOUR);
       }
       this.alive(signal);
       count++;
@@ -2718,18 +2729,27 @@ export class SyncEngine {
    */
   private async listFor(state: State, signal: AbortSignal): Promise<There | null> {
     try {
-      const listing = await this.drain(null, signal);
-      const feed = await this.drain(state.cursor, signal);
-      const memory = parseGone(await this.remembered(signal));
-      if (!memory) return null;
-      // The feed from the older stored cursor reports every removal the listing's own changes do, and more.
-      const gone = new Set([...memory, ...feed.removed]);
-      const live = [...listing.files, ...feed.files].filter((f) => !gone.has(f.id));
-      return { names: new Set(live.map((f) => f.name)), ids: new Set(live.map((f) => f.id)) };
+      const there = await this.there(state, signal);
+      return there && { names: new Set(there.files.map((f) => f.name)), ids: new Set(there.files.map((f) => f.id)) };
     } catch (e) {
       if (signal.aborted || e instanceof UpdateNeeded) throw e;
       return null;
     }
+  }
+
+  /**
+   * The files there, as listFor and cleanup take them: listed or added by the feed from the stored cursor, in that
+   * order, minus every removal that feed reported and every one remembered (`gone`); `cursor`: where that feed ended.
+   * Null when the record of removals does not read.
+   */
+  private async there(state: State, signal: AbortSignal) {
+    const listing = await this.drain(null, signal);
+    const feed = await this.drain(state.cursor, signal);
+    const memory = parseGone(await this.remembered(signal));
+    if (!memory) return null;
+    // The feed from the older stored cursor reports every removal the listing's own changes do, and more.
+    const gone = new Set([...memory, ...feed.removed]);
+    return { files: [...listing.files, ...feed.files].filter((f) => !gone.has(f.id)), gone, cursor: feed.cursor };
   }
 
   // What a new device needs: the newest snapshot that reads, every live recovery snapshot, the packets they
