@@ -1146,35 +1146,64 @@ export class SyncEngine {
       // Own pages first, in a replica of their own, in packets of about a portion, then what the cloud holds, in
       // memory; then one commit, as one packet did. Own pages meet the cloud's as concurrent versions. A save
       // meanwhile makes the commit stale: the cloud's part is undone, the pages changed since are packaged
-      // again (one more packet on top of the others), and it is received again.
+      // again (one more packet on top of the others), and it is received again. Only the work of a repeated
+      // attempt is smaller, never its result: it reads the notes written since the read before (a gap in the
+      // log: every note), and works out again what it writes only for the pages that the packet on top or the
+      // cloud's part touched, now or at the attempt before.
       const replica = Replica.create(device);
       const made: Array<{ packet: Packet; bytes: string }> = [];
       /** Each page as it was packaged: a raw note, or undefined for a deletion. */
       const sent = new Map<string, unknown>();
       const left = new Set<string>();
       const records = new Set<string>();
+      /** The notes and the pending ids as storage holds them at the last read. */
+      let raws = new Map<string, unknown>();
+      let pending = new Set<string>();
+      let written: string | undefined;
+      /** What the commit writes for each page: the note's text, null to remove it, and its record. */
+      const out = new Map<string, { note?: string | null; record?: string }>();
+      /** The pages the cloud's part touched at the attempt before, which undid it since. */
+      let undone = new Set<string>();
       for (let attempt = 1; ; attempt++) {
-        const read = await this.load(signal, 'all', { records: [STATE], keys: ['*'] });
+        let read = await this.load(signal, written === undefined ? 'all' : [], { records: [STATE], keys: ['*'], since: written });
         this.alive(signal);
+        if (written !== undefined && !read.changed) {
+          read = await this.load(signal, 'all', { records: [STATE], keys: ['*'] });
+          this.alive(signal);
+        }
         if (readState(read)) return (this.start(), false);
-        const raws = new Map(read.notes);
+        written = read.written;
+        const since = read.changed;
+        if (since) {
+          const notes = new Map(read.notes);
+          for (const id of since) {
+            pending.add(id);
+            if (notes.has(id)) raws.set(id, notes.get(id));
+            else raws.delete(id);
+          }
+        } else [raws, pending] = [new Map(read.notes), new Set(read.pending)];
         // Ids are data: no prototype to meet one.
         const changes: Record<string, unknown> = Object.create(null);
         // An example page that shows its shipped text, now or from an earlier version, reads as untouched
         // (accepted): only shipped text can lose.
         await this.slices((function* () {
-          for (const [id, raw] of raws) {
+          // A deletion written since is the next loop's.
+          for (const id of since ?? raws.keys()) {
+            const raw = raws.get(id);
             if (sent.has(id) && sent.get(id) === raw) continue;
             changes[id] = parseRaw(raw);
             yield;
           }
         })(), signal);
-        for (const id of read.pending) if (!raws.has(id) && (!sent.has(id) || sent.get(id) !== undefined)) changes[id] = null;
+        for (const id of since ?? pending) if (!raws.has(id) && (!sent.has(id) || sent.get(id) !== undefined)) changes[id] = null;
         const rejected = new Set<string>();
+        // A page's note depends on its raw one too: every page packed now is worked out again.
+        const redo = new Set([...Object.keys(changes), ...undone]);
         for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)) {
           if (r.packet) made.push({ packet: r.packet, bytes: r.bytes! });
           for (const id of r.delta.records) records.add(id);
           for (const id of r.rejected) rejected.add(id);
+          touchedBy([r], redo);
         }
         // Whether a page is not a valid one: its latest packaging says.
         for (const id of Object.keys(changes)) {
@@ -1190,10 +1219,12 @@ export class SyncEngine {
           theirs.push(replica.receive(cloud.packets));
           const copies = theirs.map((r) => r.packet).filter((p): p is Packet => !!p);
           for (const r of theirs) for (const id of r.delta.records) records.add(id);
+          touchedBy(theirs, redo);
+          undone = touchedBy(theirs, new Set());
           const gen = newId();
           const state = this.settle({
             account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
-            rejected: [...left].filter((id) => raws.has(id) || read.pending.includes(id)).sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
+            rejected: [...left].filter((id) => raws.has(id) || pending.has(id)).sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
             debt: cloud.owed, debtSince: cloud.owed ? this.now() : 0, debtAt: cloud.owed ? this.now() : 0, recs: cloud.recs,
             checkAt: this.now() + HOUR, looked: [],
           }, replica, cloud.files, true, cloud.racy);
@@ -1204,16 +1235,24 @@ export class SyncEngine {
           const ids = new Set([...raws.keys(), ...records]);
           await this.slices((function* () {
             for (const id of ids) {
-              if (!left.has(id)) {
-                const note = replica.note(id);
-                const raw = raws.get(id);
-                const text = note && JSON.stringify(note);
-                if (note && (raw === undefined || (raw !== text && !same(parseRaw(raw), note)))) put.push([id, text!]);
-                else if (!note && raw !== undefined) remove.push(id);
+              let page = out.get(id);
+              if (!page || redo.has(id)) {
+                page = {};
+                if (!left.has(id)) {
+                  const note = replica.note(id);
+                  const raw = raws.get(id);
+                  const text = note && JSON.stringify(note);
+                  if (note && (raw === undefined || (raw !== text && !same(parseRaw(raw), note)))) page.note = text;
+                  else if (!note && raw !== undefined) page.note = null;
+                }
+                const versions = replica.record(id);
+                if (versions) page.record = JSON.stringify(versions.map(wireVersion));
+                out.set(id, page);
+                yield;
               }
-              const versions = replica.record(id);
-              if (versions) putRecords.push([PAGE + id, JSON.stringify(versions.map(wireVersion))]);
-              yield;
+              if (typeof page.note === 'string') put.push([id, page.note]);
+              else if (page.note === null) remove.push(id);
+              if (page.record !== undefined) putRecords.push([PAGE + id, page.record]);
             }
           })(), signal);
           for (const p of made) putRecords.push([outKey(p.packet), p.bytes]);
@@ -1230,7 +1269,7 @@ export class SyncEngine {
               revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen, put, remove, putRecords,
               // Left by an interrupted disconnect.
               removeRecords: keysOf(read).filter((key) => !keep.has(key)),
-              clear: read.pending.filter((id) => !left.has(id)),
+              clear: [...pending].filter((id) => !left.has(id)),
             }, state);
           } catch (e) {
             if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
