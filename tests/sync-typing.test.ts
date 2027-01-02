@@ -556,15 +556,16 @@ test('pages the replica holds go together in the last packet of a commit, whatev
   const y = device(provider, pages('p', 12), undefined, { portion: 1 });
   await y.engine.connect();
   await settle(provider, [y]);
-  // Pages it holds, changed in one write, beside new pages in another.
+  // Pages it holds, changed in one write, beside new pages in another, too many to count as touched lately.
   await save(y.backend, pages('p', 12).map((n) => ({ ...n, title: n.title + ' 2' })));
-  await save(y.backend, pages('n', 5));
+  await save(y.backend, pages('n', 9));
   const before = new Set(await names(provider));
   await y.engine.sync();
   const made = await madeSince(provider, before);
   const held = made.filter((p) => p.ids.some((id) => id.startsWith('p')));
   assert.equal(held.length, 1, 'one packet: ' + JSON.stringify(made));
   assert.deepEqual(held[0].ids.filter((id) => id.startsWith('p')).sort(), pages('p', 12).map((n) => n.id));
+  assert.ok(made.length > 1, 'packets before it: ' + JSON.stringify(made));
   assert.equal(held[0].seq, made[made.length - 1].seq, 'the last');
 });
 
@@ -624,4 +625,125 @@ test('a page touched lately goes last with every new page under it', async () =>
   assert.ok(last.ids.includes('top'), JSON.stringify(made));
   assert.deepEqual(last.ids.filter((id) => id.startsWith('k')).sort(), pages('k', 12).map((n) => n.id));
   assert.ok(made.length > 1, 'the other new pages go before: ' + JSON.stringify(made));
+});
+
+/**
+ * A page here and in the cloud, the notebook disconnected; here it goes to the trash and, while the reconnect is
+ * committed, is purged (or only goes to the trash then). Meanwhile the cloud holds the same text, a newer one from
+ * another device, or an older one (this device changed it while disconnected). `copy`: the page is a conflict copy.
+ * What each device ends with: the page as here (or undefined), and whether a page with the other device's text is there.
+ */
+async function reconnectWhile(what: 'purge' | 'trash', cloud: 'same' | 'newer' | 'older', copy: boolean) {
+  const provider = memoryProvider();
+  const stores: Array<Awaited<ReturnType<typeof openStoreWith>>> = [];
+  const make = async () => {
+    const backend = memoryBackend();
+    stores.push(await openStoreWith({ notes: {}, selectedId: null, expanded: [] }, backend, { saveDelay: 1e6 }));
+    return device(provider, [], backend);
+  };
+  const y = await make();
+  const x = await make();
+  const [here, there] = stores;
+  let id = here.create(null);
+  here.update(id, { title: 'Страница' });
+  await here.flush();
+  await y.engine.connect();
+  await x.engine.connect();
+  await settle(provider, [y, x]);
+  if (copy) {
+    // Both change the title before they exchange: a copy is made.
+    here.update(id, { title: 'Здесь' });
+    there.update(id, { title: 'Там' });
+    await Promise.all([here.flush(), there.flush()]);
+    await settle(provider, [y, x]);
+    id = Object.values(here.getSnapshot().notes).find((n) => n.conflictOf === id)!.id;
+  }
+  await y.engine.disconnect();
+  if (cloud === 'newer') {
+    there.update(id, { title: 'Новее, оттуда' });
+    await there.flush();
+    await settle(provider, [x]);
+  }
+  if (cloud === 'older') {
+    here.update(id, { title: 'Новее, здесь' });
+    await here.flush();
+  }
+  if (what === 'purge') {
+    here.trash(id);
+    await here.flush();
+  }
+  // After the first attempt read storage: that attempt is stale, and the next makes the last packet again.
+  const commit = y.backend.commitSync.bind(y.backend);
+  let first = true;
+  y.backend.commitSync = async (c: SyncCommit) => {
+    if (first) {
+      first = false;
+      if (what === 'purge') here.purge(id);
+      else here.trash(id);
+      await here.flush();
+    }
+    return commit(c);
+  };
+  await y.engine.connect();
+  await settle(provider, [y, x]);
+  await Promise.all([here.flush(), there.flush()]);
+  const end = (s: (typeof stores)[number]) => ({
+    page: s.getSnapshot().notes[id] ? { deleted: s.getSnapshot().notes[id].deletedAt !== null } : undefined,
+    newer: Object.values(s.getSnapshot().notes).some((n) => n.title === 'Новее, оттуда' && n.deletedAt === null),
+  });
+  return { here: end(here), there: end(there), pending: (await y.backend.readSync([], { pendingNotes: false })).pending };
+}
+
+for (const copy of [false, true]) {
+  for (const cloud of ['same', 'newer', 'older'] as const) {
+    test(`${copy ? 'a conflict copy' : 'a page'} purged while a reconnect is committed, the cloud holding ${cloud === 'same' ? 'the same text' : cloud === 'newer' ? 'a newer text from another device' : 'an older text'}: as on main`, async () => {
+      // As on main: the purge names this device's own version only, so an edit made elsewhere that it did not see
+      // comes back as a page.
+      const end = { page: undefined, newer: cloud === 'newer' };
+      assert.deepEqual(await reconnectWhile('purge', cloud, copy), { here: end, there: end, pending: [] });
+    });
+    test(`${copy ? 'a conflict copy' : 'a page'} moved to the trash while a reconnect is committed, the cloud holding ${cloud === 'same' ? 'the same text' : cloud === 'newer' ? 'a newer text from another device' : 'an older text'}: as on main`, async () => {
+      const end = { page: { deleted: true }, newer: cloud === 'newer' };
+      assert.deepEqual(await reconnectWhile('trash', cloud, copy), { here: end, there: end, pending: [] });
+    });
+  }
+}
+
+test('a page with many pages under it purged while a reconnect is committed stays purged with them, as on main', async () => {
+  const provider = memoryProvider();
+  const backend = memoryBackend();
+  const here = await openStoreWith({ notes: {}, selectedId: null, expanded: [] }, backend, { saveDelay: 1e6 });
+  const top = here.create(null);
+  here.update(top, { title: 'Ветка' });
+  const under = Array.from({ length: 9 }, (_, i) => {
+    const id = here.create(top);
+    here.update(id, { title: 'Под ней ' + i });
+    return id;
+  });
+  await here.flush();
+  const y = device(provider, [], backend);
+  const x = device(provider, []);
+  await y.engine.connect();
+  await x.engine.connect();
+  await settle(provider, [y, x]);
+  await y.engine.disconnect();
+  // Writes of ten pages each: none counts as touched lately, so the pages go in the packets before the last.
+  here.trash(top);
+  await here.flush();
+  const commit = backend.commitSync.bind(backend);
+  let first = true;
+  backend.commitSync = async (c: SyncCommit) => {
+    if (first) {
+      first = false;
+      here.purge(top);
+      await here.flush();
+    }
+    return commit(c);
+  };
+  await y.engine.connect();
+  await settle(provider, [y, x]);
+  for (const id of [top, ...under]) {
+    assert.equal(here.getSnapshot().notes[id], undefined, 'here: ' + id);
+    assert.equal((await shown(x))[id], undefined, 'there: ' + id);
+  }
 });

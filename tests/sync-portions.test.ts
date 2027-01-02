@@ -564,11 +564,12 @@ test('a first connection packs parents before their children: every prefix is a 
 });
 
 
-test('an import into a connected notebook goes in packets of about a portion', async () => {
+test('an import into a connected notebook goes in packets of about a portion, parents first', async () => {
   for (let seed = 1; seed <= 10; seed++) {
     const r = numbers(seed);
     const provider = memoryProvider();
-    const x = device(provider, [note('a', 'A')], 1 + Math.floor(r.next() * 600));
+    const portion = 1 + Math.floor(r.next() * 600);
+    const x = device(provider, [note('a', 'A')], portion);
     await x.engine.connect();
     await settle(provider, [x]);
     const before = await packets(provider);
@@ -580,7 +581,13 @@ test('an import into a connected notebook goes in packets of about a portion', a
     await settle(provider, [x]);
     const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
     assert.ok(after.length > 1, `seed ${seed}: in packets: ${after.length}`);
+    // A packet of more than one page holds about a portion at most: the pages' stored size.
+    const sizeOf = new Map(tree.map((n) => [n.id, new TextEncoder().encode(JSON.stringify(n)).length]));
+    for (const p of after) if (p.pages.length > 1) assert.ok(p.pages.reduce((sum, c) => sum + (sizeOf.get(c.id) ?? 0), 0) <= portion, `seed ${seed}: packet ${p.seq} over ${portion}`);
+    assert.deepEqual(new Set(after.flatMap((p) => p.pages.map((c) => c.id))), new Set(ids), `seed ${seed}: every page sent`);
+    // Parents before their children: after every prefix, no page of the import without its parent.
     const parents = new Map<string, string | null>([['a', null], ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
+    assert.deepEqual(orphans(before, after, parents), [], `seed ${seed}: parents first`);
   }
 });
 
@@ -635,15 +642,25 @@ test('a letter typed at every attempt, joining or storing, also with a listed fi
       return false;
     };
     for (const [id, parent] of parents) if (shown(x)[id] && !looped(id)) assert.equal(shown(x)[id].parentId, parent, `seed ${seed}: ${mode}${open ? ', a file unread' : ''}: ${id}`);
-    assert.deepEqual(x.backend.data.pending.size, 0, `seed ${seed}: everything sent`);
+    assert.deepEqual(x.backend.data.pending.size, 0, `seed ${seed}: everything stored`);
+    // Sent: the last version of every page in the packets that went up is the page as it is here, the letters too.
+    const sent = new Map<string, Note>();
+    for (const p of [...after].sort((a, b) => a.seq - b.seq)) for (const c of p.pages) if ('note' in c) sent.set(c.id, c.note);
+    for (const n of tree) {
+      const here = shown(x)[n.id];
+      assert.ok(sent.has(n.id), `seed ${seed}: ${n.id} sent`);
+      assert.equal(sent.get(n.id)!.blocks[0].text, here.blocks[0].text, `seed ${seed}: ${n.id} as it is here`);
+      if (!looped(n.id)) assert.equal(sent.get(n.id)!.parentId, here.parentId, `seed ${seed}: ${n.id} where it is here`);
+    }
   }
 });
 
 /**
  * X and Y share page p. Y writes new pages under p in one write, as an import does, and an edit of p: in the
  * same write (`split` false: one packet, as on main), or as a save of its own with small portions (`split`: p
- * goes last, and the new pages under it with it). Y's upload is cut after its first packet; X, which purged or
- * moved p meanwhile, reads that much, then the rest. What X and Y end with, and Y's packets.
+ * goes last, and the new pages under it with it, so it is one packet all the same). An upload of Y's is cut after
+ * its first packet; X, which purged or moved p meanwhile, reads that much, then the rest. What X and Y end with,
+ * and Y's packets.
  */
 async function sharedLast(split: boolean, how: 'purge' | 'move') {
   return withIds('dddd', async () => {
@@ -674,17 +691,18 @@ async function sharedLast(split: boolean, how: 'purge' | 'move') {
     await settle(provider, [x, y]);
     // A copy is named after the own packet that lost: its number is taken out inside the notes as well.
     const plain = (d: Device) => JSON.parse(JSON.stringify(shown(d)).replace(/~([A-Za-z0-9_-]+)\.\d+/g, '~$1'));
-    return { x: plain(x), y: plain(y) };
+    return { x: plain(x), y: plain(y), own: (await packets(provider)).filter((p) => p.device.startsWith('bbbb') && p.pages.some((c) => c.id === 'p')) };
   });
 }
 
-test('a page the cloud holds, typed in after new pages were written under it, ends where one packet puts it, when another device purged or moved it meanwhile', async () => {
+test('a page the cloud holds, typed in after new pages were written under it, goes in one packet with them and ends where one packet puts it, when another device purged or moved it meanwhile', async () => {
   for (const how of ['purge', 'move'] as const) {
     const once = await sharedLast(false, how);
     const apart = await sharedLast(true, how);
     assert.deepEqual(once.x, once.y, how);
     assert.deepEqual(apart.x, apart.y, how);
     assert.deepEqual(apart.x, once.x, how);
+    assert.deepEqual(apart.own.map((p) => p.pages.map((c) => c.id).sort()), [[...Array.from({ length: 12 }, (_, i) => 'n' + String(i).padStart(2, '0')), 'p']], how);
   }
 });
 
@@ -912,7 +930,7 @@ test('random histories of paired moves of pages the replica holds, with new page
   }
 });
 
-test('a new page under a page another device made, then typing in that page: a device catching up in batches keeps the new page where it was put', async () => {
+test('a new page under a page another device made, then typing in that page: a device catching up in batches shows the new page only with its parent, and an edit there keeps it where it was put', async () => {
   const provider = memoryProvider();
   const open = (d: Device) => openStoreWith({ notes: {}, selectedId: null, expanded: [] }, d.backend, { saveDelay: 1e6 });
   const z = device(provider, []);
@@ -945,11 +963,13 @@ test('a new page under a page another device made, then typing in that page: a d
     await sy.flush();
   }
   await y.engine.sync();
-  // Z catches up and edits the new page as soon as it shows, between two batches.
+  // Z catches up and edits the new page as soon as it shows: it goes in one packet with the parent's change, which
+  // waits for the packet that made the parent.
   let edited = false;
   for (let i = 0; i < 4 && !edited; i++) {
     await z.engine.sync();
     if (seen.getSnapshot().notes[kid]) {
+      assert.ok(seen.getSnapshot().notes[parent], 'shown with its parent');
       seen.update(kid, { title: 'Новая, правка Z' });
       edited = true;
     }

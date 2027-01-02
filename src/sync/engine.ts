@@ -1152,6 +1152,8 @@ export class SyncEngine {
       let replica = Replica.create(device);
       /** The notes here, as the reads of the attempts showed them. */
       let raws = new Map<string, unknown>();
+      /** Each page as an attempt before showed it, for one purged since (see `prior`). */
+      const seen = new Map<string, unknown>();
       /** The pending ids, as the reads of the attempts showed them: one the log covers shows those marked since. */
       let pending = new Set<string>();
       let written: string | undefined;
@@ -1189,10 +1191,22 @@ export class SyncEngine {
           const got = new Map(read.notes);
           for (const id of since) {
             pending.add(id);
+            if (raws.has(id)) seen.set(id, raws.get(id));
             if (got.has(id)) raws.set(id, got.get(id));
             else raws.delete(id);
           }
-        } else [raws, pending] = [new Map(read.notes), new Set(read.pending)];
+        } else {
+          for (const [id, raw] of raws) seen.set(id, raw);
+          [raws, pending] = [new Map(read.notes), new Set(read.pending)];
+        }
+        // A page purged since an attempt before showed it: the own version it had then goes first, and the purge
+        // on top of it, as a commit that went on from that attempt would have it. The purge names that version
+        // alone, nothing of the cloud's: an edit made elsewhere that it did not see wins over it.
+        const prior = (ids: Iterable<string>, holds: (id: string) => boolean) => {
+          const out: Record<string, unknown> = Object.create(null);
+          for (const id of ids) if (!raws.has(id) && pending.has(id) && seen.has(id) && !holds(id)) out[id] = parseRaw(seen.get(id));
+          return out;
+        };
         if (!own || !since || since.some((id) => own!.ids.has(id) && !alone(id))) {
           replica = Replica.create(device);
           // Ids are data: no prototype to meet one.
@@ -1207,7 +1221,9 @@ export class SyncEngine {
           last = lastOf(read.recent, pending, Object.keys(changes), () => false, (id) => parentIn(changes[id]));
           for (const id of last) delete changes[id];
           own = { made: [], ids: new Set(Object.keys(changes)), rejected: new Set(), records: new Set() };
-          for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)) {
+          const before = prior(Object.keys(changes), () => false);
+          const earlier = Object.keys(before).length ? [replica.commit(before as Record<string, Note | null>, this.seed, this.earlier)] : [];
+          for (const r of [...earlier.map((r) => ({ ...r, bytes: r.packet ? encodePacket(r.packet) : undefined })), ...await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)]) {
             if (r.packet) own.made.push({ packet: r.packet, bytes: r.bytes! });
             for (const id of r.delta.records) own.records.add(id);
             for (const id of r.rejected) own.rejected.add(id);
@@ -1231,8 +1247,10 @@ export class SyncEngine {
         // (accepted): only shipped text can lose.
         const lastChanges: Record<string, unknown> = Object.create(null);
         for (const id of last) lastChanges[id] = raws.has(id) ? parseRaw(raws.get(id)) : null;
+        const shown = prior(last, (id) => !!mine.record(id));
+        const pre = Object.keys(shown).length ? mine.commit(shown as Record<string, Note | null>, this.seed, this.earlier) : null;
         const made = mine.commit(lastChanges as Record<string, Note | null>, this.seed, this.earlier);
-        const got = replica.receive(made.packet ? [made.packet] : []);
+        const got = replica.receive([pre?.packet, made.packet].filter((p): p is Packet => !!p));
         // Whether a page is not a valid one: its latest packaging says.
         const left = new Set([...[...own.rejected].filter((id) => !last.has(id)), ...made.rejected]);
         const copies = [...theirs, got].map((r) => r.packet).filter((p): p is Packet => !!p);
@@ -1284,6 +1302,7 @@ export class SyncEngine {
           if (o.record !== undefined) putRecords.push([PAGE + id, o.record]);
         }
         for (const p of own.made) putRecords.push([outKey(p.packet), p.bytes]);
+        if (pre?.packet) putRecords.push([outKey(pre.packet), encodePacket(pre.packet)]);
         if (made.packet) putRecords.push([outKey(made.packet), encodePacket(made.packet)]);
         for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
         const keep = new Set([STATE, ...putRecords.map(([key]) => key)]);
