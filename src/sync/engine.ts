@@ -22,11 +22,11 @@
 // Cleanup keeps the folder from growing for ever, and a deletion is a loss to every other device, healed as
 // above. So a round first writes a recovery snapshot R of all this device applied, proved before it goes up (a
 // replica built from its bytes alone holds the same notes and versions) and read back with the same bytes; R then
-// rests a day. After that, if R reads the same and a full listing shows it, one go of removals within one debt
-// window: the packets R covers, then the snapshots R covers, the newest of each maker read for all of its. Never
-// R, nor the newest packet of a device id (the place rule below reads it), nor the files of a maker with two copies
-// of a name that differ, nor a name of no known kind. An edit or an error stops it; the next round, with a new R,
-// comes a day later at the earliest.
+// rests a day. After that, if R reads the same and a full listing shows it, one go of removals without a pause,
+// within one debt window: the packets R covers, then the snapshots R covers, each read. Never R, nor the newest
+// packet R covers of a device id (the place rule below reads it), nor the files of a maker with two copies of a
+// name that differ, nor a name of no known kind. An edit, an error, the cap or the window stops the go, and it never
+// resumes: what is left goes a day later under the same R. The next round, with a new R, comes a day after the last.
 //
 // A restored backup or a copied profile would go on under the id of the original, and two devices under one
 // id make versions nobody can tell apart. So a copy is recognised before it makes anything: the state keeps
@@ -156,20 +156,21 @@ type State = {
 type Recovery = { name: string; clock: Clock };
 
 /**
- * A cleanup round: its R (file id, name, what it covers, when it was written, its length and checksum), when its
- * first removal went, and how many went.
+ * A cleanup round: its R (file id, name, what it covers, its length and checksum), when it was written or the last go
+ * of removals stopped with files left, and when the go under way began (0: none).
  */
-type Round = { id: string; name: string; clock: Clock; at: number; size: number; sum: string; started: number; removed: number };
+type Round = { id: string; name: string; clock: Clock; at: number; size: number; sum: string; started: number };
 
 /**
  * Why the last look at cleanup did nothing more, or what it did: off; busy (something unsent or pending, a debt, a
  * read left); few (packets since the newest recovery snapshot); later (the day after a round); refused (R did not
  * prove); failed (R could not be written); resting; unlisted (the listing does not show R yet); gone (R missing or
- * changed: the round ends); cut (an edit or an error stopped the removals); done (the round ended).
+ * changed: the round ends); cut (an edit, an error, the cap or the window stopped the removals with files left: the
+ * same R goes on a rest later); done (the round ended).
  */
 export type CleanupReport = {
   why: 'off' | 'busy' | 'few' | 'later' | 'refused' | 'failed' | 'resting' | 'unlisted' | 'gone' | 'cut' | 'done';
-  /** Removals of the round under way, or of the last one. */
+  /** Removals of the last go. */
   removed: number;
 };
 
@@ -1852,7 +1853,7 @@ export class SyncEngine {
           undo = work.checkpoint();
           // Another place: a copy, which goes on under a new id before it makes anything. Packets under this id,
           // listed or named as a base, that it did not make (a restored backup): its numbers are taken, so it goes
-          // on under a new id too. Cleanup keeps the newest packet of every id, so a deletion never hides one.
+          // on under a new id too. Cleanup keeps the newest packet R covers of every id, so a deletion never hides one.
           const device = work.device;
           const taken = Math.max(pulled.listed[device] ?? 0, tops([...pulled.packets, ...work.waiting()])[device] ?? 0, ...pulled.takes.map((t) => t.clock[device] ?? 0));
           if ((state.place ?? null) !== this.place || taken > (work.applied()[device] ?? 0)) {
@@ -2116,16 +2117,18 @@ export class SyncEngine {
     if (!last.clean && total(this.replica!.applied()) - Math.max(0, ...Object.values(last.recs).map((r) => Number(of(r)[1]))) < this.cleanup!.above) {
       return void (this.cleaned.why = 'few');
     }
-    if (f?.bound !== 'this' || f.unsent || this.dirty) return void (this.cleaned.why = 'busy');
+    if (f?.bound !== 'this' || f.due || this.dirty || this.stale) return void (this.cleaned.why = 'busy');
     // Storage as it is now, read without acting on it: another connection or engine is the next exchange's to meet.
     const read = await this.load(signal);
     this.alive(signal);
     const state = readState(read);
-    if (state?.account !== this.account || state.gen !== this.gen) return void (this.cleaned.why = 'busy');
+    if (state?.account !== this.account || state.gen !== this.gen || read.pending.some((id) => !state.rejected.includes(id))) {
+      return void (this.cleaned.why = 'busy');
+    }
     const { above, rest } = this.cleanup!;
     const time = this.now();
     const round = state.clean ?? null;
-    // A round that removes already goes on beside the debt its own removals open: what goes is decided by R.
+    // A go the app was closed in is stopped even beside the debt its own removals open.
     if (!round?.started && (state.debt || Object.values(state.files).some((x) => !x.failed))) return void (this.cleaned.why = 'busy');
     if (!round) {
       const replica = this.replica!;
@@ -2134,7 +2137,7 @@ export class SyncEngine {
       // A time further away than a rest comes from a wrong clock.
       const at = state.cleanAt ?? 0;
       if (time < at && at - time <= rest) return void (this.cleaned.why = 'later');
-      return this.begin(state, signal);
+      return this.begin(state, read.revision, signal);
     }
     // Written "later" than now by more than a rest: a clock set back; the rest starts again from now.
     if (round.at - time > rest) return void (await this.keep({ clean: { ...round, at: time } }, signal), (this.cleaned.why = 'resting'));
@@ -2148,7 +2151,7 @@ export class SyncEngine {
    * bytes, and stored as a live recovery snapshot with its checksum. Whatever fails, nothing is removed, and the
    * next try is a rest later; an R that went up and reads otherwise is removed at once.
    */
-  private async begin(state: State, signal: AbortSignal) {
+  private async begin(state: State, revision: SyncRead['revision'], signal: AbortSignal) {
     const { rest } = this.cleanup!;
     const replica = this.replica!;
     const clock = replica.applied();
@@ -2158,7 +2161,10 @@ export class SyncEngine {
       await this.keep({ cleanAt: this.now() + rest }, signal);
     };
     const text = encodeSnapshot(replica.snapshot());
-    if (!(await this.proves(text, replica, state, signal))) return later('refused');
+    const proved = await this.proves(text, replica, state, revision, signal);
+    // A note written meanwhile is the next exchange's: no refusal.
+    if (proved === 'moved') return void (this.cleaned.why = 'busy');
+    if (!proved) return later('refused');
     let file: CloudFile;
     try {
       file = await this.cloud.create(name, new TextEncoder().encode(text), signal);
@@ -2183,14 +2189,17 @@ export class SyncEngine {
     const sum = await this.slices(checksum(text), signal);
     const stored = await this.keep((now) => ({
       recs: { ...now.recs, [file.id]: { name, clock } },
-      clean: { id: file.id, name, clock, at: this.now(), size: text.length, sum, started: 0, removed: 0 },
+      clean: { id: file.id, name, clock, at: this.now(), size: text.length, sum, started: 0 },
     }), signal);
     // Not stored (storage moved): R is an ordinary recovery snapshot, and a later round dominates it.
     this.cleaned = { why: stored ? 'resting' : 'busy', removed: 0 };
   }
 
-  /** Whether `text`, a snapshot of `replica`, gives back alone what the replica and storage hold here. */
-  private async proves(text: string, replica: Replica, state: State, signal: AbortSignal) {
+  /**
+   * Whether `text`, a snapshot of `replica`, gives back alone what the replica and storage hold here; 'moved' when
+   * a note was written since `revision`, which the replica does not hold yet.
+   */
+  private async proves(text: string, replica: Replica, state: State, revision: SyncRead['revision'], signal: AbortSignal): Promise<boolean | 'moved'> {
     const parsed = parseSnapshot(text);
     if (!parsed.ok) return false;
     const proof = await this.slices(Replica.loading(replica.device, parsed.value), signal);
@@ -2198,6 +2207,7 @@ export class SyncEngine {
     // The notes storage shows, a page that cannot be sent left aside.
     const read = await this.load(signal, 'all', { records: [], pendingNotes: false });
     this.alive(signal);
+    if (read.revision !== revision || this.dirty || this.stale) return 'moved';
     const shown = new Map(read.notes);
     const skip = new Set(state.rejected);
     return this.slices((function* () {
@@ -2211,27 +2221,28 @@ export class SyncEngine {
   }
 
   /**
-   * The removals of a round, R having rested: R shown by a full listing (the cursor stays as it is) and reading as
-   * written. The packets R covers, then, with none of those left, the snapshots it covers; at most
-   * `most` in all, inside the window after the first, stopped by an edit or an error. What is left waits for the
-   * next round.
+   * One go of removals, R having rested: R shown by a full listing (the cursor stays as it is) and reading as
+   * written. The packets R covers, then the snapshots it covers, all chosen before the first removal, so that the go
+   * has no pause; at most `most`, inside the window after the first, stopped by an edit or an error. A go never
+   * resumes, as another device settles its debt once removals are quiet a minute: files left wait a rest, and the
+   * same R goes on then. A go the app was closed in counts as stopped.
    */
   private async remove(state: State, round: Round, signal: AbortSignal) {
-    const { most } = this.cleanup!;
-    const end = async (why: CleanupReport['why'], removed = round.removed) => {
+    const { most, rest } = this.cleanup!;
+    const end = async (why: CleanupReport['why'], removed = 0) => {
       this.cleaned = { why, removed };
-      await this.keep({ clean: null, cleanAt: this.now() + this.cleanup!.rest }, signal);
+      await this.keep({ clean: null, cleanAt: this.now() + rest }, signal);
     };
-    const time = this.now();
-    if (round.started && (time - round.started > CLEAN_WINDOW || round.started > time) || round.removed >= most) return end('done');
+    const stop = async (removed: number) => {
+      this.cleaned = { why: 'cut', removed };
+      await this.keep({ clean: { ...round, at: this.now(), started: 0 } }, signal);
+    };
+    if (round.started) return stop(0);
     const listing = await this.drain(null, signal);
     const removed = new Set(listing.removed);
     const byName = new Map<string, string[]>();
-    let shown = false;
     for (const f of listing.files) {
-      if (removed.has(f.id)) continue;
-      if (f.id === round.id) shown = true;
-      else if (!(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
+      if (!removed.has(f.id) && !(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
     }
     // Read again by id, not as the state remembers it: a larger recovery snapshot of this device drops R from the
     // live ones there, and R still covers what it covers. Gone, the round ends; not listed yet, it waits.
@@ -2240,52 +2251,40 @@ export class SyncEngine {
       return null;
     });
     if (back === null || back.length !== round.size || (await this.slices(checksum(back), signal)) !== round.sum) return end('gone');
-    if (!shown) return void (this.cleaned.why = 'unlisted');
+    if (!byName.get(round.name)?.includes(round.id)) return void (this.cleaned.why = 'unlisted');
     const { packets, clash } = await this.packetsToGo(byName, round, signal);
-    const snapshots = packets.length ? [] : await this.snapshotsToGo(byName, round, state, clash, signal);
-    if (!packets.length && !snapshots.length) return end('done');
-    let started = round.started;
-    if (!started) {
-      started = this.now();
-      if (!(await this.keep({ clean: { ...round, started } }, signal))) return void (this.cleaned.why = 'busy');
-    }
-    let count = round.removed;
-    const go = async (ids: string[]) => {
-      for (const id of ids) {
-        if (count >= most || this.now() - started > CLEAN_WINDOW) return false;
-        if (this.dirty) return false;
-        try {
-          await this.cloud.remove(id, signal);
-        } catch (e) {
-          if (signal.aborted) throw e;
-          return false;
-        }
-        this.alive(signal);
-        count++;
+    // Snapshots are read only when the packets leave room for them.
+    const full = packets.length >= most;
+    const doomed = full ? packets : [...packets, ...(await this.snapshotsToGo(byName, round, state, clash, signal))];
+    if (!doomed.length) return end('done');
+    const started = this.now();
+    if (!(await this.keep({ clean: { ...round, started } }, signal))) return void (this.cleaned.why = 'busy');
+    let count = 0;
+    for (const id of doomed) {
+      if (count >= most || this.now() - started > CLEAN_WINDOW || this.dirty || this.stale) return stop(count);
+      try {
+        await this.cloud.remove(id, signal);
+      } catch (e) {
+        if (signal.aborted) throw e;
+        return stop(count);
       }
-      return true;
-    };
-    // The packets first; once they are gone, the snapshots R replaces, from the same listing.
-    let all = await go(packets.length ? packets : snapshots);
-    if (all && packets.length) all = await go(await this.snapshotsToGo(byName, round, state, clash, signal));
-    if (all || count >= most || this.now() - started > CLEAN_WINDOW) return end('done', count);
-    this.cleaned = { why: 'cut', removed: count };
-    await this.keep({ clean: { ...round, started, removed: count } }, signal);
+      this.alive(signal);
+      count++;
+    }
+    return full ? stop(count) : end('done', count);
   }
 
   /**
-   * What a round removes, from the names listed: the packets R covers (copies with other bytes, the newest packet of
-   * each device id and devices that are no ids left out); with none of those, the snapshots R covers. The
-   * housekeeping snapshots of a maker are read newest first until one R covers: a device's clock only grows, so the
-   * older ones go with it, unread. A recovery snapshot goes only under R in a strict order, so that two rounds never remove each other's R.
-   * Whatever of a maker has copies of one name that differ is kept: two devices ran under its id.
+   * What a round removes, from the names listed: the packets R covers, but for copies with other bytes, the newest
+   * packet R covers of each device id (the place rule reads it) and devices that are no ids. Whatever of a maker has
+   * copies of one name that differ is kept, R's own name included: two devices ran under its id.
    */
   private async packetsToGo(byName: Map<string, string[]>, round: Round, signal: AbortSignal) {
     const clock = round.clock;
     const top: Clock = {};
     for (const name of byName.keys()) {
       const p = PACKET.exec(name);
-      if (p) top[p[1]] = Math.max(top[p[1]] ?? 0, Number(p[2]));
+      if (p && Number(p[2]) <= (clock[p[1]] ?? 0)) top[p[1]] = Math.max(top[p[1]] ?? 0, Number(p[2]));
     }
     const clash = new Set<string>();
     const copiesAlike = async (ids: string[]) => {
@@ -2304,17 +2303,20 @@ export class SyncEngine {
     };
     for (const [name, ids] of byName) {
       const maker = PACKET.exec(name)?.[1] ?? (SNAPSHOT.exec(name) ?? RECOVERY.exec(name))?.[2];
-      if (maker && ids.length > 1 && !(await copiesAlike(ids))) clash.add(maker);
+      if (maker && !clash.has(maker) && ids.length > 1 && !(await copiesAlike(ids))) clash.add(maker);
     }
     const packets: string[] = [];
     for (const [name, ids] of byName) {
       const p = PACKET.exec(name);
-      if (p && isDevice(p[1]) && !clash.has(p[1]) && Number(p[2]) <= (clock[p[1]] ?? 0) && Number(p[2]) < top[p[1]]) packets.push(...ids);
+      if (p && isDevice(p[1]) && !clash.has(p[1]) && Number(p[2]) < (top[p[1]] ?? 0)) packets.push(...ids);
     }
     return { packets, clash };
   }
 
-  /** The snapshots a round removes once no packet R covers is left: see packetsToGo. */
+  /**
+   * The snapshots a round removes: the housekeeping ones R covers, and the recovery ones R covers in a strict order,
+   * so that two rounds never remove each other's R; none of a maker in `clash`.
+   */
   private async snapshotsToGo(byName: Map<string, string[]>, round: Round, state: State, clash: Set<string>, signal: AbortSignal) {
     const clock = round.clock;
     const snapshots: string[] = [];
@@ -2326,23 +2328,13 @@ export class SyncEngine {
       this.alive(signal);
       return isSnapshot(snap) ? snap.clock : null;
     };
-    // Per maker, newest first, until one R covers: that one and every older one go, unread.
-    const byMaker = new Map<string, string[]>();
-    for (const name of byName.keys()) {
+    // Every housekeeping snapshot is read: two installs under one id make clocks that do not grow one from the other.
+    for (const [name, ids] of byName) {
       const m = SNAPSHOT.exec(name);
-      if (m && !clash.has(m[2])) byMaker.set(m[2], [...(byMaker.get(m[2]) ?? []), name]);
-    }
-    for (const names of byMaker.values()) {
-      names.sort((x, y) => Number(SNAPSHOT.exec(y)![1]) - Number(SNAPSHOT.exec(x)![1]));
-      for (let i = 0; i < names.length; i++) {
-        let covered = true;
-        for (const id of byName.get(names[i])!) {
-          const c = await readClock(id);
-          covered &&= !!c && covers(clock, c);
-        }
-        if (!covered) continue;
-        for (const name of names.slice(i)) snapshots.push(...byName.get(name)!);
-        break;
+      if (!m || clash.has(m[2])) continue;
+      for (const id of ids) {
+        const c = await readClock(id);
+        if (c && covers(clock, c)) snapshots.push(id);
       }
     }
     for (const [name, ids] of byName) {
