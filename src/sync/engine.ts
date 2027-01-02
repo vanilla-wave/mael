@@ -153,8 +153,8 @@ type State = {
   gone?: { cursor: string | null; since: number };
   /**
    * A time of its own in ms, by which `since` is measured: each exchange an hour or more after the last step
-   * (`stepped`, the highest wall time seen) adds the time since, at most four hours. It runs no faster than real
-   * time: a clock set back and right again adds nothing, one set ahead four hours at most.
+   * (`stepped`, the highest wall time seen) adds the time since, at most four hours, until a listing answers. It
+   * runs no faster than real time: a clock set back and right again adds nothing, one set ahead four hours at most.
    */
   followed?: number;
   stepped?: number;
@@ -1984,7 +1984,8 @@ export class SyncEngine {
         const elsewhere = (state.place ?? null) !== this.place;
         const now = this.now();
         const { anew, ids } = this.remember(state, pulled, read, memory);
-        const { followed, stepped } = step(state, now, anew);
+        // Once a listing answers, nothing asks for the own time: it stops until the memory begins anew.
+        const { followed, stepped } = anew || !this.trusted(state) ? step(state, now, anew) : { followed: state.followed!, stepped: state.stepped! };
         const gone = { cursor: pulled.cursor, since: anew ? followed : state.gone!.since };
         const next = this.settle({
           ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,

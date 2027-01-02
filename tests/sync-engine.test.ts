@@ -6171,8 +6171,11 @@ test('an expired cursor, a state from before, a feed an older version read, a re
 
 test("a wrong clock moves the engine's own time four hours at most: ahead once, back and right again, or to and fro", async () => {
   for (const how of ['ahead', 'back', 'to and fro'] as const) {
+    // A device whose memory does not answer yet: its own time still steps.
     const c = cloud();
-    const [d] = await dayOld(c, ['mine']);
+    const d = await device(c, { quiet: 60_000 }, { mine: plain('mine') });
+    await d.engine.connect();
+    await follow([d], DAY);
     const followed = stateOf(d).followed;
     if (how === 'ahead') {
       clock.now += 2 * DAY;
@@ -6426,8 +6429,11 @@ test('a record of removals lost while a debt waits: the listing cannot answer, a
 });
 
 test('the memory that begins within an hour of a step counts that part of the hour: no listing answers before three days', async () => {
+  // A device whose memory does not answer yet, so that its own time steps every hour.
   const c = cloud();
-  const [d] = await dayOld(c, ['mine']);
+  const d = await device(c, { quiet: 60_000 }, { mine: plain('mine') });
+  await d.engine.connect();
+  await follow([d], DAY);
   await follow([d], 3600_000);
   // 55 minutes after the last step the record is found lost: the memory begins anew.
   clock.now += 55 * 60_000;
@@ -6513,6 +6519,31 @@ test('a listing kept for a debt whose commit failed is not taken for a new windo
   await judge([d]);
   assert.equal(await snapshotsIn(c), 1);
   assert.equal(stored((await newcomer(c)).backend), stored(d.backend));
+});
+
+test('the own time steps only until a listing answers, and again once the memory begins anew', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  const followed = stateOf(d).followed;
+  const commit = d.backend.commitSync.bind(d.backend);
+  let steps = 0;
+  d.backend.commitSync = async (change) => {
+    const state = change.putRecords?.find(([key]) => key === 'state')?.[1];
+    if (state && JSON.parse(state).followed !== followed) steps++;
+    return commit(change);
+  };
+  await follow([d], DAY);
+  assert.equal(stateOf(d).followed, followed, 'no step once it answers');
+  assert.equal(steps, 0);
+  d.backend.commitSync = commit;
+  // The record is lost: with the next removal the memory begins anew, and the time steps again.
+  d.backend.data.records.delete('gone');
+  await unrelatedRemoval(c);
+  await d.engine.sync();
+  const begun = stateOf(d).followed;
+  assert.equal(stateOf(d).gone.since, begun);
+  await follow([d], 8 * 3600_000);
+  assert.ok(stateOf(d).followed - begun >= 7 * 3600_000, 'steps again');
 });
 
 test('a debt the live recovery snapshots cover needs no listing', async () => {
