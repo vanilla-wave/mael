@@ -7031,12 +7031,22 @@ test('once a listing answers, the own time makes no commit of its own, and a bat
   await edit(d, (s) => s.update('mine', { title: 'later' }));
   clock.now += 12 * 3600_000;
   await d.engine.sync();
+  // The feed reports the same removal again, beside a new one: the first report keeps its date.
+  const changes = c.provider.changes;
+  let again = true;
+  c.provider.changes = async (cursor, signal) => {
+    const page = await changes(cursor, signal);
+    if (cursor === null || !again) return page;
+    again = false;
+    return { ...page, removed: [...page.removed, other.id] };
+  };
   await unrelatedRemoval(c);
   await d.engine.sync();
+  c.provider.changes = changes;
+  assert.ok(!again, 'reported again');
   const batches = JSON.parse(d.backend.data.records.get('gone')!) as Array<[number, string[]]>;
   assert.equal(batches[0][0], at, 'the first batch keeps its date');
-  assert.ok(batches[0][1].includes(other.id));
-  assert.equal(batches.length, 2);
+  assert.deepEqual(batches.map(([, ids]) => ids.includes(other.id)), [true, false], 'and the id is in it alone');
 });
 
 test('an app opened once a day comes to trust a listing in about six days', async () => {
