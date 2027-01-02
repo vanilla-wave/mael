@@ -6574,7 +6574,7 @@ test('a packet the listing does not show yet, added by the feed after it, is the
   assert.equal(stateOf(d).debt, null);
 });
 
-test('a listing kept for a debt whose commit failed is not taken for a new window: a removal after it is judged anew', async () => {
+test('a judgement that gave up after another engine committed: a new window after it is judged anew, and the loss healed', async () => {
   const c = cloud();
   const [d] = await dayOld(c, ['mine']);
   await edit(d, (s) => s.update('mine', { title: 'v2' }));
@@ -6582,25 +6582,30 @@ test('a listing kept for a debt whose commit failed is not taken for a new windo
   await unrelatedRemoval(c);
   await d.engine.sync();
   clock.now += 61_000;
+  // The commit of the judgement meets another engine's commit: it gives up, the window stays marked.
   const commit = d.backend.commitSync.bind(d.backend);
   let stale = 0;
   d.backend.commitSync = async (change) => {
     const state = change.putRecords?.find(([key]) => key === 'state')?.[1];
     if (!stale && state && JSON.parse(state).debt === null && stateOf(d).debt) {
       stale++;
+      d.backend.data.records.set('state', JSON.stringify({ ...stateOf(d), gen: 'other' }));
       throw new StaleWrite();
     }
     return commit(change);
   };
   await d.engine.sync();
+  d.backend.commitSync = commit;
   assert.equal(stale, 1);
-  // Its packets go: the clock owed stays the same, the window is new.
+  assert.ok(stateOf(d).debt, 'given up: still owed');
+  // Its packets go before it judges again: the clock owed stays the same, the window is new.
   await lose(c, (f) => f.name.startsWith(`p.${stateOf(d).device}.`));
+  const before = listings(c);
   await judge([d]);
+  assert.equal(listings(c) - before, 1, 'the new window is listed for');
   assert.equal(await snapshotsIn(c), 1);
   assert.equal(stored((await newcomer(c)).backend), stored(d.backend));
 });
-
 test('the own time steps only until a listing answers, and again once the memory begins anew', async () => {
   const c = cloud();
   const [d] = await dayOld(c, ['mine']);
@@ -6655,7 +6660,7 @@ test('a recovery snapshot removed while the cursor had expired gives nothing to 
   assert.deepEqual(namesOf(await newcomer(c)), ['x1', 'x2']);
 });
 
-test('a listing kept for a debt is not taken for one judged later at the same time', async () => {
+test('a debt judged later at the very same time is judged anew: nothing of the earlier listing stands for it', async () => {
   const c = cloud();
   const [d] = await dayOld(c, ['mine']);
   const t = clock.now;
