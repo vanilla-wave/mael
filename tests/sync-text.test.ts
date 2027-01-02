@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SyncState, SyncStatus } from '../src/sync/engine';
-import { lastSynced, syncWords } from '../src/ui/syncText';
+import { lastSynced, syncWords, connectingWords } from '../src/ui/syncText';
 
 const STATES: SyncState[] = ['off', 'synced', 'working', 'offline', 'signin', 'full', 'account', 'update', 'damaged'];
 const status = (state: SyncState, more: Partial<SyncStatus> = {}): SyncStatus => ({ state, synced: null, unsent: 0, ...more });
@@ -56,7 +56,9 @@ test('working says that changes are unsent, never how many pages: unsent counts 
   const after = { synced: 1 };
   assert.match(syncWords(status('working', { ...after, unsent: 1 }), title).detail, /Ещё не все изменения отправлены в Google Drive\./);
   assert.doesNotMatch(syncWords(status('working', { ...after, unsent: 3 }), title).detail, /\d/);
+  assert.match(syncWords(status('offline', { ...after, unsent: 5 }), title).detail, /^Есть неотправленные изменения\./);
   assert.doesNotMatch(syncWords(status('offline', { ...after, unsent: 5 }), title).detail, /\d/);
+  assert.doesNotMatch(syncWords(status('offline', after), title).detail, /неотправленные/);
   assert.equal(syncWords(status('working', after), title).detail, '');
 });
 
@@ -70,6 +72,18 @@ test('the first exchange has words of its own: it may take long, and nothing nee
   assert.match(syncWords(status('working', { unsent: 40 }), title, 'browser').detail, /Если закрыть вкладку[^.]*\. Остальные отправятся, когда вы снова войдёте в Google\./);
   assert.doesNotMatch(first.detail, /\d/);
   assert.equal(syncWords(status('working', { synced: 1, unsent: 40 }), title).title, 'Идёт синхронизация…');
+  // Nothing stored to send yet: no promise about what stays sent.
+  assert.deepEqual([syncWords(status('working'), title).title, syncWords(status('working'), title).detail], ['Идёт синхронизация…', '']);
+});
+
+test('while connecting, before the connection is stored: closing the tab or the app leaves nothing connected', () => {
+  const tab = connectingWords('browser');
+  assert.equal(tab.title, 'Подключение…');
+  assert.match(tab.detail, /не закрывайте вкладку: иначе подключать придётся заново/);
+  assert.match(connectingWords('app').detail, /не закрывайте mael: иначе подключать придётся заново/);
+  assert.match(tab.detail, /Заметки на этом устройстве останутся\./);
+  assert.equal(tab.retry, false);
+  assert.equal(tab.attention, false);
 });
 
 test('syncing now is offered only where it can help; another account leads to disconnecting', () => {

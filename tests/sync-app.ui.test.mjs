@@ -99,14 +99,14 @@ const uploads = (request) => request.method() === 'POST' && new URL(request.url(
 
 /**
  * A browser profile of the test build, with Google and Drive faked. `net.down` cuts Google's API off;
- * `net.hold`, a promise, holds uploads until it settles.
+ * `net.hold`, a promise, holds uploads until it settles; `net.fail`, a status, answers uploads with it.
  */
 async function profile(t, { clock = false } = {}) {
   const context = await browser.newContext({ locale: 'ru-RU', viewport: { width: 1280, height: 850 } });
   context.setDefaultTimeout(10000);
   const errors = [];
   const outside = [];
-  const net = { down: false, hold: null };
+  const net = { down: false, hold: null, fail: 0 };
   context.on('page', (page) => page.on('pageerror', (e) => errors.push(e.message)));
   context.on('request', (request) => {
     if (!request.url().startsWith(base + '/')) outside.push(request.url());
@@ -127,6 +127,7 @@ async function profile(t, { clock = false } = {}) {
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
     if (net.down) return route.abort('internetdisconnected');
     if (net.hold && uploads(request)) await net.hold;
+    if (net.fail && uploads(request)) return route.fulfill({ status: net.fail, headers: CORS, body: '' });
     const url = new URL(request.url());
     const headers = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => ['authorization', 'content-type'].includes(name)));
     const answer = await fetch(drive.origin + url.pathname + url.search, {
@@ -544,7 +545,7 @@ test('edits unsent for long show a quiet sign', async (t) => {
   await page.getByRole('link', { name: /^Пространство «/ }).click();
   await sign.waitFor();
   await sign.click();
-  await settings(page).getByText('Нет связи с Google Drive', { exact: true }).waitFor();
+  await settings(page).getByText('Есть неотправленные изменения', { exact: false }).waitFor();
 });
 
 test('a disconnect that fails after the settings closed says so in a toast; one about a connection that is gone says nothing', async (t) => {
@@ -844,6 +845,25 @@ test('a held Enter on "Отмена" closes the confirmation for good; a card ch
   await asked.getByRole('button', { name: 'Отмена' }).click();
   await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
   assert.match(await page.evaluate(() => document.activeElement?.textContent ?? ''), /^Синхронизируйте заметки/);
+});
+
+test('a first exchange that failed and waits can be hurried: "Синхронизировать сейчас" is there once the connecting is over', async (t) => {
+  const { page, net } = await profile(t);
+  await openSettings(page);
+  await allow(await signInWindow(page, 'Подключить Google Drive'));
+  await button(page, 'Подключить').waitFor({ timeout: 15000 });
+  net.fail = 503;
+  await button(page, 'Подключить').click();
+  // The connection is stored, nothing reached the cloud, and the engine waits before it tries again.
+  await page.waitForFunction((handle) => {
+    const { status } = window[handle].view();
+    return status.state === 'working' && status.synced === null && status.unsent > 0;
+  }, HANDLE, { timeout: 15000 });
+  await settings(page).getByText('Первая синхронизация…', { exact: true }).waitFor();
+  await button(page, 'Синхронизировать сейчас').waitFor({ timeout: 15000 });
+  net.fail = 0;
+  await button(page, 'Синхронизировать сейчас').click();
+  await until(page, 'synced');
 });
 
 test('a cloud of a newer version before connecting asks to update mael, with no retry', async (t) => {

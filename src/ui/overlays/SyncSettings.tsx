@@ -11,7 +11,7 @@ import { UpdateNeeded } from '../../sync/engine';
 import { CloudError } from '../../sync/provider';
 import { useUi } from '../context';
 import { Button, FOCUS_RETURN, Tap } from '../primitives';
-import { lastSynced, pages, syncWords } from '../syncText';
+import { connectingWords, lastSynced, pages, syncWords } from '../syncText';
 import { desktop, font, isTouchScreen, isWeb, themed, untitled, useTheme } from '../theme';
 import { useSyncView } from '../useSync';
 
@@ -120,10 +120,11 @@ export function SyncSection({ sync, reveal, leading }: { sync: CloudSync; reveal
     if (!Object.hasOwn(notes, id)) return null;
     return notes[id].title.trim() || firstLine(notes[id]) || untitled;
   };
-  // Confirmed, and storage does not show the connection yet.
-  const words = making && view.status.state === 'off'
-    ? { title: 'Подключение…', detail: '', step: null, retry: false, attention: false, alarm: false } as const
-    : syncWords(view.status, title, isWeb && !desktop ? 'browser' : 'app');
+  const where = isWeb && !desktop ? 'browser' : 'app';
+  // Confirmed, and the connection is not stored yet: until it is, nothing is unsent.
+  const words = making && (view.status.state === 'off' || (view.status.state === 'working' && view.status.synced === null && view.status.unsent === 0))
+    ? connectingWords(where)
+    : syncWords(view.status, title, where);
   // The archive is a precaution, not the way out: it never leads.
   const lead = (card === 'start' && !problem?.final) || card === 'offer' || words.step === 'signin' || words.step === 'disconnect' || (words.step === 'page' && !!view.status.page);
   useEffect(() => leading?.(lead), [lead]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -416,8 +417,9 @@ export function SyncSection({ sync, reveal, leading }: { sync: CloudSync; reveal
   // While connecting, before storage knows the account, the offer's.
   const account = view.account ?? making?.account ?? null;
   const synced = lastSynced(view.status.synced, Date.now());
-  // Connecting, or the first exchange: nothing for "Синхронизировать сейчас" to hurry.
-  const first = !!making || (view.status.state === 'working' && view.status.synced === null);
+  // While connecting, nothing for "Синхронизировать сейчас" to hurry. Once pressed, it stays until its exchange
+  // is over, whatever status that brings, so that no other button comes under the finger.
+  const syncing = busy === 'sync' || (words.retry && !making);
   /** The status's own way out leads; "Отключить" then steps back. */
   const main = words.step === 'signin' ? !signingIn : words.step === 'page' ? !!damagedPage : !!words.step;
   return (
@@ -434,7 +436,7 @@ export function SyncSection({ sync, reveal, leading }: { sync: CloudSync; reveal
         {words.step === 'signin' && <Button label="Войти снова" kind="primary" disabled={held} onPress={() => void signIn()} style={[big, fill]} />}
         {signingIn && <Button label="Отмена" onPress={() => live.current.signIn?.abort()} style={[big, fill]} />}
         {words.step === 'page' && damagedPage && <Button label="Открыть страницу" kind="primary" onPress={() => openPage(damagedPage)} style={[big, fill]} />}
-        {words.retry && !first && <Button label="Синхронизировать сейчас" disabled={held || !!making} onPress={() => void syncNow()} style={[big, fill]} />}
+        {syncing && <Button label="Синхронизировать сейчас" disabled={held || !!making} onPress={() => void syncNow()} style={[big, fill]} />}
         {words.step === 'archive' && <Button label="Сохранить архив…" onPress={openArchive} style={[big, fill]} />}
         <Button label={leaving ? 'Отключение…' : 'Отключить'} kind={words.step === 'disconnect' ? 'primary' : main ? 'ghost' : 'secondary'}
           disabled={leaving} onPress={() => confirmDisconnect()} style={[big, fill]} />

@@ -69,140 +69,143 @@ const started = Date.now();
 
 let work = null;
 let dist = process.env.DIST;
-if (!dist) {
-  work = await mkdtemp(path.join(tmpdir(), 'mael-sync-shots-build-'));
-  dist = path.join(work, 'dist');
-  const env = { ...process.env, TMPDIR: work, EXPO_NO_TELEMETRY: '1', EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: 'test.apps.googleusercontent.com', EXPO_PUBLIC_MAEL_SYNC_HANDLE: '1' };
-  const run = promisify(execFile);
-  await run(process.execPath, [path.join(root, 'node_modules/expo/bin/cli'), 'export', '--platform', 'web', '--output-dir', dist, '--max-workers', '3'], { cwd: root, env, maxBuffer: 64 << 20 });
-  await run(process.execPath, [path.join(root, 'scripts/offline.mjs'), '--dist', dist], { cwd: root, env });
-}
-const bundled = await build({ entryPoints: [path.join(root, 'tests/fake-drive.ts')], bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent' });
-const { FakeDrive } = await import('data:text/javascript,' + encodeURIComponent(bundled.outputFiles[0].text));
-const drive = await new FakeDrive().start();
-const server = webServer(dist + '/').listen(0, '127.0.0.1');
-await once(server, 'listening');
-const base = 'http://127.0.0.1:' + server.address().port;
-const browser = await chromium.launch();
-
-const FOLDER = { name: 'mael', mimeType: 'application/vnd.google-apps.folder', appProperties: { mael: 'sync-folder' } };
-const folder = () => [...drive.files.values()].find((f) => f.mimeType === FOLDER.mimeType) ?? drive.add(FOLDER);
-function freshCloud() {
-  drive.files.clear();
-  drive.rules.length = 0;
-  drive.user = { ...ALICE };
-}
-
-/** A browser profile: `net.down` cuts Google's API off; `net.hold`, a promise, holds uploads, `net.list` the listing. */
-async function profile() {
-  const context = await browser.newContext({ locale: 'ru-RU', viewport: { width: 1280, height: 850 } });
-  context.setDefaultTimeout(20000);
-  await context.clock.install();
-  await context.addInitScript(FORCE);
-  const net = { down: false, hold: null, list: null };
-  await context.route('https://accounts.google.com/**', (route) => {
-    const url = new URL(route.request().url());
-    if (url.pathname === '/gsi/client') return route.fulfill({ contentType: 'text/javascript', body: FAKE_GIS });
-    if (url.pathname === '/o/oauth2/v2/auth') return route.fulfill({ contentType: 'text/html', body: consent(drive.token) });
-    return route.fulfill({ status: 404 });
-  });
-  await context.route('https://www.googleapis.com/**', async (route) => {
-    const request = route.request();
-    if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
-    if (net.down) return route.abort('internetdisconnected');
-    const url = new URL(request.url());
-    if (net.hold && request.method() !== 'GET' && url.pathname.startsWith('/upload/')) await net.hold;
-    if (net.list && (url.pathname.startsWith('/drive/v3/files') || url.pathname.startsWith('/drive/v3/changes'))) await net.list;
-    const headers = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => ['authorization', 'content-type', 'content-range', 'x-upload-content-length'].includes(name)));
-    const answer = await fetch(drive.origin + url.pathname + url.search, {
-      method: request.method(), headers, body: ['GET', 'HEAD'].includes(request.method()) ? undefined : request.postDataBuffer(),
-    });
-    return route.fulfill({ status: answer.status, headers: { ...Object.fromEntries(answer.headers), ...CORS }, body: Buffer.from(await answer.arrayBuffer()) }).catch(() => {});
-  });
-  const page = await context.newPage();
-  await page.goto(base);
-  await page.getByText('Сохранено', { exact: true }).waitFor();
-  return { context, page, net };
-}
-/** A promise and its release. */
-function gate() {
-  let open;
-  const held = new Promise((resolve) => (open = resolve));
-  return [held, open];
-}
-
-const settings = (page) => page.getByRole('dialog', { name: 'Рабочее пространство' });
-const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
-const status = (page) => page.evaluate(() => window.maelSync.view().status);
-const until = (page, state) => page.waitForFunction((state) => {
-  const s = window.maelSync.view().status;
-  return s.state === state && (state !== 'synced' || s.unsent === 0);
-}, state, { timeout: 20000, polling: 50 });
-async function openSettings(page) {
-  if (await settings(page).count()) return;
-  await page.getByRole('button', { name: 'Настройки пространства' }).click();
-  await settings(page).getByText('Синхронизация', { exact: true }).waitFor();
-}
-async function closeSettings(page) {
-  if (!(await settings(page).count())) return;
-  await page.keyboard.press('Escape');
-  await settings(page).waitFor({ state: 'detached' });
-}
-async function signInWindow(page, name) {
-  const popup = page.waitForEvent('popup');
-  await button(page, name).click();
-  return popup;
-}
-async function allow(popup) {
-  const closed = popup.waitForEvent('close');
-  await popup.getByRole('button', { name: 'Allow' }).click();
-  await closed;
-}
-async function rename(page, to) {
-  const title = page.getByRole('textbox', { name: 'Название' });
-  await title.fill(to);
-  await page.getByText('Сохранено', { exact: true }).waitFor();
-}
-const frames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-
-/** The section in sight: its end, and its label too when the card is not taller than the window. */
-async function reveal(page) {
-  await page.evaluate(() => {
-    const dialog = document.querySelector('[role=dialog][aria-label="Рабочее пространство"]');
-    const label = dialog && [...dialog.querySelectorAll('[role=heading]')].find((el) => el.textContent === 'Синхронизация');
-    if (!label) return;
-    label.parentElement.scrollIntoView({ block: 'end' });
-    let box = label.parentElement.parentElement;
-    while (box && !(box.scrollHeight > box.clientHeight && getComputedStyle(box).overflowY !== 'visible')) box = box.parentElement;
-    if (box && label.getBoundingClientRect().top < box.getBoundingClientRect().top) label.scrollIntoView({ block: 'start' });
-  });
-}
-
-let count = 0;
-/** Every size and theme of the page as it is; `before` runs after each resize (a hover, say). */
-async function shot(page, name, { before, section = true } = {}) {
-  for (const [size, width, height] of SIZES) {
-    await page.setViewportSize({ width, height });
-    await frames(page);
-    if (section) await reveal(page);
-    if (before) await before();
-    for (const scheme of ['light', 'dark']) {
-      await page.emulateMedia({ colorScheme: scheme });
-      await frames(page);
-      await page.waitForTimeout(120);
-      await page.screenshot({ path: path.join(out, `${name}.${size}.${scheme}.png`) });
-      count++;
-    }
-  }
-  await page.setViewportSize({ width: 1280, height: 850 });
-  await page.emulateMedia({ colorScheme: 'light' });
-  await frames(page);
-}
-const forced = (page, status, account = ALICE) =>
-  page.evaluate(([status, account]) => window.force({ status: { synced: Date.now() - 3 * 3600_000, unsent: 0, ...status }, account: account && { id: account.permissionId, email: account.emailAddress } }), [status, account]);
-const unforced = (page) => page.evaluate(() => window.force(undefined));
-
+let drive = null;
+let server = null;
+let browser = null;
+// From here on, whatever fails, the build folder, the fake Drive, the server and the browser go.
 try {
+  if (!dist) {
+    work = await mkdtemp(path.join(tmpdir(), 'mael-sync-shots-build-'));
+    dist = path.join(work, 'dist');
+    const env = { ...process.env, TMPDIR: work, EXPO_NO_TELEMETRY: '1', EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: 'test.apps.googleusercontent.com', EXPO_PUBLIC_MAEL_SYNC_HANDLE: '1' };
+    const run = promisify(execFile);
+    await run(process.execPath, [path.join(root, 'node_modules/expo/bin/cli'), 'export', '--platform', 'web', '--output-dir', dist, '--max-workers', '3'], { cwd: root, env, maxBuffer: 64 << 20 });
+    await run(process.execPath, [path.join(root, 'scripts/offline.mjs'), '--dist', dist], { cwd: root, env });
+  }
+  const bundled = await build({ entryPoints: [path.join(root, 'tests/fake-drive.ts')], bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'silent' });
+  const { FakeDrive } = await import('data:text/javascript,' + encodeURIComponent(bundled.outputFiles[0].text));
+  drive = await new FakeDrive().start();
+  server = webServer(dist + '/').listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = 'http://127.0.0.1:' + server.address().port;
+  browser = await chromium.launch();
+
+  const FOLDER = { name: 'mael', mimeType: 'application/vnd.google-apps.folder', appProperties: { mael: 'sync-folder' } };
+  const folder = () => [...drive.files.values()].find((f) => f.mimeType === FOLDER.mimeType) ?? drive.add(FOLDER);
+  function freshCloud() {
+    drive.files.clear();
+    drive.rules.length = 0;
+    drive.user = { ...ALICE };
+  }
+
+  /** A browser profile: `net.down` cuts Google's API off; `net.hold`, a promise, holds uploads, `net.list` the listing. */
+  async function profile() {
+    const context = await browser.newContext({ locale: 'ru-RU', viewport: { width: 1280, height: 850 } });
+    context.setDefaultTimeout(20000);
+    await context.clock.install();
+    await context.addInitScript(FORCE);
+    const net = { down: false, hold: null, list: null };
+    await context.route('https://accounts.google.com/**', (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/gsi/client') return route.fulfill({ contentType: 'text/javascript', body: FAKE_GIS });
+      if (url.pathname === '/o/oauth2/v2/auth') return route.fulfill({ contentType: 'text/html', body: consent(drive.token) });
+      return route.fulfill({ status: 404 });
+    });
+    await context.route('https://www.googleapis.com/**', async (route) => {
+      const request = route.request();
+      if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
+      if (net.down) return route.abort('internetdisconnected');
+      const url = new URL(request.url());
+      if (net.hold && request.method() !== 'GET' && url.pathname.startsWith('/upload/')) await net.hold;
+      if (net.list && (url.pathname.startsWith('/drive/v3/files') || url.pathname.startsWith('/drive/v3/changes'))) await net.list;
+      const headers = Object.fromEntries(Object.entries(request.headers()).filter(([name]) => ['authorization', 'content-type', 'content-range', 'x-upload-content-length'].includes(name)));
+      const answer = await fetch(drive.origin + url.pathname + url.search, {
+        method: request.method(), headers, body: ['GET', 'HEAD'].includes(request.method()) ? undefined : request.postDataBuffer(),
+      });
+      return route.fulfill({ status: answer.status, headers: { ...Object.fromEntries(answer.headers), ...CORS }, body: Buffer.from(await answer.arrayBuffer()) }).catch(() => {});
+    });
+    const page = await context.newPage();
+    await page.goto(base);
+    await page.getByText('Сохранено', { exact: true }).waitFor();
+    return { context, page, net };
+  }
+  /** A promise and its release. */
+  function gate() {
+    let open;
+    const held = new Promise((resolve) => (open = resolve));
+    return [held, open];
+  }
+
+  const settings = (page) => page.getByRole('dialog', { name: 'Рабочее пространство' });
+  const button = (page, name) => settings(page).getByRole('button', { name, exact: true });
+  const until = (page, state) => page.waitForFunction((state) => {
+    const s = window.maelSync.view().status;
+    return s.state === state && (state !== 'synced' || s.unsent === 0);
+  }, state, { timeout: 20000, polling: 50 });
+  async function openSettings(page) {
+    if (await settings(page).count()) return;
+    await page.getByRole('button', { name: 'Настройки пространства' }).click();
+    await settings(page).getByText('Синхронизация', { exact: true }).waitFor();
+  }
+  async function closeSettings(page) {
+    if (!(await settings(page).count())) return;
+    await page.keyboard.press('Escape');
+    await settings(page).waitFor({ state: 'detached' });
+  }
+  async function signInWindow(page, name) {
+    const popup = page.waitForEvent('popup');
+    await button(page, name).click();
+    return popup;
+  }
+  async function allow(popup) {
+    const closed = popup.waitForEvent('close');
+    await popup.getByRole('button', { name: 'Allow' }).click();
+    await closed;
+  }
+  async function rename(page, to) {
+    const title = page.getByRole('textbox', { name: 'Название' });
+    await title.fill(to);
+    await page.getByText('Сохранено', { exact: true }).waitFor();
+  }
+  const frames = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  /** The section in sight: its end, and its label too when the card is not taller than the window. */
+  async function reveal(page) {
+    await page.evaluate(() => {
+      const dialog = document.querySelector('[role=dialog][aria-label="Рабочее пространство"]');
+      const label = dialog && [...dialog.querySelectorAll('[role=heading]')].find((el) => el.textContent === 'Синхронизация');
+      if (!label) return;
+      label.parentElement.scrollIntoView({ block: 'end' });
+      let box = label.parentElement.parentElement;
+      while (box && !(box.scrollHeight > box.clientHeight && getComputedStyle(box).overflowY !== 'visible')) box = box.parentElement;
+      if (box && label.getBoundingClientRect().top < box.getBoundingClientRect().top) label.scrollIntoView({ block: 'start' });
+    });
+  }
+
+  let count = 0;
+  /** Every size and theme of the page as it is; `before` runs after each resize (a hover, say). */
+  async function shot(page, name, { before, section = true } = {}) {
+    for (const [size, width, height] of SIZES) {
+      await page.setViewportSize({ width, height });
+      await frames(page);
+      if (section) await reveal(page);
+      if (before) await before();
+      for (const scheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme: scheme });
+        await frames(page);
+        await page.waitForTimeout(120);
+        await page.screenshot({ path: path.join(out, `${name}.${size}.${scheme}.png`) });
+        count++;
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 850 });
+    await page.emulateMedia({ colorScheme: 'light' });
+    await frames(page);
+  }
+  const forced = (page, status, account = ALICE) =>
+    page.evaluate(([status, account]) => window.force({ status: { synced: Date.now() - 3 * 3600_000, unsent: 0, ...status }, account: account && { id: account.permissionId, email: account.emailAddress } }), [status, account]);
+  const unforced = (page) => page.evaluate(() => window.force(undefined));
+
   // The first device: the whole flow, and every status.
   freshCloud();
   const a = await profile();
@@ -379,8 +382,8 @@ try {
 
   console.log(`${count} screenshots in ${out}, ${Math.round((Date.now() - started) / 1000)} s`);
 } finally {
-  await browser.close();
-  server.close();
-  await drive.stop();
+  await browser?.close();
+  server?.close();
+  await drive?.stop();
   if (work) await rm(work, { recursive: true, force: true });
 }

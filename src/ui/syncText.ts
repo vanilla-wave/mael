@@ -35,8 +35,9 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string 
     case 'synced':
       return { ...calm, title: 'Всё синхронизировано', detail: '' };
     case 'working':
-      // Never a full exchange yet: the first one, which takes long on a large notebook.
-      if (status.synced === null) {
+      // Never a full exchange yet, and something stored to send: the first one, which takes long on a large
+      // notebook. Before the connection is stored nothing is unsent: see connectingWords.
+      if (status.synced === null && status.unsent > 0) {
         const later = where === 'browser'
           ? 'Если закрыть вкладку, отправленные заметки останутся в Google Drive. Остальные отправятся, когда вы снова войдёте в Google.'
           : 'Если закрыть mael, отправленные заметки останутся в Google Drive. Остальные отправятся, когда вы снова откроете mael.';
@@ -45,7 +46,11 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string 
       // `unsent` counts pages and packets together: how many pages, it does not say.
       return { ...calm, title: 'Идёт синхронизация…', detail: status.unsent > 0 ? 'Ещё не все изменения отправлены в Google Drive.' : '' };
     case 'offline':
-      return { ...calm, title: 'Нет связи с Google Drive', detail: 'Изменения сохраняются на этом устройстве и отправятся, когда связь вернётся.' };
+      return {
+        ...calm, title: 'Нет связи с Google Drive',
+        detail: status.unsent > 0 ? 'Есть неотправленные изменения. Они сохранены на этом устройстве и отправятся, когда связь вернётся.'
+          : 'Изменения сохраняются на этом устройстве и отправятся, когда связь вернётся.',
+      };
     case 'signin':
       return {
         title: 'Нужно снова войти в Google',
@@ -87,6 +92,19 @@ export function syncWords(status: SyncStatus, pageTitle: (id: string) => string 
     case 'off':
       return { ...calm, title: 'Синхронизация выключена', detail: '', retry: false };
   }
+}
+
+/**
+ * "Подключить" was pressed and the connection is not stored yet: the device reads the cloud. Closed now,
+ * the tab or the app leaves nothing connected.
+ */
+export function connectingWords(where: 'browser' | 'app' = 'app'): SyncWords {
+  const stay = where === 'browser' ? 'не закрывайте вкладку' : 'не закрывайте mael';
+  return {
+    title: 'Подключение…', step: null, retry: false, attention: false, alarm: false,
+    detail: 'mael читает заметки из Google Drive. Это может занять время. Настройки можно закрыть, но ' + stay
+      + ': иначе подключать придётся заново. Заметки на этом устройстве останутся.',
+  };
 }
 
 const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
