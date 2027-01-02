@@ -213,6 +213,8 @@ const clock = () => globalThis.performance?.now() ?? Date.now();
 /** A page nobody sees: browsers hold its timers back to once a second or a minute, and nobody waits for it. */
 const hidden = () => (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === 'hidden';
 const MAX_BACKOFF = 10 * 60_000;
+/** The longest wait after exchanges that typing outran: an edit waits no longer for an import that waits. */
+const OUTRUN_WAIT = 30_000;
 /** Packets read per exchange: what was read is stored before the next batch. */
 const BATCH = 50;
 const FIRST_RELIST = 5000;
@@ -264,65 +266,35 @@ function treeOrder(ids: readonly string[], parentOf: (id: string) => string | nu
 const LATELY = 8;
 
 /**
- * Of `ids` (what a commit packages), those that go in its last packet. The rule: a page goes last only with every
- * page under it, and in store() every page the replica holds goes last (`held`); so the packets before hold
- * whole new branches and nothing else, and a reader after any of them sees of the commit either nothing or all
- * that one packet would show, beside new branches that arrive complete.
+ * Of `ids` (what a commit packages), those that go in its last packet: what is made again when the commit has to be
+ * repeated, with every page written since, while the packets before it stand. In store() every page the replica
+ * holds (`held`), together: a change of them is never cut. The pending pages a person touched lately, marked by one
+ * of the last writes storage logs (`recent`) that marked few pages: they are the ones typed in next. And every page
+ * under one of those: a reader who holds a part of the commit sees fewer pages there without their parent, and an
+ * edit there moves fewer pages for good, as random histories show.
  *
- * What goes last beyond that only decides what is made again: when a commit has to be repeated the last packet
- * is made again, with every page written since, and the packets before it stand. So the pending pages a person
- * touched lately (marked by one of the last writes storage logs, `recent`, that marked few pages) go last too. A
- * page another device may hold is packed once, as it is at the end: one on top of an earlier version of its own
- * could make a copy a single one does not; so a page written since that an earlier packet holds is packed there
- * at most once: packed anew, it is in the last one. A new page (`fresh`: no reader can hold it) touched lately
- * goes last with its branch, except where it may go on top of its earlier version (`alone`): those branches take
- * about `budget` bytes at most (or one page alone), the largest go before, and written since, such a page is
- * packed again on top, where nothing meets it, once more at each attempt at most.
+ * A page another device may hold is packed once, as it is at the end: one on top of an earlier version of its own
+ * could make a copy a single one does not. So a page written since that an earlier packet holds is packed there at
+ * most once: packed anew, it is in the last one. A new page may go on top of its earlier version (see `alone`).
  */
 function lastOf(
-  recent: SyncRead['recent'], pending: ReadonlySet<string>, ids: readonly string[], has: (id: string) => boolean, parentOf: (id: string) => string | null,
-  sizeOf: (id: string) => number, budget: number, fresh: (id: string) => boolean, alone: (id: string) => boolean, held: (id: string) => boolean,
+  recent: SyncRead['recent'], pending: ReadonlySet<string>, ids: readonly string[], held: (id: string) => boolean, parentOf: (id: string) => string | null,
 ): Set<string> {
-  const lately = new Set(recent.flatMap((marked) => (marked && marked.length <= LATELY ? marked : [])).filter((id) => pending.has(id) && has(id)));
-  const last = new Set([...lately].filter((id) => !fresh(id)));
-  for (const id of ids) if (held(id)) last.add(id);
-  // Per page, the highest new page touched lately it is under, or itself; null: none.
-  const top = new Map<string, string | null>();
-  const topOf = (id: string) => {
-    const chain: string[] = [];
-    let found: string | null = null;
-    for (let cur: string | null = id; cur !== null && has(cur) && !chain.includes(cur); cur = parentOf(cur)) {
-      if (top.has(cur)) {
-        found = top.get(cur)!;
-        break;
-      }
-      chain.push(cur);
-    }
-    for (let i = chain.length - 1; i >= 0; i--) top.set(chain[i], (found ??= lately.has(chain[i]) && fresh(chain[i]) ? chain[i] : null));
-    return top.get(id) ?? null;
-  };
-  const groups = new Map<string, { ids: string[]; size: number }>();
-  for (const id of ids) {
-    const t = topOf(id);
-    if (t === null) continue;
-    const g = groups.get(t) ?? groups.set(t, { ids: [], size: 0 }).get(t)!;
-    g.ids.push(id);
-    g.size += sizeOf(id);
-  }
-  const kept = [...groups].filter(([t]) => alone(t)).map(([, g]) => g).sort((a, b) => a.size - b.size);
-  let total = kept.reduce((sum, g) => sum + g.size, 0);
-  while (total > budget && kept.length && !(kept.length === 1 && kept[0].ids.length === 1)) total -= kept.pop()!.size;
-  for (const g of [...kept, ...[...groups].filter(([t]) => !alone(t)).map(([, g]) => g)]) for (const id of g.ids) last.add(id);
-  // Closed downward: per page, whether it is under one that goes last.
+  const lately = new Set(recent.flatMap((marked) => (marked && marked.length <= LATELY ? marked : [])));
+  const last = new Set(ids.filter((id) => held(id) || (lately.has(id) && pending.has(id))));
+  // Per page, whether it is under one that goes last.
+  const among = new Set(ids);
   const under = new Map<string, boolean>();
   for (const id of ids) {
     const chain: string[] = [];
+    const seen = new Set<string>();
     let found = false;
-    for (let cur: string | null = id; cur !== null && has(cur) && !chain.includes(cur); cur = parentOf(cur)) {
+    for (let cur: string | null = id; cur !== null && among.has(cur) && !seen.has(cur); cur = parentOf(cur)) {
       if (last.has(cur) || under.has(cur)) {
         found = last.has(cur) || under.get(cur)!;
         break;
       }
+      seen.add(cur);
       chain.push(cur);
     }
     for (const c of chain) under.set(c, found);
@@ -331,11 +303,15 @@ function lastOf(
   return last;
 }
 
+/** The parent a raw note names, or null. */
+const parentIn = (note: unknown) =>
+  note && typeof note === 'object' && typeof (note as { parentId?: unknown }).parentId === 'string' ? (note as { parentId: string }).parentId : null;
+
 /**
- * Whether no reader can hold a page yet, so that no version of it meets one of another device's and no page may
- * name it before it comes: neither the replica nor anything pulled (waiting packets included) knows it, and it is
- * no example page, which every device starts with. A listed file left unread may hold it all the same: then none
- * may go on top of its earlier version (see lastOf).
+ * Whether no reader can hold a page yet, so that no version of it meets one of another device's: neither the
+ * replica nor anything pulled (waiting packets included) knows it, and it is no example page, which every device
+ * starts with. A listed file left unread may hold it all the same: then none may go on top of its earlier version
+ * (`alone`, see lastOf).
  */
 function unshared(known: (id: string) => boolean, packets: readonly Packet[], snapshots: readonly SyncSnapshot[], seed: Record<string, Note>) {
   const elsewhere = new Set<string>();
@@ -355,10 +331,6 @@ function leftUnread(files: Record<string, Listed>, packets: readonly Packet[]) {
     return !p || !read.has(p[1] + '.' + p[2]);
   });
 }
-
-/** The parent a raw note names, or null. */
-const parentIn = (note: unknown) =>
-  note && typeof note === 'object' && typeof (note as { parentId?: unknown }).parentId === 'string' ? (note as { parentId: string }).parentId : null;
 
 /**
  * What a commit writes for each page, kept between the attempts of one commit. A value is kept only as the
@@ -1117,8 +1089,8 @@ export class SyncEngine {
     return Math.min(MAX_BACKOFF, 2000 * 2 ** Math.min(this.failures++, 12)) * (0.5 + this.random() / 2);
   }
 
-  private backoff() {
-    this.backoffAt = this.now() + this.delay();
+  private backoff(most = MAX_BACKOFF) {
+    this.backoffAt = this.now() + Math.min(most, this.delay());
     // Replaces any exchange scheduled sooner.
     this.clear();
     this.kick(0);
@@ -1232,7 +1204,7 @@ export class SyncEngine {
             }
           })(), signal);
           for (const id of pending) if (!raws.has(id)) changes[id] = null;
-          last = lastOf(read.recent, pending, Object.keys(changes), (id) => Object.hasOwn(changes, id), (id) => parentIn(changes[id]), (id) => size(raws.get(id)), this.portion, fresh, alone, () => false);
+          last = lastOf(read.recent, pending, Object.keys(changes), () => false, (id) => parentIn(changes[id]));
           for (const id of last) delete changes[id];
           own = { made: [], ids: new Set(Object.keys(changes)), rejected: new Set(), records: new Set() };
           for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)) {
@@ -1422,7 +1394,7 @@ export class SyncEngine {
     if (moved) {
       this.replica = null;
       // Outrun by typing twice in a row: the next waits, longer each time, as after a failure, not at once.
-      return this.outrun >= 2 ? this.backoff() : this.kick(0);
+      return this.outrun >= 2 ? this.backoff(OUTRUN_WAIT) : this.kick(0);
     }
     if (failure || !stored) return;
     this.failures = 0;
@@ -1767,19 +1739,16 @@ export class SyncEngine {
   }
 
   /**
-   * Commits `changes`, pages the replica does not hold yet, to `replica` in packets of about `portion` bytes,
-   * each page whole, parents before their children, so that a reader of the first packets never holds a page
-   * without its parent. Pages it holds go in the last packet, together (see join and store). A pause after each
-   * packet; each is encoded as it is made. Nothing is stored here.
+   * Commits `changes`, pages the replica does not hold yet, to `replica` in packets of about `portion` bytes, each
+   * page whole, parents before their children. A reader may see a part of them for a while: a page there without its
+   * parent is shown elsewhere and keeps its place (src/core); in this order it meets fewer of them. Pages the replica
+   * holds go in the last packet, together (see join and store). A pause after each packet; each is encoded as it is
+   * made. Nothing is stored here.
    */
   private async packaged(replica: Replica, changes: Record<string, unknown>, sizeOf: (id: string) => number, signal: AbortSignal) {
-    const parentOf = (id: string) => {
-      const n = changes[id] as { parentId?: unknown } | null;
-      return n && typeof n === 'object' && typeof n.parentId === 'string' ? n.parentId : null;
-    };
     const portions: string[][] = [[]];
     let total = 0;
-    for (const id of treeOrder(Object.keys(changes), parentOf)) {
+    for (const id of treeOrder(Object.keys(changes), (id) => parentIn(changes[id]))) {
       const s = sizeOf(id);
       if (portions[portions.length - 1].length && total + s > this.portion) [portions[portions.length], total] = [[], 0];
       portions[portions.length - 1].push(id);
@@ -1871,10 +1840,8 @@ export class SyncEngine {
           const known = new Set(Object.keys(changes).filter((id) => work!.record(id)));
           const fresh = unshared((id) => known.has(id), [...pulled.packets, ...work.waiting()], pulled.takes, this.seed);
           const alone = pulled.error || pulled.racy || leftUnread(pulled.files, pulled.packets) ? () => false : fresh;
-          // Every page the replica holds goes last, together: a change of them is never cut, as with one packet. Cut,
-          // the packets before could meet a cycle of old and new parents, which the replica breaks by moving a page
-          // back. The packets before hold new pages alone, parents first, none under a page that goes last.
-          last = lastOf(read.recent, pending, Object.keys(changes), (id) => Object.hasOwn(changes, id), (id) => parentIn(changes[id]), (id) => size(raws.get(id)), this.portion, fresh, alone, (id) => known.has(id));
+          // Every page the replica holds goes last, together: a change of them is never cut, as with one packet.
+          last = lastOf(read.recent, pending, Object.keys(changes), (id) => known.has(id), (id) => parentIn(changes[id]));
           const first: Record<string, unknown> = Object.create(null);
           for (const id of Object.keys(changes)) if (!last.has(id)) first[id] = changes[id];
           own = { results: [], ids: new Set(Object.keys(first)), rejected: new Set(), alone };

@@ -1,6 +1,6 @@
 // Joining packages the pages here into several packets of about `portion` bytes, made in memory with a pause
-// after each, parents before their children; then one storage commit, as one packet was. Pages the replica
-// holds go together in the last packet. Whatever the number of packets, own pages meet the cloud's as
+// after each; then one storage commit, as one packet was. Pages the replica holds go together in the last packet.
+// A reader may see a part of them for a while; every page ends where it was put. Whatever the number of packets, own pages meet the cloud's as
 // concurrent versions, and the notes, copies and ids are those of one packet. Other commits (an import) go in
 // packets of about `portion` bytes too.
 import assert from 'node:assert/strict';
@@ -517,38 +517,6 @@ test('a save at every pause while the packets are made: the join ends, nothing l
   assert.deepEqual(shown(z), shown(y));
 });
 
-/**
- * Pages in `own`, the packets of one device, that come before their parent where that parent is in `own` too. A
- * reader that does not hold the parent yet (catching up, it has not read the device that made it) would meet the
- * page without it, whatever `before` holds: none may.
- */
-function beforeParent(own: readonly Packet[]) {
-  const first = new Map<string, number>();
-  const parents = new Map<string, string | null>();
-  for (const p of [...own].sort((a, b) => a.seq - b.seq)) {
-    for (const c of p.pages) {
-      if ((first.get(c.id) ?? Infinity) > p.seq) first.set(c.id, p.seq);
-      parents.set(c.id, 'note' in c ? c.note.parentId : null);
-    }
-  }
-  // A loop of parents has no order: its pages are left out.
-  const looped = (id: string) => {
-    const seen = new Set<string>();
-    for (let cur: string | null | undefined = id; cur != null && parents.has(cur); cur = parents.get(cur)) {
-      if (seen.has(cur)) return true;
-      seen.add(cur);
-    }
-    return false;
-  };
-  const found: string[] = [];
-  for (const p of own) {
-    for (const c of p.pages) {
-      const parent = 'note' in c ? c.note.parentId : null;
-      if (parent && (first.get(parent) ?? 0) > p.seq && !looped(c.id)) found.push(`${c.id} (packet ${p.seq}) before ${parent} (packet ${first.get(parent)})`);
-    }
-  }
-  return found;
-}
 
 /**
  * After every prefix of `own`, read in order by a reader that holds `before`: pages whose parent is in the
@@ -578,7 +546,7 @@ function orphans(before: readonly Packet[], own: readonly Packet[], parents: Map
   return found;
 }
 
-test('every prefix of a large first connection is a closed tree: no page comes before its parent', async () => {
+test('a first connection packs parents before their children: every prefix is a closed tree', async () => {
   for (let seed = 1; seed <= 30; seed++) {
     const r = numbers(seed);
     const ids = Array.from({ length: 25 }, (_, i) => 'q' + String(i).padStart(2, '0'));
@@ -595,7 +563,8 @@ test('every prefix of a large first connection is a closed tree: no page comes b
   }
 });
 
-test('an import into a connected notebook goes in packets of about a portion, every prefix a closed tree', async () => {
+
+test('an import into a connected notebook goes in packets of about a portion', async () => {
   for (let seed = 1; seed <= 10; seed++) {
     const r = numbers(seed);
     const provider = memoryProvider();
@@ -612,11 +581,10 @@ test('an import into a connected notebook goes in packets of about a portion, ev
     const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
     assert.ok(after.length > 1, `seed ${seed}: in packets: ${after.length}`);
     const parents = new Map<string, string | null>([['a', null], ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
-    assert.deepEqual(orphans(before, after, parents), [], `seed ${seed}: import`);
   }
 });
 
-test('every prefix is a closed tree with a letter typed at every attempt, joining or storing, also with a listed file that cannot be read', async () => {
+test('a letter typed at every attempt, joining or storing, also with a listed file that cannot be read: everything is sent, and every page stays where it was put', async () => {
   for (let seed = 1; seed <= 24; seed++) {
     const r = numbers(seed);
     const mode = seed % 2 ? 'join' : 'store';
@@ -657,8 +625,16 @@ test('every prefix is a closed tree with a letter typed at every attempt, joinin
     const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
     assert.ok(letters >= 1, `seed ${seed}: typed`);
     const parents = new Map<string, string | null>([...(mode === 'store' ? [['a', null] as [string, null]] : []), ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
-    assert.deepEqual(orphans(before, after, parents), [], `seed ${seed}: ${mode}${open ? ', a file unread' : ''}`);
-    assert.deepEqual(beforeParent(after), [], `seed ${seed}: ${mode}${open ? ', a file unread' : ''}, own order`);
+    // A loop of parents as written has no place to keep: its pages are left out.
+    const looped = (id: string) => {
+      const seen = new Set<string>();
+      for (let cur: string | null | undefined = id; cur != null && parents.has(cur); cur = parents.get(cur)) {
+        if (seen.has(cur)) return true;
+        seen.add(cur);
+      }
+      return false;
+    };
+    for (const [id, parent] of parents) if (shown(x)[id] && !looped(id)) assert.equal(shown(x)[id].parentId, parent, `seed ${seed}: ${mode}${open ? ', a file unread' : ''}: ${id}`);
     assert.deepEqual(x.backend.data.pending.size, 0, `seed ${seed}: everything sent`);
   }
 });
@@ -698,23 +674,21 @@ async function sharedLast(split: boolean, how: 'purge' | 'move') {
     await settle(provider, [x, y]);
     // A copy is named after the own packet that lost: its number is taken out inside the notes as well.
     const plain = (d: Device) => JSON.parse(JSON.stringify(shown(d)).replace(/~([A-Za-z0-9_-]+)\.\d+/g, '~$1'));
-    return { x: plain(x), y: plain(y), own: (await packets(provider)).filter((p) => p.device.startsWith('bbbb')) };
+    return { x: plain(x), y: plain(y) };
   });
 }
 
-test('a page the cloud holds, typed in after new pages were written under it, goes with them and ends where one packet puts it, when another device purged or moved it meanwhile', async () => {
+test('a page the cloud holds, typed in after new pages were written under it, ends where one packet puts it, when another device purged or moved it meanwhile', async () => {
   for (const how of ['purge', 'move'] as const) {
     const once = await sharedLast(false, how);
     const apart = await sharedLast(true, how);
     assert.deepEqual(once.x, once.y, how);
     assert.deepEqual(apart.x, apart.y, how);
     assert.deepEqual(apart.x, once.x, how);
-    assert.deepEqual(beforeParent(apart.own), [], how);
-    assert.ok(apart.own.some((p) => p.pages.some((c) => c.id === 'p') && p.pages.some((c) => c.id === 'n00')), how + ': p with the pages under it');
   }
 });
 
-test('a device that joins in the middle of a first upload shows no page without its parent, and a page edited there keeps its place', async () => {
+test('a device that joins in the middle of a first upload: a page edited there keeps its place', async () => {
   const provider = memoryProvider();
   const create = provider.create;
   let made = 0;
@@ -731,7 +705,6 @@ test('a device that joins in the middle of a first upload shows no page without 
   const engine = new SyncEngine({ backend, provider, account: 'google:1', locks: null, seed: {}, earlier: {}, portion: 1, quiet: 0, setTimer: () => ({}), clearTimer: () => {} });
   await engine.connect();
   await engine.sync();
-  for (const n of Object.values(store.getSnapshot().notes)) assert.ok(n.parentId === null || store.getSnapshot().notes[n.parentId], `${n.id} without its parent`);
   open = true;
   for (let i = 0; i < 4; i++) {
     await x.engine.sync();
@@ -854,7 +827,7 @@ test('a join with a page whose parent is named like a built-in property sends ev
   }
 });
 
-test('a page there already, moved under a new page while a join packs, goes in the first new packet with its parent', async () => {
+test('a page there already, moved under a new page while a join packs, ends under it', async () => {
   const provider = memoryProvider();
   let pauses = 0;
   const pages = ['p1', 'p2', 'p3', 'p4', 'p5'].map((id) => note(id, id));
@@ -864,8 +837,6 @@ test('a page there already, moved under a new page while a join packs, goes in t
   });
   await x.engine.connect();
   await settle(provider, [x]);
-  const parents = new Map<string, string | null>([...pages.map((n) => [n.id, n.parentId] as [string, string | null]), ['zz', null], ['p1', 'zz']]);
-  assert.deepEqual(orphans([], await packets(provider), parents), []);
   assert.equal(shown(x).p1.parentId, 'zz');
 });
 
@@ -934,10 +905,6 @@ test('random histories of paired moves of pages the replica holds, with new page
       await put(id, { title: cur.get(id)!.title + '!' });
     }
     const parents = Object.fromEntries([...cur].map(([id, n]) => [id, n.parentId]));
-    const before = await packets(provider);
-    await y.engine.sync();
-    const own = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
-    assert.deepEqual(beforeParent(own), [], `seed ${seed}: own order`);
     await settle(provider, [y, x]);
     const of = (d: Device) => Object.fromEntries(Object.entries(shown(d)).map(([id, n]) => [id, n.parentId]));
     assert.deepEqual(of(y), parents, `seed ${seed}: here`);
@@ -977,9 +944,7 @@ test('a new page under a page another device made, then typing in that page: a d
     sy.update(parent, { title: 'Родитель ' + i });
     await sy.flush();
   }
-  const before = await packets(provider);
   await y.engine.sync();
-  assert.deepEqual(beforeParent((await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq))), []);
   // Z catches up and edits the new page as soon as it shows, between two batches.
   let edited = false;
   for (let i = 0; i < 4 && !edited; i++) {

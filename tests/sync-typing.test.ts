@@ -182,7 +182,8 @@ test('typing in a page an import just added, with many pages under it, while the
   await settle(provider, [y]);
   const here = await shown(y);
   assert.equal(Object.keys(here).length, 140);
-  assert.equal(here.i000.blocks[0].text.length > 0, true);
+  // The last letter typed is what is stored and sent, not the text an earlier attempt packed.
+  assert.equal(here.i000.blocks[0].text, 'а'.repeat(letters));
   assert.deepEqual(await cloudOf(provider), here);
   assert.equal(copies(here), 0);
 });
@@ -440,25 +441,33 @@ test('an import typed in while it is stored, beside a packet of another device, 
   assert.equal(copies(here), 0);
 });
 
-test('connecting to a cloud that holds a packet, with a page typed in that has many pages under it: they go in portions', async () => {
+test('connecting to a cloud that holds a packet it read, a new page typed in while the packets are made goes on top of its earlier version', async () => {
   const provider = memoryProvider();
   const x = device(provider, [note('x0', 'X')]);
   await x.engine.connect();
   await settle(provider, [x]);
-  const y = device(provider, [note('top', 'Страница'), ...pages('k', 60).map((n) => ({ ...n, parentId: 'top', blocks: [{ ...n.blocks[0], text: 'т'.repeat(300) }] }))], undefined, { portion: 3000 });
-  await save(y.backend, [note('top', 'Страница', 'Текст')]);
+  let letters = 0;
+  let on = true;
+  const type = async () => {
+    if (on && letters < PAUSED) await save(y.backend, [note('k000', 'Страница', 'а'.repeat(++letters))]);
+  };
+  // A packet that was read stays listed until it is stored: it counts as read, so no reader can hold the new page,
+  // and the join does not pack everything again for it.
+  const y = device(provider, pages('k', 40).map((n) => ({ ...n, blocks: [{ ...n.blocks[0], text: 'т'.repeat(300) }] })), undefined, { portion: 3000, pause: type });
   const before = new Set(await names(provider));
   await y.engine.connect();
-  const made = (await names(provider)).filter((name) => !before.has(name) && name.startsWith('p.'));
-  assert.ok(made.length > 3, 'packets: ' + made.length);
+  on = false;
+  const made = await madeSince(provider, before);
+  assert.equal(made.filter((p) => p.ids.includes('k000')).length, 2, JSON.stringify(made.map((p) => p.ids.length)));
   await settle(provider, [x, y]);
   const here = await shown(y);
-  assert.equal(here.top.blocks[0].text, 'Текст');
+  assert.equal(here.k000.blocks[0].text, 'а'.repeat(letters));
   assert.equal(here.x0.title, 'X');
   assert.deepEqual(await cloudOf(provider), here);
+  assert.equal(copies(here), 0);
 });
 
-test('typing that outruns every commit of an import ends exchanges; from the second in a row the next waits, longer each time', async () => {
+test('typing that outruns every commit of an import ends exchanges; from the second in a row the next waits, longer each time, at most half a minute', async () => {
   const provider = memoryProvider();
   let t = 1e12;
   const timers: Array<{ run: () => void; at: number }> = [];
@@ -483,14 +492,136 @@ test('typing that outruns every commit of an import ends exchanges; from the sec
     return commit(c);
   };
   const waits: number[] = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 7; i++) {
     await engine.sync();
     waits.push(Math.min(...timers.map((x) => x.at)) - t);
   }
   on = false;
-  // The wait after a failure, with no jitter: one second, doubling.
-  assert.deepEqual(waits, [0, 1000, 2000, 4000]);
+  // The wait after a failure, with no jitter: one second, doubling, at most half a minute.
+  assert.deepEqual(waits, [0, 1000, 2000, 4000, 8000, 16000, 30000]);
   await engine.sync();
   assert.equal((await backend.readSync([], { pendingNotes: false })).pending.length, 0, 'stored once the typing stops');
   assert.equal(engine.status().state, 'synced');
+});
+
+test('a page of an import typed in only while its packets are made: the text typed last is what is stored and sent', async () => {
+  const provider = memoryProvider();
+  let on = false;
+  let letters = 0;
+  const type = async () => {
+    if (on && letters < PAUSED) await save(y.backend, [note('i000', 'Импорт', 'а'.repeat(++letters))]);
+  };
+  // Packets of a few pages, a save at each of the first pauses between them, none before the first read: the page
+  // goes in an earlier packet at the first attempt and on top of it in the last at the next one.
+  const y = device(provider, pages('p', 20), undefined, { portion: 2000, pause: type });
+  await y.engine.connect();
+  await settle(provider, [y]);
+  await save(y.backend, [note('i000', 'Импорт'), ...pages('i', 60).slice(1).map((n) => ({ ...n, blocks: [{ ...n.blocks[0], text: 'т'.repeat(200) }] }))]);
+  on = true;
+  y.stale.count = 0;
+  await y.engine.sync();
+  on = false;
+  assert.equal(y.stale.count, 1, 'one stale attempt');
+  assert.equal((await y.backend.readSync([], { pendingNotes: false })).pending.length, 0, 'stored by this exchange');
+  const here = await shown(y);
+  assert.equal(here.i000.blocks[0].text, 'а'.repeat(letters));
+  // What was stored is what a restart builds on: the page's record holds the version that went last.
+  y.engine.stop();
+  const again = device(provider, [], y.backend);
+  again.engine.start();
+  await save(y.backend, [note('i000', 'Импорт', 'а'.repeat(letters) + 'б')]);
+  await settle(provider, [again]);
+  assert.equal((await shown(again)).i000.blocks[0].text, 'а'.repeat(letters) + 'б');
+  assert.deepEqual(await cloudOf(provider), await shown(again));
+  assert.equal(copies(await shown(again)), 0);
+});
+
+/** The pages of the packets this device made since `before`, packet by packet, in order. */
+async function madeSince(provider: CloudProvider, before: Set<string>) {
+  const out: Array<{ seq: number; ids: string[] }> = [];
+  for (let cursor: string | null = null; ;) {
+    const page = await provider.changes(cursor);
+    for (const f of page.files) {
+      if (!f.name.startsWith('p.') || before.has(f.name)) continue;
+      const p = JSON.parse(new TextDecoder().decode(await provider.read(f.id)));
+      out.push({ seq: p.seq, ids: p.pages.map((c: { id: string }) => c.id) });
+    }
+    cursor = page.cursor;
+    if (!page.more) return out.sort((a, b) => a.seq - b.seq);
+  }
+}
+
+test('pages the replica holds go together in the last packet of a commit, whatever the portion', async () => {
+  const provider = memoryProvider();
+  const y = device(provider, pages('p', 12), undefined, { portion: 1 });
+  await y.engine.connect();
+  await settle(provider, [y]);
+  // Pages it holds, changed in one write, beside new pages in another.
+  await save(y.backend, pages('p', 12).map((n) => ({ ...n, title: n.title + ' 2' })));
+  await save(y.backend, pages('n', 5));
+  const before = new Set(await names(provider));
+  await y.engine.sync();
+  const made = await madeSince(provider, before);
+  const held = made.filter((p) => p.ids.some((id) => id.startsWith('p')));
+  assert.equal(held.length, 1, 'one packet: ' + JSON.stringify(made));
+  assert.deepEqual(held[0].ids.filter((id) => id.startsWith('p')).sort(), pages('p', 12).map((n) => n.id));
+  assert.equal(held[0].seq, made[made.length - 1].seq, 'the last');
+});
+
+test('a page packed in an earlier packet that another device may hold, typed in meanwhile, ends the exchange and is packed once', async () => {
+  const provider = memoryProvider();
+  let on = false;
+  let letters = 0;
+  const type = async () => {
+    if (on && letters < PAUSED) await save(y.backend, [note('i000', 'Импорт', 'а'.repeat(++letters))]);
+  };
+  const y = device(provider, pages('p', 5), undefined, { portion: 2000, pause: type });
+  await y.engine.connect();
+  await settle(provider, [y]);
+  // A listed file nobody can read: it may hold any page, so none goes on top of its earlier version.
+  await provider.create('p.unreadable0000.1.json', new TextEncoder().encode('{'));
+  await save(y.backend, [note('i000', 'Импорт'), ...pages('i', 60).slice(1).map((n) => ({ ...n, blocks: [{ ...n.blocks[0], text: 'т'.repeat(200) }] }))]);
+  const before = new Set(await names(provider));
+  on = true;
+  await y.engine.sync();
+  on = false;
+  assert.ok(letters > 0);
+  assert.ok((await y.backend.readSync([], { pendingNotes: false })).pending.includes('i000'), 'the exchange ended with the page unsent');
+  for (let i = 0; i < 3; i++) await y.engine.sync();
+  const made = await madeSince(provider, before);
+  assert.equal(made.filter((p) => p.ids.includes('i000')).length, 1, 'packed once: ' + JSON.stringify(made.map((p) => p.ids.length)));
+  assert.equal((await shown(y)).i000.blocks[0].text, 'а'.repeat(letters));
+});
+
+for (const count of [8, 9]) {
+  test(`a write of ${count} new pages ${count <= 8 ? 'counts as touched lately: typed in, they are packed once' : 'does not count as touched lately: a page typed in goes on top of its earlier version'}`, async () => {
+    const provider = memoryProvider();
+    const y = device(provider, pages('p', 3));
+    await y.engine.connect();
+    await settle(provider, [y]);
+    await save(y.backend, pages('n', count));
+    // A save after the first read of the commit: the next attempt makes the last packet again.
+    typing(y, 'n000', (read) => read.notes.length >= count);
+    const before = new Set(await names(provider));
+    await y.engine.sync();
+    const made = await madeSince(provider, before);
+    assert.equal(made.filter((p) => p.ids.includes('n000')).length, count <= 8 ? 1 : 2, JSON.stringify(made));
+  });
+}
+
+test('a page touched lately goes last with every new page under it', async () => {
+  const provider = memoryProvider();
+  const y = device(provider, [note('top', 'Страница')], undefined, { portion: 1 });
+  await y.engine.connect();
+  await settle(provider, [y]);
+  // New pages under it in a write of many, as an import makes, then a save of the page itself.
+  await save(y.backend, [...pages('k', 12).map((n, i) => ({ ...n, parentId: i < 4 ? 'top' : 'k000' })), ...pages('m', 3)]);
+  await save(y.backend, [note('top', 'Страница', 'Текст')]);
+  const before = new Set(await names(provider));
+  await y.engine.sync();
+  const made = await madeSince(provider, before);
+  const last = made[made.length - 1];
+  assert.ok(last.ids.includes('top'), JSON.stringify(made));
+  assert.deepEqual(last.ids.filter((id) => id.startsWith('k')).sort(), pages('k', 12).map((n) => n.id));
+  assert.ok(made.length > 1, 'the other new pages go before: ' + JSON.stringify(made));
 });
