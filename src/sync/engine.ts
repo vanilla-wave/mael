@@ -271,7 +271,6 @@ const LATELY = 8;
  * together: a change of them is never cut. The pending pages a person touched lately (see touchedLately): they are
  * the ones typed in next. And every page under one of those: a reader who holds a part of the commit sees fewer
  * pages there without their parent, and an edit there moves fewer pages for good, as random histories show.
- * (join() has a last set of its own: see there.)
  *
  * A page another device may hold is packed once, as it is at the end: one on top of an earlier version of its own
  * could make a copy a single one does not. So a page written since that an earlier packet holds is packed there at
@@ -311,16 +310,16 @@ const parentIn = (note: unknown) =>
   note && typeof note === 'object' && typeof (note as { parentId?: unknown }).parentId === 'string' ? (note as { parentId: string }).parentId : null;
 
 /**
- * Whether no reader can hold a page yet, so that no version of it meets one of another device's: neither the
- * replica nor anything pulled (waiting packets included) knows it, and it is no example page, which every device
- * starts with. A listed file left unread may hold it all the same: then none may go on top of its earlier version
+ * Whether no reader can hold a page the replica does not hold (the only ones asked about), so that no version of
+ * it meets one of another device's: nothing pulled (waiting packets included) knows it, and it is no example page,
+ * which every device starts with. A listed file left unread may hold it all the same: then none may go on top of its earlier version
  * (`alone`, see lastOf).
  */
-function unshared(known: (id: string) => boolean, packets: readonly Packet[], snapshots: readonly SyncSnapshot[], seed: Record<string, Note>) {
+function unshared(packets: readonly Packet[], snapshots: readonly SyncSnapshot[], seed: Record<string, Note>) {
   const elsewhere = new Set<string>();
   for (const p of packets) for (const c of p.pages) elsewhere.add(c.id);
   for (const t of snapshots) for (const [id] of t.pages) elsewhere.add(id);
-  return (id: string) => !known(id) && !elsewhere.has(id) && !Object.hasOwn(seed, id);
+  return (id: string) => !elsewhere.has(id) && !Object.hasOwn(seed, id);
 }
 
 /**
@@ -1784,7 +1783,7 @@ export class SyncEngine {
           }
           // What the replica knows before it packs anything.
           const known = new Set(Object.keys(changes).filter((id) => work!.record(id)));
-          const fresh = unshared((id) => known.has(id), [...pulled.packets, ...work.waiting()], pulled.takes, this.seed);
+          const fresh = unshared([...pulled.packets, ...work.waiting()], pulled.takes, this.seed);
           const alone = pulled.error || pulled.racy || leftUnread(pulled.files, pulled.packets) ? () => false : fresh;
           // Every page the replica holds goes last, together: a change of them is never cut, as with one packet.
           last = lastOf(read.recent, pending, Object.keys(changes), (id) => known.has(id), (id) => parentIn(changes[id]));

@@ -603,3 +603,53 @@ test('the last packet of a store holds only pages of the commit: never more than
   assert.ok(last.ids.every((id) => commit.has(id)), 'only pages of the commit: ' + last.ids.join());
   assert.deepEqual(new Set(made.flatMap((p) => p.ids)), commit, 'each page of the commit, once at least');
 });
+
+test('after a restart, an edit of an imported page is an edit of it: the records of every packet were stored', async () => {
+  const provider = memoryProvider();
+  const y = device(provider, [], undefined, { portion: 1000 });
+  await y.engine.connect();
+  await settle(provider, [y]);
+  await save(y.backend, pages('i', 30).map((n) => ({ ...n, blocks: [{ ...n.blocks[0], text: 'т'.repeat(200) }] })));
+  await settle(provider, [y]);
+  assert.equal([...(y.backend as ReturnType<typeof memoryBackend>).data.records.keys()].filter((k) => k.startsWith('page:')).length, 30);
+  // A restart builds on the stored records: without those of the packets before the last, the edit would meet the
+  // pages as strangers and make copies.
+  y.engine.stop();
+  const again = device(provider, [], y.backend);
+  again.engine.start();
+  await save(y.backend, [note('i003', 'Страница 3', 'правка')]);
+  await settle(provider, [again]);
+  const here = await shown(again);
+  assert.equal(copies(here), 0);
+  assert.equal(Object.keys(here).length, 30);
+  assert.deepEqual(await cloudOf(provider), here);
+});
+
+test('a copied profile with an edit waiting, a letter typed during its first commit: the waiting edit is sent', async () => {
+  const provider = memoryProvider();
+  const backend = memoryBackend();
+  await save(backend, [note('a', 'a'), note('b', 'b')]);
+  const y = device(provider, [], backend, { place: 'one' } as never);
+  await y.engine.connect();
+  await settle(provider, [y]);
+  y.engine.stop();
+  await save(backend, [note('a', 'a', 'правка')]);
+  // Another place: the exchange goes on under a new id, from the replica as storage holds it, whatever the attempt
+  // before it made.
+  const commit = backend.commitSync.bind(backend);
+  let once = true;
+  backend.commitSync = async (c: SyncCommit) => {
+    if (once && c.clear?.length) {
+      once = false;
+      await save(backend, [note('b', 'b', 'буква')]);
+    }
+    return commit(c);
+  };
+  const moved = device(provider, [], backend, { place: 'two' } as never);
+  moved.engine.start();
+  await settle(provider, [moved]);
+  assert.ok(!once);
+  const there = await cloudOf(provider);
+  assert.equal(there.a.blocks[0].text, 'правка');
+  assert.equal(there.b.blocks[0].text, 'буква');
+});
