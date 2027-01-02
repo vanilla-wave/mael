@@ -870,14 +870,16 @@ for (const call of ['sync', 'wake'] as const) {
     const { a, b, c } = await three(w);
     await w.history([b, c], ABOVE + 5);
     await w.passUntil('R rests', () => a.whys.includes('resting'));
-    let asked = false;
+    let asked: Promise<void> | null = null;
     w.hooks.removed = async (d) => {
       if (d !== a || asked || removedBy(w, a).length !== 2) return;
-      asked = true;
-      void a.engine[call]();
+      asked = Promise.resolve(a.engine[call]());
     };
-    await w.passUntil('asked', () => asked);
+    await w.passUntil('asked', () => !!asked);
     w.hooks.removed = undefined;
+    // The exchange asked for runs: sync() resolves with it, wake() has it at once.
+    await asked;
+    await w.pass(1000, 1000);
     assert.equal(removedBy(w, a).length, 2, 'the go stopped, and the exchange asked for removes nothing');
     await w.pass(30 * MIN, MIN);
     assert.ok(removedBy(w, a).length > 2, 'a quiet exchange goes on');
@@ -951,4 +953,26 @@ test('cleanup: a removal that fails stops the go; an hour later it goes on', asy
   await w.pass(30 * MIN, MIN);
   assert.ok(removedBy(w, a).length > 2, 'an hour later it goes on');
   await w.end('a removal fails');
+});
+
+test('cleanup: sync() while a go lists resolves without a removal; a quiet exchange goes on', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  // Just before the rest ends, an exchange takes any check of the listing that is due.
+  w.clock.now += REST - 12 * MIN;
+  await w.pass(10 * MIN, 10 * MIN);
+  let asked: Promise<void> | null = null;
+  w.hooks.changes = async (d, cursor, page) => {
+    if (d === a && cursor === null && !asked) asked = a.engine.sync();
+    return page;
+  };
+  await w.passUntil('asked', () => !!asked);
+  w.hooks.changes = undefined;
+  await asked;
+  assert.equal(removedBy(w, a).length, 0, 'sync() waited for no removal');
+  await w.pass(30 * MIN, MIN);
+  assert.ok(removedBy(w, a).length > 0, 'a quiet exchange goes on');
+  await w.end('sync() while a go lists');
 });
