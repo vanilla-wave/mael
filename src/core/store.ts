@@ -794,18 +794,19 @@ class LocalStore implements Store {
     parentId = typeof parentId === 'string' ? parentId : null;
     const note = this.live(id);
     if (!note || beforeId === id) return;
-    if (parentId !== null) {
-      if (!this.live(parentId) || isWithin(this.snap, parentId, id)) return;
-    }
-    const siblings = children(this.snap, parentId).filter((n) => n.id !== id);
+    if (parentId !== null && (!isId(parentId) || isWithin(this.snap, parentId, id))) return;
+    // Where the note is shown. A parent that is not here or is in the trash comes only from Undo, for a note that
+    // had it: the note keeps it and is shown at the root meanwhile, like every note whose parent is away.
+    const shown = parentId === null || this.live(parentId) ? parentId : null;
+    const siblings = children(this.snap, shown).filter((n) => n.id !== id);
     let at = siblings.length;
     if (beforeId !== undefined && beforeId !== null) {
       const i = siblings.findIndex((n) => n.id === beforeId);
       if (i >= 0) at = i;
     }
     // Nothing to do when the note already sits at that place.
-    if (parentOf(this.snap, id) === parentId) {
-      const current = children(this.snap, parentId);
+    if (parentOf(this.snap, id) === shown && (shown === parentId || note.parentId === parentId)) {
+      const current = children(this.snap, shown);
       const here = current.findIndex((n) => n.id === id);
       if (here === at) return;
     }
@@ -825,19 +826,20 @@ class LocalStore implements Store {
     if (fits) {
       notes[id] = { ...note, parentId, order, updatedAt: Math.max(t, note.updatedAt) };
     } else {
-      // No room between neighbours: renumber the siblings.
+      // No room between neighbours: renumber the siblings. One shown here only while its parent is away keeps
+      // its order, which is its place under that parent.
       const list = [...siblings];
       list.splice(at, 0, note);
       list.forEach((n, i) => {
         if (n.id === id) notes[id] = { ...note, parentId, order: i, updatedAt: Math.max(t, note.updatedAt) };
-        else if (n.order !== i) {
+        else if (n.order !== i && n.parentId === shown) {
           notes[n.id] = { ...n, order: i };
           changed.push(n.id);
         }
       });
     }
     const expanded =
-      parentId !== null && !this.snap.expanded.includes(parentId) ? [...this.snap.expanded, parentId] : undefined;
+      shown !== null && !this.snap.expanded.includes(shown) ? [...this.snap.expanded, shown] : undefined;
     this.commit(notes, changed, expanded ? { expanded } : undefined);
   };
 
@@ -869,8 +871,9 @@ class LocalStore implements Store {
     const ids = deletionGroup(this.snap, id);
     for (const x of ids) notes[x] = { ...notes[x], deletedAt: null };
     const p = parentOf(this.snap, id);
-    if (note.parentId !== null && (p === null || notes0[p].deletedAt !== null)) {
-      // The parent is gone or still in the trash: bring the note back at the root.
+    if (note.parentId !== null && hasOwn(notes0, note.parentId) && (p === null || notes0[p].deletedAt !== null)) {
+      // The parent is still in the trash: bring the note back at the root. One that is not here may still
+      // arrive: the note keeps it and is shown at the root meanwhile.
       notes[id] = { ...notes[id], parentId: null, order: this.endOrder(null) };
     }
     this.commit(notes, ids);
