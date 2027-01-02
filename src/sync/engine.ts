@@ -327,6 +327,18 @@ function unshared(known: (id: string) => boolean, packets: readonly Packet[], sn
   return (id: string) => !known(id) && !elsewhere.has(id) && !Object.hasOwn(seed, id);
 }
 
+/**
+ * Whether a listed file was left unread. A packet that read stays listed until it is stored (see preview); any
+ * other entry left, or a packet name with nothing read under it, was not read.
+ */
+function leftUnread(files: Record<string, Listed>, packets: readonly Packet[]) {
+  const read = new Set(packets.map((p) => p.device + '.' + p.seq));
+  return Object.keys(files).some((name) => {
+    const p = PACKET.exec(name);
+    return !p || !read.has(p[1] + '.' + p[2]);
+  });
+}
+
 /** The parent a raw note names, or null. */
 const parentIn = (note: unknown) =>
   note && typeof note === 'object' && typeof (note as { parentId?: unknown }).parentId === 'string' ? (note as { parentId: string }).parentId : null;
@@ -583,6 +595,8 @@ export class SyncEngine {
   /** Outbox keys whose upload was confirmed, maybe still stored. */
   private sent = new Set<string>();
   private failures = 0;
+  /** Exchanges in a row that store() ended because the notes written meanwhile outran its commit. */
+  private outrun = 0;
 
   // The status: storage facts from the last read, and what only this engine knows.
   private facts: Facts | null = null;
@@ -1169,7 +1183,7 @@ export class SyncEngine {
       let touched = new Set<string>();
       let held = new Set<string>();
       const fresh = unshared(() => false, cloud.packets, [...(cloud.snapshot ? [cloud.snapshot] : []), ...cloud.takes], this.seed);
-      const alone = !!cloud.error || cloud.unread || cloud.racy || Object.keys(cloud.files).length > 0 ? () => false : fresh;
+      const alone = !!cloud.error || cloud.unread || cloud.racy || leftUnread(cloud.files, cloud.packets) ? () => false : fresh;
       for (let attempt = 1; ; attempt++) {
         let read = await this.load(signal, written === undefined ? 'all' : [], { ...query, since: written });
         this.alive(signal);
@@ -1350,6 +1364,7 @@ export class SyncEngine {
       const pulled = await this.pull(state, this.replica!, signal);
       met = pulled.error;
       const done = await this.store(pulled, signal);
+      if (done) this.outrun = 0;
       // Storage moved: the old picture goes, but an error met on the way still counts.
       moved = !done;
       if (done) this.behind.clear();
@@ -1389,7 +1404,8 @@ export class SyncEngine {
     // Storage moved under it (another connection or engine): nothing more on the old picture; the next starts now.
     if (moved) {
       this.replica = null;
-      return this.kick(0);
+      // Outrun by typing twice in a row: the next waits, longer each time, as after a failure, not at once.
+      return this.outrun >= 2 ? this.backoff() : this.kick(0);
     }
     if (failure || !stored) return;
     this.failures = 0;
@@ -1734,26 +1750,19 @@ export class SyncEngine {
   }
 
   /**
-   * Commits `changes` to `replica` in packets of about `portion` bytes, each page whole, parents before their
-   * children, so that a reader of the first packets never holds a page without its parent. The pages the
-   * replica holds already, with their parents among the changes, go together in the first packet whatever
-   * their size: a move is never cut in two. A pause after each packet; each is encoded as it is made.
-   * Nothing is stored here.
+   * Commits `changes`, pages the replica does not hold yet, to `replica` in packets of about `portion` bytes,
+   * each page whole, parents before their children, so that a reader of the first packets never holds a page
+   * without its parent. Pages it holds go in the last packet, together (see join and store). A pause after each
+   * packet; each is encoded as it is made. Nothing is stored here.
    */
   private async packaged(replica: Replica, changes: Record<string, unknown>, sizeOf: (id: string) => number, signal: AbortSignal) {
-    const has = (id: string) => Object.hasOwn(changes, id);
     const parentOf = (id: string) => {
       const n = changes[id] as { parentId?: unknown } | null;
       return n && typeof n === 'object' && typeof n.parentId === 'string' ? n.parentId : null;
     };
-    const lead = new Set<string>();
-    for (const id of Object.keys(changes)) {
-      if (!replica.record(id)) continue;
-      for (let cur: string | null = id; cur !== null && has(cur) && !lead.has(cur); cur = parentOf(cur)) lead.add(cur);
-    }
-    const portions: string[][] = [treeOrder([...lead], parentOf)];
-    let total = [...lead].reduce((sum, id) => sum + sizeOf(id), 0);
-    for (const id of treeOrder(Object.keys(changes).filter((id) => !lead.has(id)), parentOf)) {
+    const portions: string[][] = [[]];
+    let total = 0;
+    for (const id of treeOrder(Object.keys(changes), parentOf)) {
       const s = sizeOf(id);
       if (portions[portions.length - 1].length && total + s > this.portion) [portions[portions.length], total] = [[], 0];
       portions[portions.length - 1].push(id);
@@ -1773,10 +1782,11 @@ export class SyncEngine {
 
   // Stores pending local edits as packets, then the pulled packets, in one transaction. A local write in between
   // makes it stale; then only the notes written since are read. The pulled part is undone, and so is the last
-  // packet, with the pages touched lately (see lastOf): it is made again with the pages written since, the
-  // packets before it stand, and the pulled part is received again. Without packets before it, the replica goes
-  // back to what it was before the attempt, as storage still holds it. A page written since that one of those
-  // packets holds, or a sync commit meanwhile, ends the exchange instead: the next one rebuilds from storage.
+  // packet, with every page the replica holds and the pages touched lately (see lastOf): it is made again with
+  // the pages written since, the packets before it stand, and the pulled part is received again. Without packets
+  // before it, the replica goes back to what it was before the attempt, as storage still holds it. A page written since that one of those
+  // packets holds, or a gap in the log (a sync commit meanwhile makes one), ends the exchange instead: the next one
+  // rebuilds from storage, at once, and after a second such end in a row with the growing wait of a failure.
   private async store(pulled: Pulled, signal: AbortSignal): Promise<Stored | null> {
     const before = this.replica;
     /** The replica the commit is made in: `before`, or one under a new id. */
@@ -1807,7 +1817,7 @@ export class SyncEngine {
         const state = this.check(read);
         // Pulled under a state that is gone (another connection, or another engine committed): it ends the
         // exchange, or its names, cursor and listing would replace newer ones. The next starts now.
-        if (state.device !== pulled.device || this.gen !== state.gen || !work || this.replica !== work) return null;
+        if (state.device !== pulled.device || this.gen !== state.gen || !work || this.replica !== work) return (this.outrun = 0, null);
         const since = written !== undefined ? read.changed : undefined;
         written = read.written;
         if (undo) {
@@ -1827,7 +1837,7 @@ export class SyncEngine {
           changes[id] = notes.has(id) ? parseRaw(notes.get(id)) : null;
         }
         if (!lost || !since || since.some((id) => own!.ids.has(id) && !own!.alone(id))) {
-          if (lost) return null;
+          if (lost) return (this.outrun++, null);
           work = this.replica = before!;
           undo = work.checkpoint();
           // Another place: a copy, which goes on under a new id before it makes anything. Packets under this id,
@@ -1843,8 +1853,12 @@ export class SyncEngine {
           // What the replica knows before it packs anything.
           const known = new Set(Object.keys(changes).filter((id) => work!.record(id)));
           const fresh = unshared((id) => known.has(id), [...pulled.packets, ...work.waiting()], pulled.takes, this.seed);
-          const alone = pulled.error || pulled.racy || Object.keys(pulled.files).length > 0 ? () => false : fresh;
+          const alone = pulled.error || pulled.racy || leftUnread(pulled.files, pulled.packets) ? () => false : fresh;
           last = lastOf(read.recent, pending, Object.keys(changes), (id) => Object.hasOwn(changes, id), (id) => parentIn(changes[id]), (id) => size(raws.get(id)), this.portion, fresh, alone);
+          // Every page the replica holds goes last, together: a change of them is never cut, as with one packet. Cut,
+          // the packets before could meet a cycle of old and new parents, which the replica breaks by moving a page
+          // back. The packets before hold new pages alone, parents first; one the replica holds may come under them.
+          for (const id of known) last.add(id);
           const first: Record<string, unknown> = Object.create(null);
           for (const id of Object.keys(changes)) if (!last.has(id)) first[id] = changes[id];
           own = { results: [], ids: new Set(Object.keys(first)), rejected: new Set(), alone };

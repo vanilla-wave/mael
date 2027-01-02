@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { IDBKeyRange, indexedDB } from 'fake-indexeddb';
-import { StaleWrite, memoryBackend, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../src/core';
+import { StaleWrite, memoryBackend, openStoreWith, type Note, type SyncBackend, type SyncCommit, type SyncRead } from '../src/core';
 import { indexedDbBackend } from '../src/core/storage';
 import { SyncEngine } from '../src/sync/engine';
 import { memoryProvider, type CloudProvider } from '../src/sync/provider';
@@ -17,6 +17,12 @@ const note = (id: string, title: string, text = title, parentId: string | null =
   ...base, id, title, parentId, order: 0, deletedAt: null, blocks: [{ ...base.blocks[0], id: 'b-' + id, text }],
 });
 const pages = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => note(prefix + String(i).padStart(3, '0'), 'Страница ' + i));
+
+/**
+ * Saves at most this many times during the packing: pauses come after each packet and by time as well, so a save
+ * at every one would make a slow machine type faster than the log of recent writes holds.
+ */
+const PAUSED = 8;
 
 /** Device ids from a counter while `run` runs: runs that make the same choices make the same ids. */
 async function withIds<T>(prefix: string, run: () => Promise<T>): Promise<T> {
@@ -156,9 +162,9 @@ test('typing in a page an import just added, with many pages under it, while the
   let on = false;
   let letters = 0;
   const type = async () => {
-    if (on) await save(y.backend, [note('i000', 'Импорт', 'а'.repeat(++letters))]);
+    if (on && letters < PAUSED) await save(y.backend, [note('i000', 'Импорт', 'а'.repeat(++letters))]);
   };
-  // Packets of a few pages, a save at every pause between them; the page typed in holds more than a packet under it.
+  // Packets of a few pages, a save at each of the first pauses between them; the page typed in holds more than a packet under it.
   const y = device(provider, pages('p', 20), undefined, { portion: 2000, pause: type });
   await y.engine.connect();
   await settle(provider, [y]);
@@ -253,7 +259,7 @@ for (const mode of ['join', 'store'] as const) {
 }
 
 for (const before of [false, true]) {
-  test(`connecting while someone types in a page with pages under it, a save at every pause of the packing, gets through by the third attempt (${before ? 'typed before too' : 'not typed before'})`, async () => {
+  test(`connecting while someone types in a page with pages under it, a save at each of the first pauses of the packing, gets through by the third attempt (${before ? 'typed before too' : 'not typed before'})`, async () => {
     const provider = memoryProvider();
     const tree = [
       note('top', 'Страница', 'Текст'), note('k1', 'Под ней 1', 'т'.repeat(300), 'top'), note('k2', 'Под ней 2', 'т'.repeat(300), 'top'),
@@ -262,9 +268,9 @@ for (const before of [false, true]) {
     let letters = 0;
     let on = true;
     const type = async () => {
-      if (on) await save(y.backend, [note('top', 'Страница', 'Текст' + 'а'.repeat(++letters))]);
+      if (on && letters < PAUSED) await save(y.backend, [note('top', 'Страница', 'Текст' + 'а'.repeat(++letters))]);
     };
-    // Packets of a few pages: packing takes long, and a save comes at every pause.
+    // Packets of a few pages: packing takes long, and a save comes at each of the first pauses.
     const y = device(provider, tree, undefined, { portion: 3000, pause: type });
     if (before) await type();
     await y.engine.connect();
@@ -362,4 +368,126 @@ test('an older tab writes beside a newer one between two attempts: its write lea
   assert.equal(here.p030.title, 'Из старой вкладки');
   assert.equal(here.p001.blocks[0].text, 'а'.repeat(typed.letters));
   assert.deepEqual(await cloudOf(provider), here);
+});
+
+for (const archiveFirst of [true, false]) {
+  test(`two moves through the store, then more saves in one of them than the log holds: the moves hold, here and in the cloud (${archiveFirst ? 'the outer page made first' : 'the inner page made first'})`, async () => {
+    await withIds('dddd', async () => {
+      const provider = memoryProvider();
+      const backend = memoryBackend();
+      const store = await openStoreWith({ notes: {}, selectedId: null, expanded: [] }, backend, { saveDelay: 1e6, retryDelay: 1e6 });
+      // Ids grow in the order pages are made: which of the two sorts first.
+      const [archive, project] = archiveFirst ? [store.create(null), store.create(null)] : [store.create(null), store.create(null)].reverse();
+      store.update(archive, { title: 'Архив' });
+      store.update(project, { title: 'Проект' });
+      store.move(project, archive);
+      await store.flush();
+      const y = device(provider, [], backend);
+      await y.engine.connect();
+      await settle(provider, [y]);
+      // Project out of Archive, Archive into Project, then typing in Project: the moves leave the log of recent writes.
+      store.move(project, null);
+      await store.flush();
+      store.move(archive, project);
+      await store.flush();
+      for (let i = 1; i <= 34; i++) {
+        store.update(project, { title: 'Проект ' + 'а'.repeat(i) });
+        await store.flush();
+      }
+      await y.engine.sync();
+      const here = await shown(y);
+      assert.equal(here[archive].parentId, project);
+      assert.equal(here[project].parentId, null);
+      assert.deepEqual(await cloudOf(provider), here);
+    });
+  });
+}
+
+test('an import typed in while it is stored, beside a packet of another device, goes in portions and gets through', async () => {
+  const provider = memoryProvider();
+  let on = false;
+  let letters = 0;
+  const type = async () => {
+    if (on && letters < PAUSED) await save(y.backend, [note('i000', 'Импорт', 'а'.repeat(++letters))]);
+  };
+  const x = device(provider, [note('x0', 'X')]);
+  const y = device(provider, pages('p', 20), undefined, { portion: 6000, pause: type });
+  await x.engine.connect();
+  await y.engine.connect();
+  await settle(provider, [x, y]);
+  // A packet of another device that this exchange reads: it stays listed until it is stored.
+  await save(x.backend, [note('x0', 'X2')]);
+  await x.engine.sync();
+  const before = new Set(await names(provider));
+  const imported = [note('i000', 'Импорт'), ...pages('i', 120).slice(1).map((n) => ({ ...n, parentId: 'i000', blocks: [{ ...n.blocks[0], text: 'т'.repeat(200) }] }))];
+  await save(y.backend, imported);
+  typing(y, 'i000');
+  on = true;
+  y.stale.count = 0;
+  await y.engine.sync();
+  on = false;
+  assert.ok(y.stale.count <= 2, 'stale attempts: ' + y.stale.count);
+  assert.equal((await y.backend.readSync([], { pendingNotes: false })).pending.length, 0, 'the exchange stored the import');
+  const made = (await names(provider)).filter((name) => !before.has(name) && name.startsWith('p.'));
+  assert.ok(made.length > 3, 'packets: ' + made.length);
+  await settle(provider, [x, y]);
+  const here = await shown(y);
+  assert.equal(here.x0.title, 'X2');
+  assert.deepEqual(await cloudOf(provider), here);
+  assert.equal(copies(here), 0);
+});
+
+test('connecting to a cloud that holds a packet, with a page typed in that has many pages under it: they go in portions', async () => {
+  const provider = memoryProvider();
+  const x = device(provider, [note('x0', 'X')]);
+  await x.engine.connect();
+  await settle(provider, [x]);
+  const y = device(provider, [note('top', 'Страница'), ...pages('k', 60).map((n) => ({ ...n, parentId: 'top', blocks: [{ ...n.blocks[0], text: 'т'.repeat(300) }] }))], undefined, { portion: 3000 });
+  await save(y.backend, [note('top', 'Страница', 'Текст')]);
+  const before = new Set(await names(provider));
+  await y.engine.connect();
+  const made = (await names(provider)).filter((name) => !before.has(name) && name.startsWith('p.'));
+  assert.ok(made.length > 3, 'packets: ' + made.length);
+  await settle(provider, [x, y]);
+  const here = await shown(y);
+  assert.equal(here.top.blocks[0].text, 'Текст');
+  assert.equal(here.x0.title, 'X');
+  assert.deepEqual(await cloudOf(provider), here);
+});
+
+test('typing that outruns every commit of an import ends exchanges; from the second in a row the next waits, longer each time', async () => {
+  const provider = memoryProvider();
+  let t = 1e12;
+  const timers: Array<{ run: () => void; at: number }> = [];
+  const backend = memoryBackend({ notes: pages('p', 2).map((n) => [n.id, JSON.stringify(n)]), initialized: true });
+  const engine = new SyncEngine({
+    backend, provider, account: 'google:1', locks: null, seed: {}, earlier: {}, quiet: 0, now: () => t,
+    setTimer: (run: () => void, ms: number) => {
+      const x = { run, at: t + ms };
+      timers.push(x);
+      return x;
+    },
+    clearTimer: (x: unknown) => void timers.splice(timers.indexOf(x as (typeof timers)[number]) >>> 0, 1),
+  });
+  await engine.connect();
+  await engine.sync();
+  // One write of 300 new pages, as an import makes; then more saves during each commit than the log holds.
+  await save(backend, pages('i', 300));
+  let on = true;
+  const commit = backend.commitSync.bind(backend);
+  backend.commitSync = async (c: SyncCommit) => {
+    if (on && c.clear?.length) for (let i = 1; i <= 33; i++) await save(backend, [note('p000', 'Печатаю', 'а'.repeat(i))]);
+    return commit(c);
+  };
+  const waits: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    await engine.sync();
+    waits.push(Math.min(...timers.map((x) => x.at)) - t);
+  }
+  on = false;
+  assert.equal(waits[0], 0, 'the first end: the next exchange at once');
+  assert.ok(waits[1] > 0 && waits[2] >= waits[1] && waits[3] >= waits[2], 'then a growing wait: ' + waits.join(', '));
+  await engine.sync();
+  assert.equal((await backend.readSync([], { pendingNotes: false })).pending.length, 0, 'stored once the typing stops');
+  assert.equal(engine.status().state, 'synced');
 });

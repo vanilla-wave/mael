@@ -401,6 +401,51 @@ for (const [name, kit] of Object.entries(kits)) {
   });
 }
 
+test('a sync commit through another SQLite connection reaches the open store', async () => {
+  const store = await openStoreWith(seed(), sqliteBackend('connections.db'), options);
+  await store.flush();
+  await commit(sqliteBackend('connections.db'), { put: [['b', json(page('b', null, 1, 'Через другое соединение'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Через другое соединение');
+});
+
+test('other tabs show a sync commit made in one of them', async () => {
+  const store = await openStoreWith(seed(), indexedDbBackend('tabs', indexedDB, IDBKeyRange), options);
+  await store.flush();
+  const engineTab = indexedDbBackend('tabs', indexedDB, IDBKeyRange);
+  await commit(engineTab, { put: [['b', json(page('b', null, 1, 'Из другой вкладки'))]] });
+  await until(() => store.getSnapshot().notes.b.title === 'Из другой вкладки');
+});
+
+test('replaying a closed tab\'s journal marks what it writes, also after a sync commit', async (t) => {
+  const localStorage = {
+    setItem(key: string, value: string) { Reflect.set(this, key, value); },
+    getItem(key: string) { return Reflect.get(this, key) ?? null; },
+    removeItem(key: string) { Reflect.deleteProperty(this, key); },
+  };
+  Object.defineProperty(globalThis, 'window', { value: { localStorage }, configurable: true });
+  t.after(() => Reflect.deleteProperty(globalThis, 'window'));
+  const make = () => indexedDbBackend('journal-marks', indexedDB, IDBKeyRange);
+  const engine = make();
+  // No other store stays open: it would reload on the sync commit and replay the journal first.
+  await engine.write({ revision: '', nextRevision: newId(), put: Object.values(seed().notes).map((n) => [n.id, json(n)]), remove: [], initialize: true });
+  await commit(engine);
+  const closingTab = make();
+  const closing = await openStoreWith(seed(), { ...closingTab, write: () => new Promise<void>(() => {}) }, options);
+  closing.update('a', { title: 'Перед закрытием' });
+  closing.update('b', { title: 'Тоже перед закрытием' });
+  void closing.flush();
+  assert.ok(closing.prepareClose());
+  closingTab.close();
+  await commit(engine, { put: [['a', json(page('a', null, 0, 'Из облака'))]] });
+
+  const restored = (await openStoreWith(seed(), make(), options)).getSnapshot();
+  const copy = Object.values(restored.notes).find((n) => n.conflictOf === 'a')!;
+  assert.equal(copy.title, 'Перед закрытием');
+  assert.equal(restored.notes.a.title, 'Из облака');
+  assert.equal(restored.notes.b.title, 'Тоже перед закрытием');
+  assert.deepEqual(await pending(engine), sorted(['b', copy.id]));
+});
+
 /** What a version before the log writes to IndexedDB: the note, a mark, one more local write, no log entry. */
 async function olderWrite(db: IDBDatabase, id: string, title: string) {
   const tx = db.transaction(['notes', 'meta', 'pending'], 'readwrite');

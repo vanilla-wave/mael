@@ -1,6 +1,6 @@
 // Joining packages the pages here into several packets of about `portion` bytes, made in memory with a pause
 // after each, parents before their children; then one storage commit, as one packet was. Pages the replica
-// holds go together in the first packet. Whatever the number of packets, own pages meet the cloud's as
+// holds go together in the last packet. Whatever the number of packets, own pages meet the cloud's as
 // concurrent versions, and the notes, copies and ids are those of one packet. Other commits (an import) go in
 // packets of about `portion` bytes too.
 import assert from 'node:assert/strict';
@@ -856,4 +856,51 @@ test('a stored page whose id is "__proto__" is reported and stays pending, after
   await z.engine.connect();
   for (let i = 0; i < 3; i++) await z.engine.sync();
   assert.deepEqual(Object.keys(shown(z)).sort(), ['a', 'b']);
+});
+
+test('random histories of paired moves of pages the replica holds, with new pages and saves beside them: every move holds, here and there', async () => {
+  for (let seed = 1; seed <= 40; seed++) {
+    const r = numbers(seed);
+    const provider = memoryProvider();
+    const ids = Array.from({ length: 12 }, (_, i) => 'q' + String(i).padStart(2, '0'));
+    // Parents among the pages made before: a tree.
+    const cur = new Map(ids.map((id, i) => [id, note(id, id, i && r.next() < 0.7 ? r.pick(ids.slice(0, i)) : null, 'т'.repeat(Math.floor(r.next() * 300)))]));
+    const y = device(provider, [...cur.values()], 300 + Math.floor(r.next() * 1500));
+    const x = device(provider, []);
+    await y.engine.connect();
+    await x.engine.connect();
+    await settle(provider, [x, y]);
+    const put = async (id: string, change: Partial<Note>) => {
+      cur.set(id, { ...cur.get(id)!, ...change });
+      await write(y, [cur.get(id)!]);
+    };
+    const moved: string[] = [];
+    for (let k = 0, pairs = 1 + Math.floor(r.next() * 3); k < pairs; k++) {
+      // A page and one under it swap places, in two writes: the inner one out, the outer one under it.
+      const inner = r.pick(ids.filter((id) => cur.get(id)!.parentId !== null && ids.includes(cur.get(id)!.parentId!)));
+      if (!inner) break;
+      const outer = cur.get(inner)!.parentId!;
+      await put(inner, { parentId: cur.get(outer)!.parentId });
+      await put(outer, { parentId: inner });
+      moved.push(inner, outer);
+    }
+    if (r.next() < 0.5) {
+      const fresh = Array.from({ length: 6 }, (_, i) => note('n' + i, 'Новая ' + i, r.pick(ids), 'т'.repeat(200)));
+      for (const n of fresh) cur.set(n.id, n);
+      await write(y, fresh);
+    }
+    for (let i = 0, saves = Math.floor(r.next() * 40); i < saves; i++) {
+      const id = r.pick(ids);
+      await put(id, { title: cur.get(id)!.title + '.' });
+    }
+    for (let i = 0, saves = 1 + Math.floor(r.next() * 3); i < saves && moved.length; i++) {
+      const id = r.pick(moved);
+      await put(id, { title: cur.get(id)!.title + '!' });
+    }
+    const parents = Object.fromEntries([...cur].map(([id, n]) => [id, n.parentId]));
+    await settle(provider, [y, x]);
+    const of = (d: Device) => Object.fromEntries(Object.entries(shown(d)).map(([id, n]) => [id, n.parentId]));
+    assert.deepEqual(of(y), parents, `seed ${seed}: here`);
+    assert.deepEqual(of(x), parents, `seed ${seed}: there`);
+  }
 });
