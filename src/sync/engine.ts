@@ -25,8 +25,10 @@
 // rests a day. After that, if R reads the same and a full listing shows it, one go of removals without a pause,
 // within one debt window: the packets R covers, then the snapshots R covers, each read. Never R, nor the newest
 // packet R covers of a device id (the place rule below reads it), nor the files of a maker with two copies of a
-// name that differ, nor a name of no known kind. An edit, an error, the cap or the window stops the go, and it never
-// resumes: what is left goes a day later under the same R. The next round, with a new R, comes a day after the last.
+// name that differ, nor a name of no known kind. R in the trash counts as gone, and the feed shows R still there
+// every 200 removals and before the first snapshot. An edit, sync(), wake(), an error, the cap or the window stops the
+// go, and it never resumes: what is left goes a day later under the same R. The next round, with a new R, comes a
+// day after the last; after a failure of the line, or while the listing does not show R, the next look is an hour on.
 //
 // A restored backup or a copied profile would go on under the id of the original, and two devices under one
 // id make versions nobody can tell apart. So a copy is recognised before it makes anything: the state keeps
@@ -164,7 +166,8 @@ type Round = { id: string; name: string; clock: Clock; at: number; size: number;
 
 /**
  * Why the last look at cleanup did nothing more, or what it did: off; busy (something unsent or pending, a debt, a
- * read left); few (packets since the newest recovery snapshot); later (the day after a round); refused (R did not
+ * read left); few (packets since the newest recovery snapshot); later (the day after a round, or an hour after the line failed or
+ * R was not listed); refused (R did not
  * prove); failed (R could not be written); resting; unlisted (the listing does not show R yet); gone (R missing or
  * changed: the round ends); cut (an edit, an error, the cap or the window stopped the removals with files left: the
  * same R goes on a rest later); done (the round ended).
@@ -266,6 +269,8 @@ const CLEAN_REST = 24 * HOUR;
 const CLEAN_MOST = 2000;
 /** The longest a round removes after its first removal: inside one debt window of every device (MAX_QUIET). */
 const CLEAN_WINDOW = 8 * 60_000;
+/** Removals between two looks whether R is still there. */
+const CLEAN_CHECK = 200;
 /** A length and two FNV-1a hashes of a text, a slice at a time: R read after its rest is the R written. */
 function* checksum(text: string): Generator<void, string> {
   let [a, b] = [0x811c9dc5, 0x01000193 ^ 0x5bd1e995];
@@ -668,6 +673,8 @@ export class SyncEngine {
   private seen = 0;
   /** Likewise, times the facts became old (storage announced as moved, a job cut short) and how many a read can show. */
   private told = 0;
+  /** sync() and wake() calls: each stops a go of cleanup removals. */
+  private asked = 0;
   private heard = 0;
   private readonly marks = new WeakMap<SyncRead, [edits: number, told: number]>();
   private get dirty() { return this.edits > this.seen; }
@@ -791,12 +798,14 @@ export class SyncEngine {
 
   /** The app came back to the foreground, or the network came back: a wait for the network ends. */
   wake(): void {
+    this.asked++;
     if (this.error === 'offline') this.backoffAt = 0;
     this.kick(0);
   }
 
   /** Exchanges now, also after signing in again or during a backoff. Resolves when that exchange is over. */
   async sync(): Promise<void> {
+    this.asked++;
     if (this.halt === 'auth') this.halt = null;
     this.backoffAt = 0;
     if (!this.on) return;
@@ -2126,20 +2135,19 @@ export class SyncEngine {
     if (state?.account !== this.account || state.gen !== this.gen || read.pending.some((id) => !state.rejected.includes(id))) {
       return void (this.cleaned.why = 'busy');
     }
-    const { above, rest } = this.cleanup!;
+    const { rest } = this.cleanup!;
     const time = this.now();
     const round = state.clean ?? null;
     // A go the app was closed in is stopped even beside the debt its own removals open.
     if (!round?.started && (state.debt || Object.values(state.files).some((x) => !x.failed))) return void (this.cleaned.why = 'busy');
     if (!round) {
-      const replica = this.replica!;
-      const newest = Math.max(0, ...Object.values(state.recs).map((r) => Number(of(r)[1])));
-      if (total(replica.applied()) - newest < above) return void (this.cleaned.why = 'few');
       // A time further away than a rest comes from a wrong clock.
       const at = state.cleanAt ?? 0;
       if (time < at && at - time <= rest) return void (this.cleaned.why = 'later');
       return this.begin(state, read.revision, signal);
     }
+    const at = state.cleanAt ?? 0;
+    if (time < at && at - time <= rest) return void (this.cleaned.why = 'later');
     // Written "later" than now by more than a rest: a clock set back; the rest starts again from now.
     if (round.at - time > rest) return void (await this.keep({ clean: { ...round, at: time } }, signal), (this.cleaned.why = 'resting'));
     if (time < round.at + rest) return void (this.cleaned.why = 'resting');
@@ -2157,9 +2165,14 @@ export class SyncEngine {
     const replica = this.replica!;
     const clock = replica.applied();
     const name = `r.${total(clock)}.${replica.device}.json`;
-    const later = async (why: CleanupReport['why']) => {
+    const later = async (why: CleanupReport['why'], wait = rest) => {
       this.cleaned.why = why;
-      await this.keep({ cleanAt: this.now() + rest }, signal);
+      await this.keep({ cleanAt: this.now() + wait }, signal);
+    };
+    // The line, access or the cloud's pace: the exchange reports it, and the next try is an hour later.
+    const line = async (e: unknown) => {
+      if (!signal.aborted) await later('failed', HOUR).catch(() => {});
+      return e;
     };
     const text = encodeSnapshot(replica.snapshot());
     const proved = await this.proves(text, replica, state, revision, signal);
@@ -2170,15 +2183,16 @@ export class SyncEngine {
     try {
       file = await this.cloud.create(name, new TextEncoder().encode(text), signal);
     } catch (e) {
-      // For the line, access or the cloud's pace: the next exchange tries again; the cloud full, or anything else: a
-      // rest later.
-      if (signal.aborted || (ofConnection(e) && !(e instanceof CloudError && e.kind === 'full'))) throw e;
+      // The cloud full, or anything else: a rest later.
+      if (signal.aborted) throw e;
+      if (ofConnection(e) && !(e instanceof CloudError && e.kind === 'full')) throw await line(e);
       return later('failed');
     }
     this.alive(signal);
     // Not read for the line: R stays an ordinary recovery snapshot, not relied on; a later round dominates it.
-    const back = await this.read(file.id, signal).catch((e: unknown) => {
-      if (signal.aborted || e instanceof UpdateNeeded || ofConnection(e)) throw e;
+    const back = await this.read(file.id, signal).catch(async (e: unknown) => {
+      if (signal.aborted || e instanceof UpdateNeeded) throw e;
+      if (ofConnection(e)) throw await line(e);
       return null;
     });
     if (back !== text) {
@@ -2240,14 +2254,19 @@ export class SyncEngine {
       await this.keep({ clean: { ...round, at: this.now(), started: 0, kept } }, signal);
     };
     if (round.started) return stop(0);
+    const asked = this.asked;
     const listing = await this.drain(null, signal);
     const removed = new Set(listing.removed);
     const byName = new Map<string, string[]>();
     const sizes = new Map<string, number>();
+    let trashed = false;
     for (const f of listing.files) {
       if (!removed.has(f.id) && !(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
       sizes.set(f.id, f.size);
+      if (f.id === round.id) trashed = !!f.trashed;
     }
+    // In the trash, R is deleted with it: the round ends.
+    if (trashed) return end('gone');
     // Read again by id, not as the state remembers it: a larger recovery snapshot of this device drops R from the
     // live ones there, and R still covers what it covers. Gone, the round ends; not listed yet, it waits.
     const back = await this.read(round.id, signal).catch((e: unknown) => {
@@ -2255,7 +2274,10 @@ export class SyncEngine {
       return null;
     });
     if (back === null || back.length !== round.size || (await this.slices(checksum(back), signal)) !== round.sum) return end('gone');
-    if (!byName.get(round.name)?.includes(round.id)) return void (this.cleaned.why = 'unlisted');
+    if (!byName.get(round.name)?.includes(round.id)) {
+      this.cleaned.why = 'unlisted';
+      return void (await this.keep({ cleanAt: this.now() + HOUR }, signal));
+    }
     const { packets, clash } = await this.packetsToGo(byName, round, signal);
     // Snapshots are read only when the packets leave room for them, and no more of them than R's length twice.
     const snapshots = packets.length >= most ? null : await this.snapshotsToGo(byName, sizes, round, state, clash, signal);
@@ -2265,9 +2287,24 @@ export class SyncEngine {
     if (!doomed.length) return full ? stop(0) : end('done');
     const started = this.now();
     if (!(await this.keep({ clean: { ...round, started } }, signal))) return void (this.cleaned.why = 'busy');
+    // R still there, neither removed nor in the trash, as the feed from the listing on tells: every so many
+    // removals, and before the first snapshot.
+    let cursor = listing.cursor;
+    const present = async () => {
+      const feed = await this.drain(cursor, signal);
+      cursor = feed.cursor;
+      return !feed.removed.includes(round.id) && !feed.files.some((f) => f.id === round.id && f.trashed);
+    };
     let count = 0;
     for (const id of doomed) {
-      if (count >= most || this.now() - started > CLEAN_WINDOW || this.dirty || this.stale) return stop(count);
+      if (count >= most || this.now() - started > CLEAN_WINDOW || this.dirty || this.stale || this.asked !== asked) return stop(count);
+      if ((count && count % CLEAN_CHECK === 0) || (count === packets.length && snapshots?.ids.length)) {
+        const there = await present().catch((e: unknown) => {
+          if (signal.aborted) throw e;
+          return false;
+        });
+        if (!there) return stop(count);
+      }
       try {
         await this.cloud.remove(id, signal);
       } catch (e) {

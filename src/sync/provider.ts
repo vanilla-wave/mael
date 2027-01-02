@@ -4,7 +4,8 @@
 // A provider keeps no memory of earlier attempts: a repeat may leave a duplicate file.
 // Trash is not removal: a trashed file stays listed and readable until the cloud deletes it.
 
-export type CloudFile = { id: string; name: string; size: number };
+/** `trashed`: in the trash (or in a trashed folder); it stays readable until the cloud deletes it. */
+export type CloudFile = { id: string; name: string; size: number; trashed?: boolean };
 export type CloudChanges = { files: CloudFile[]; removed: string[]; cursor: string; more: boolean };
 export type CloudProvider = {
   /**
@@ -106,15 +107,16 @@ function parseCursor(cursor: string): [string, number, string] {
  * It keeps the same promises as a real one: listing pages by id order, a feed of every
  * create and remove, and cursors that survive writes made between pages.
  */
-export function memoryProvider(options: { pageSize?: number } = {}): CloudProvider {
+/** A cloud in memory, for tests; `trash` puts a file in the trash, as a person does. */
+export function memoryProvider(options: { pageSize?: number } = {}): CloudProvider & { trash(id: string): void } {
   const pageSize = options.pageSize ?? 100;
-  const files = new Map<string, { name: string; data: Uint8Array }>();
+  const files = new Map<string, { name: string; data: Uint8Array; trashed?: boolean }>();
   const log: string[] = [];
   let counter = 0;
 
   const describe = (id: string): CloudFile => {
     const file = files.get(id)!;
-    return { id, name: file.name, size: file.data.length };
+    return { id, name: file.name, size: file.data.length, ...(file.trashed ? { trashed: true } : {}) };
   };
 
   return {
@@ -158,6 +160,13 @@ export function memoryProvider(options: { pageSize?: number } = {}): CloudProvid
     async remove(id, signal) {
       throwIfAborted(signal);
       if (files.delete(id)) log.push(id);
+    },
+    trash(id) {
+      const file = files.get(id);
+      if (file && !file.trashed) {
+        file.trashed = true;
+        log.push(id);
+      }
     },
   };
 }

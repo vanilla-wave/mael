@@ -54,7 +54,7 @@ const SERVER = [500, 502, 503, 504];
 const STEP = 256 * 1024;
 /** The pause before asking a session its state again, in ms. */
 const PAUSE = 2000;
-const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,size,ownedByMe,appProperties))';
+const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,size,trashed,ownedByMe,appProperties))';
 
 type DriveFile = {
   id?: string;
@@ -167,6 +167,7 @@ function cloudFile(file: DriveFile, fallback: { name: string; size: number }): C
     id: file.id!,
     name: file.name ?? fallback.name,
     size: file.size !== undefined && Number.isFinite(size) ? size : fallback.size,
+    ...(file.trashed ? { trashed: true } : {}),
   };
 }
 
@@ -394,7 +395,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
         pageSize,
         pageToken: page,
         spaces: 'drive',
-        fields: 'nextPageToken,incompleteSearch,files(id,name,size)',
+        fields: 'nextPageToken,incompleteSearch,files(id,name,size,trashed)',
       })}`,
       signal,
       page !== undefined,

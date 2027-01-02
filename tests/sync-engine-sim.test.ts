@@ -771,12 +771,15 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     const state = stateOf(d) as { clean?: unknown; debt?: unknown } | null;
     return state?.clean || state?.debt;
   });
-  for (let i = 0, after = 0; i < 30 && after < 2; i++) {
-    after = cleaning() ? 0 : after + 1;
-    clock.now += INTERVAL;
-    fire();
-    await ticks(slow ? 400 : 40);
-  }
+  const settleCleaning = async () => {
+    for (let i = 0, after = 0; i < 30 && after < 2; i++) {
+      after = cleaning() ? 0 : after + 1;
+      clock.now += INTERVAL;
+      fire();
+      await ticks(slow ? 400 : 40);
+    }
+  };
+  await settleCleaning();
   for (const d of devices) for (const t of d.tabs) [t.calls, t.checks, t.refused, t.creates] = [0, 0, 0, 0];
   for (let i = 0; i < 10; i++) {
     clock.now += INTERVAL / 10;
@@ -809,7 +812,9 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
     await ticks(slow ? 400 : 40);
     assert.ok((lead.checks ?? 0) <= 1, `seed ${seed}: ${lead.checks} exchanges for 30 announcements`);
   }
-  // Whatever was deleted, the cloud serves a brand-new device every note the devices hold.
+  // Whatever was deleted, the cloud serves a brand-new device every note the devices hold. The typing above may
+  // have begun a round: it ends first.
+  await settleCleaning();
   for (let i = 0; i < 2; i++) {
     clock.now += INTERVAL + 1;
     fire();
