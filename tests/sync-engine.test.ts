@@ -6695,6 +6695,29 @@ test('with debts not judged by a listing (the default), the engine keeps no memo
   assert.ok(stateOf(d).debt, 'the waiting part stays owed');
 });
 
+test('turned off again, a part waiting in later goes back into the debt: the packet it waited for reaches the cloud', async () => {
+  const c = cloud();
+  const [d] = await dayOld(c, ['mine']);
+  const x = Replica.create('X');
+  const x1 = made(x, 'x1');
+  await putPacket(c, made(x, 'x2'));
+  await d.engine.sync();
+  await lose(c, (f) => f.name === 'p.X.2.json');
+  await judge([d]);
+  assert.deepEqual(stateOf(d).later, { X: 2 });
+  // The app starts again with the option off; the packet X2 waited for comes.
+  d.engine.stop();
+  d.engine = engineFor(d.backend, c.provider, { quiet: 60_000 }, d.timers);
+  d.engine.start();
+  await d.engine.sync();
+  assert.ok(!('later' in stateOf(d)), 'no later with the option off');
+  assert.ok(stateOf(d).debt, 'owed again, as before');
+  await putPacket(c, x1);
+  await judge([d]);
+  await hours(d, 3);
+  assert.deepEqual(namesOf(await newcomer(c)), ['mine', 'x1', 'x2']);
+});
+
 test('a listing after an expired cursor takes out what the memory holds: a removed recovery snapshot it still shows is not read', async () => {
   const { c, ghosts, inner } = lagCloud();
   const [a, b] = await dayOld(c, ['a', 'b']);

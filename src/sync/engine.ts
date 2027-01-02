@@ -21,7 +21,8 @@
 // stored cursor, which does not move: listed or added by that feed, and never reported removed (see lone). Only for
 // the rest a recovery snapshot is written. A listing answers only once the memory of removals (which forgets none)
 // has run `linger` long; else, or when the listing fails, the recovery snapshot is written. Judged, the debt goes;
-// what of it only waits (a packet nobody can complete yet) is owed again once applied. Every device reads each live recovery
+// what of it only waits (a packet nobody can complete yet) is owed again once applied. All this is off by default
+// (SyncOptions.judgeByListing says why): then every debt the live recovery snapshots do not cover gets one. Every device reads each live recovery
 // snapshot once and takes it in. Every file still to read is in one list, read by one reader.
 //
 // A restored backup or a copied profile would go on under the id of the original, and two devices under one
@@ -93,8 +94,8 @@ export type SyncOptions = {
    */
   judgeByListing?: boolean;
   /**
-   * In ms, three days: a listing answers for a debt only once the memory of removals ran this long. No listing shows
-   * a removed file a day after its removal; three days are on the safe side of that. Counted in the engine's own
+   * In ms, three days: a listing answers for a debt only once the memory of removals ran this long. The assumption,
+   * not measured yet, is that no listing shows a removed file a day after its removal; three days are on its safe side. Counted in the engine's own
    * time, which runs no faster than real time (State.followed).
    */
   linger?: number;
@@ -1992,8 +1993,10 @@ export class SyncEngine {
         // What of a judged debt only waited is owed again once applied, unless a recovery snapshot read brings it.
         const applied = replica.applied();
         const given = paid(pulled.recs);
-        const later = this.judging && state.later ? only(state.later, (d, s) => s > (applied[d] ?? 0)) : state.later;
-        const back = this.judging && state.later ? only(appliedOf(state.later, applied), (d, s) => s > (state.clock[d] ?? 0) && s > (given[d] ?? 0)) : null;
+        // Off, a `later` left from a time it was on goes back into the debt, which stays open as before.
+        const later = !this.judging ? undefined : state.later ? only(state.later, (d, s) => s > (applied[d] ?? 0)) : state.later;
+        const back = !this.judging ? state.later ?? null
+          : state.later ? only(appliedOf(state.later, applied), (d, s) => s > (state.clock[d] ?? 0) && s > (given[d] ?? 0)) : null;
         const opens = pulled.loss || !!pulled.owed || !!back;
         const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}, back ?? {}) : state.debt;
         const elsewhere = (state.place ?? null) !== this.place;
