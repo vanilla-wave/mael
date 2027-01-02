@@ -375,6 +375,7 @@ test('an older tab writes beside a newer one between two attempts: its write lea
 });
 
 for (const archiveFirst of [true, false]) {
+  // An outcome test: where the pages end. It holds without this PR's rules for the last packet as well.
   test(`two moves through the store, then more saves in one of them than the log holds: the moves hold, here and in the cloud (${archiveFirst ? 'the outer page made first' : 'the inner page made first'})`, async () => {
     await withIds('dddd', async () => {
       const provider = memoryProvider();
@@ -746,4 +747,87 @@ test('a page with many pages under it purged while a reconnect is committed stay
     assert.equal(here.getSnapshot().notes[id], undefined, 'here: ' + id);
     assert.equal((await shown(x))[id], undefined, 'there: ' + id);
   }
+});
+
+test('joining where receiving the cloud makes a copy, the packets made after it go on with the numbers after the copy', async () => {
+  const provider = memoryProvider();
+  const x = device(provider, [note('s', 'Заголовок X', 'Текст X')]);
+  await x.engine.connect();
+  await settle(provider, [x]);
+  // The same page with another title and text: the cloud's and this one's make a copy when the cloud is received.
+  // A page saved lately goes in the last packet, after that.
+  const y = device(provider, [note('s', 'Заголовок Y', 'Текст Y'), ...pages('k', 5)]);
+  await save(y.backend, [note('k000', 'Страница', 'Печатаю')]);
+  const before = new Set(await names(provider));
+  await y.engine.connect();
+  const made = (await names(provider)).filter((n) => !before.has(n) && n.startsWith('p.'));
+  const seqs = made.map((n) => Number(n.split('.')[2])).sort((a, b) => a - b);
+  assert.deepEqual(seqs, seqs.map((_, i) => i + 1), 'one number each, from 1: ' + made.join(' '));
+  await settle(provider, [x, y]);
+  const here = await shown(y);
+  assert.equal(copies(here), 1);
+  assert.equal(here.k000.blocks[0].text, 'Печатаю');
+  assert.deepEqual(await cloudOf(provider), here);
+});
+
+test('a commit that fails once packets of it stand drops the replica, and the next exchange stores and sends everything', async () => {
+  const provider = memoryProvider();
+  const y = device(provider, pages('p', 3), undefined, { portion: 2000 });
+  await y.engine.connect();
+  await settle(provider, [y]);
+  // An import: its packets stand from the first attempt on; then the commit fails, not as a stale one.
+  await save(y.backend, pages('i', 40).map((n) => ({ ...n, blocks: [{ ...n.blocks[0], text: 'т'.repeat(200) }] })));
+  const commit = y.backend.commitSync.bind(y.backend);
+  let failed = false;
+  y.backend.commitSync = async (c: SyncCommit) => {
+    if (!failed && c.clear?.length) {
+      failed = true;
+      throw new Error('Disk full');
+    }
+    return commit(c);
+  };
+  await y.engine.sync().catch(() => {});
+  assert.ok(failed);
+  await settle(provider, [y]);
+  const here = await shown(y);
+  assert.equal(Object.keys(here).length, 43);
+  assert.deepEqual(await cloudOf(provider), here);
+  const made = (await names(provider)).filter((n) => n.startsWith('p.'));
+  assert.equal(new Set(made).size, made.length, 'no packet twice');
+});
+
+test('joining beside a listed file that cannot be read, a new page typed in while the packets are made is packed once', async () => {
+  const provider = memoryProvider();
+  // It may hold any page: none goes on top of its earlier version, and the join packs everything again instead.
+  await provider.create('p.unreadable0000.1.json', new TextEncoder().encode('{'));
+  let letters = 0;
+  let on = true;
+  const type = async () => {
+    if (on && letters < PAUSED) await save(y.backend, [note('k000', 'Страница', 'а'.repeat(++letters))]);
+  };
+  const y = device(provider, pages('k', 40).map((n) => ({ ...n, blocks: [{ ...n.blocks[0], text: 'т'.repeat(300) }] })), undefined, { portion: 3000, pause: type });
+  const before = new Set(await names(provider));
+  await y.engine.connect();
+  on = false;
+  const made = await madeSince(provider, before);
+  assert.equal(made.filter((p) => p.ids.includes('k000')).length, 1, JSON.stringify(made.map((p) => p.ids.length)));
+  assert.equal((await shown(y)).k000.blocks[0].text, 'а'.repeat(letters));
+});
+
+test('connecting a notebook whose top page was just edited sends it in packets of about a portion', async () => {
+  const provider = memoryProvider();
+  const portion = 3000;
+  const tree = [note('top', 'Блокнот'), ...pages('k', 40).map((n, i) => ({ ...n, parentId: i < 5 ? 'top' : 'k00' + (i % 5), blocks: [{ ...n.blocks[0], text: 'т'.repeat(300) }] }))];
+  const y = device(provider, tree, undefined, { portion });
+  // The top page counts as touched lately: everything under it goes in the last set, which is cut like the rest.
+  await save(y.backend, [note('top', 'Мой блокнот')]);
+  const before = new Set(await names(provider));
+  await y.engine.connect();
+  const made = await madeSince(provider, before);
+  assert.ok(made.length > 5, 'packets: ' + made.length);
+  const sizeOf = new Map(tree.map((n) => [n.id, new TextEncoder().encode(JSON.stringify(n)).length]));
+  for (const p of made) if (p.ids.length > 1) assert.ok(p.ids.reduce((sum, id) => sum + (sizeOf.get(id) ?? 0), 0) <= portion, 'packet ' + p.seq);
+  await settle(provider, [y]);
+  assert.equal((await shown(y)).top.title, 'Мой блокнот');
+  assert.deepEqual(await cloudOf(provider), await shown(y));
 });

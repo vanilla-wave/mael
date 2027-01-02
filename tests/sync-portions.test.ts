@@ -883,6 +883,7 @@ test('a stored page whose id is "__proto__" is reported and stays pending, after
   assert.deepEqual(Object.keys(shown(z)).sort(), ['a', 'b']);
 });
 
+// An outcome test: where the pages end. It holds without this PR's rules for the last packet as well.
 test('random histories of paired moves of pages the replica holds, with new pages and saves beside them: every move holds, here and there', async () => {
   for (let seed = 1; seed <= 40; seed++) {
     const r = numbers(seed);
@@ -930,6 +931,7 @@ test('random histories of paired moves of pages the replica holds, with new page
   }
 });
 
+// Where the page ends is an outcome that holds without this PR's rules too; that it shows only with its parent is the closure.
 test('a new page under a page another device made, then typing in that page: a device catching up in batches shows the new page only with its parent, and an edit there keeps it where it was put', async () => {
   const provider = memoryProvider();
   const open = (d: Device) => openStoreWith({ notes: {}, selectedId: null, expanded: [] }, d.backend, { saveDelay: 1e6 });
