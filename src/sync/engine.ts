@@ -2479,9 +2479,17 @@ export class SyncEngine {
     }
     // In the trash, R is deleted with it: the round ends.
     if (trashed) return end('gone');
+    // Not listed, nor remembered as removed (the memory may have begun anew since): read by id. Gone, the round
+    // ends. There, it is older than a day, which a listing shows: a look a rest later.
     if (!listed) {
+      const here = await this.cloud.read(round.id, signal).then(() => true, (e: unknown) => {
+        if (signal.aborted) throw e;
+        return e instanceof CloudError && e.kind === 'missing' ? false : null;
+      });
+      this.alive(signal);
+      if (here === false) return end('gone');
       this.cleaned.why = 'unlisted';
-      return void (await this.keep({ cleanAt: this.now() + HOUR }, signal));
+      return void (await this.keep({ cleanAt: this.now() + (here ? rest : HOUR) }, signal));
     }
     // Read again by id once, not as the state remembers it: a larger recovery snapshot of this device drops R from
     // the live ones there, and R still covers what it covers. Files do not change: later goes need not read it.

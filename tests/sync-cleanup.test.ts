@@ -53,7 +53,7 @@ function world() {
   const recWrites: Array<{ by: string; at: number }> = [];
   const recReads = new Map<string, number>();
   /** Reads of snapshots, by device, time and length. */
-  const snapReads: Array<{ by: string; at: number; size: number; name: string }> = [];
+  const snapReads: Array<{ by: string; at: number; size: number; bytes: number; name: string }> = [];
   /** Hooks a test sets: what a read of an id gives; what happens after a removal. */
   const hooks: {
     read?: (d: Device, id: string, data: Uint8Array) => Uint8Array;
@@ -83,7 +83,7 @@ function world() {
       }),
       read: (id, signal) => call(async () => {
         if (cloud.get(id)?.name.startsWith('r.')) recReads.set(d.name, (recReads.get(d.name) ?? 0) + 1);
-        if (/^[sr]\./.test(cloud.get(id)?.name ?? '')) snapReads.push({ by: d.name, at: clock.now, size: cloud.get(id)!.text.length, name: cloud.get(id)!.name });
+        if (/^[sr]\./.test(cloud.get(id)?.name ?? '')) snapReads.push({ by: d.name, at: clock.now, size: cloud.get(id)!.text.length, bytes: new TextEncoder().encode(cloud.get(id)!.text).length, name: cloud.get(id)!.name });
         const data = await inner.read(id, signal);
         return hooks.read ? hooks.read(d, id, data) : data;
       }),
@@ -617,9 +617,13 @@ test('cleanup: a go reads snapshots for no more than R\'s length twice; the rest
   await w.passUntil('the round ends', () => a.whys.includes('done'));
   // A go is one exchange, and the clock stands still in it here: reads of R itself left aside.
   const reads = w.snapReads.slice(rest).filter((x) => x.by === 'A' && x.name !== r.name);
-  const goes = [...Map.groupBy(reads, (x) => x.at).values()].map((g) => g.reduce((n, x) => n + x.size, 0));
+  const goes = [...Map.groupBy(reads, (x) => x.at).values()];
   assert.ok(goes.length >= 3, `${goes.length} goes`);
-  for (const bytes of goes) assert.ok(bytes <= 2 * r.text.length + r.text.length, `${bytes} read in a go, R ${r.text.length}`);
+  // The bytes downloaded: no more than R's length twice, or the one snapshot a go always reads.
+  for (const go of goes) {
+    const bytes = go.reduce((n, x) => n + x.bytes, 0);
+    assert.ok(bytes <= Math.max(2 * r.text.length, ...go.map((x) => x.bytes)), `${bytes} bytes read in a go, R ${r.text.length}`);
+  }
   assert.equal(w.names().filter((n) => n.startsWith('s.') && Number(n.split('.')[1]) <= Number(r.name.split('.')[1])).length, 0, 'every snapshot R covers went');
   await w.end('snapshots a few a go');
 });
@@ -975,4 +979,36 @@ test('cleanup: sync() while a go lists resolves without a removal; a quiet excha
   await w.pass(30 * MIN, MIN);
   assert.ok(removedBy(w, a).length > 0, 'a quiet exchange goes on');
   await w.end('sync() while a go lists');
+});
+
+test('cleanup: R removed while the memory began anew ends the round: it is read by id, not looked for every hour', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  const r = stateOf(a).clean!.id;
+  // A is away; the person deletes R; every cursor A had has expired when it comes back: its memory begins anew,
+  // without R.
+  const old = new Set<string>();
+  let collecting = true;
+  w.hooks.changes = async (d, cursor, page) => {
+    if (d === a && cursor !== null && old.has(cursor)) throw new CloudError('cursor', 'Expired');
+    if (d === a && collecting) old.add(page.cursor);
+    return page;
+  };
+  await w.pass(10 * MIN, 10 * MIN);
+  collecting = false;
+  a.away = true;
+  w.person = true;
+  await providerOf(b).remove(r);
+  await w.pass(HOUR, 10 * MIN);
+  const expired = old.size;
+  a.away = false;
+  const before = w.lists.get('A') ?? 0;
+  await w.pass(2 * HOUR, 10 * MIN);
+  w.hooks.changes = undefined;
+  assert.ok(expired > 0 && (w.lists.get('A') ?? 0) > before, 'listed anew after the cursor expired');
+  assert.ok(a.whys.includes('gone'), a.whys.join(' '));
+  assert.notEqual(stateOf(a).clean?.id, r, 'the round of that R ended');
+  await w.end('R gone beyond the memory');
 });
