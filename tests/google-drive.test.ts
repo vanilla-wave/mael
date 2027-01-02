@@ -256,7 +256,7 @@ test('a repeat after a lost answer may leave a duplicate; both read back the sam
     const file = await p.create('packet', bytes('payload'));
     assert.equal(drive.tagged('sync-file').length, 2);
     for (const f of drive.tagged('sync-file')) assert.deepEqual(await p.read(f.id), bytes('payload'));
-    assert.deepEqual(file, { id: file.id, name: 'packet', size: 7 });
+    assert.deepEqual(file, { id: file.id, name: 'packet', size: 7, created: file.created });
   }));
 
 test('a lost folder create may leave a second folder; files in both are found', () =>
@@ -499,3 +499,17 @@ test('sync code uses no API missing from Hermes or a browser', () => {
   ];
   for (const pattern of banned) assert.ok(!pattern.test(code), `src/sync uses ${pattern}`);
 });
+
+test("the feed tells the newest time of Drive's own clock among its changes, a removal included; a file, when Drive made it", () =>
+  withDrive(async (drive, p) => {
+    const first = await p.create('a.json', bytes('1'));
+    assert.equal(typeof first.created, 'number');
+    let page = await p.changes(null);
+    while (page.more) page = await p.changes(page.cursor);
+    const cursor = page.cursor;
+    await p.remove(first.id);
+    const after = await p.changes(cursor);
+    assert.deepEqual(after.removed, [first.id]);
+    assert.equal(typeof after.at, 'number');
+    assert.ok(after.at! >= first.created!, 'not before the file was made');
+  }));

@@ -4,8 +4,16 @@
 // A provider keeps no memory of earlier attempts: a repeat may leave a duplicate file.
 // Trash is not removal: a trashed file stays listed and readable until the cloud deletes it.
 
-export type CloudFile = { id: string; name: string; size: number };
-export type CloudChanges = { files: CloudFile[]; removed: string[]; cursor: string; more: boolean };
+/**
+ * `trashed`: in the trash (or in a trashed folder); it stays readable until the cloud deletes it. `created`: when
+ * the cloud made it, in ms of the cloud's own clock, if the cloud tells.
+ */
+export type CloudFile = { id: string; name: string; size: number; trashed?: boolean; created?: number };
+/**
+ * `at`: the newest time, in ms of the cloud's own clock, of the changes this page reports (removals included), if
+ * the cloud tells. The times of a cloud never come from a device's clock.
+ */
+export type CloudChanges = { files: CloudFile[]; removed: string[]; cursor: string; more: boolean; at?: number };
 export type CloudProvider = {
   /**
    * null: from the beginning. Lists existing files, then reports everything changed since the
@@ -106,15 +114,27 @@ function parseCursor(cursor: string): [string, number, string] {
  * It keeps the same promises as a real one: listing pages by id order, a feed of every
  * create and remove, and cursors that survive writes made between pages.
  */
-export function memoryProvider(options: { pageSize?: number } = {}): CloudProvider {
+/**
+ * A cloud in memory, for tests; `trash` puts a file in the trash, as a person does. `now`: the cloud's own clock,
+ * which dates files and changes; without it the cloud tells no time.
+ */
+export function memoryProvider(options: { pageSize?: number; now?: () => number } = {}): CloudProvider & { trash(id: string): void } {
   const pageSize = options.pageSize ?? 100;
-  const files = new Map<string, { name: string; data: Uint8Array }>();
+  const files = new Map<string, { name: string; data: Uint8Array; trashed?: boolean; created?: number }>();
   const log: string[] = [];
+  const times: Array<number | undefined> = [];
   let counter = 0;
+  const change = (id: string) => {
+    log.push(id);
+    times.push(options.now?.());
+  };
 
   const describe = (id: string): CloudFile => {
     const file = files.get(id)!;
-    return { id, name: file.name, size: file.data.length };
+    return {
+      id, name: file.name, size: file.data.length, ...(file.trashed ? { trashed: true } : {}),
+      ...(file.created !== undefined ? { created: file.created } : {}),
+    };
   };
 
   return {
@@ -135,11 +155,13 @@ export function memoryProvider(options: { pageSize?: number } = {}): CloudProvid
       }
       const end = Math.min(log.length, start + pageSize);
       const changed = [...new Set(log.slice(start, end))];
+      const at = times.slice(start, end).filter((t): t is number => t !== undefined);
       return {
         files: changed.filter((id) => files.has(id)).map(describe),
         removed: changed.filter((id) => !files.has(id)),
         cursor: JSON.stringify(['feed', end, '']),
         more: end < log.length,
+        ...(at.length ? { at: Math.max(...at) } : {}),
       };
     },
     async read(id, signal) {
@@ -151,13 +173,20 @@ export function memoryProvider(options: { pageSize?: number } = {}): CloudProvid
     async create(name, data, signal) {
       throwIfAborted(signal);
       const id = 'm' + String(++counter).padStart(12, '0');
-      files.set(id, { name, data: data.slice() });
-      log.push(id);
+      files.set(id, { name, data: data.slice(), created: options.now?.() });
+      change(id);
       return describe(id);
     },
     async remove(id, signal) {
       throwIfAborted(signal);
-      if (files.delete(id)) log.push(id);
+      if (files.delete(id)) change(id);
+    },
+    trash(id) {
+      const file = files.get(id);
+      if (file && !file.trashed) {
+        file.trashed = true;
+        change(id);
+      }
     },
   };
 }
