@@ -28,7 +28,7 @@ const wrong = { retry: true, attention: true, alarm: true } as const;
 
 /**
  * The words for a status; `pageTitle` names the page a `damaged` status points to, null when there is
- * none to open. `where`: a browser tab forgets the Google sign-in when it closes; the apps keep it.
+ * none to open. `where`: a browser tab forgets the Google sign-in when it closes.
  */
 export function syncWords(status: SyncStatus, pageTitle: (id: string) => string | null, where: 'browser' | 'app' = 'app'): SyncWords {
   switch (status.state) {

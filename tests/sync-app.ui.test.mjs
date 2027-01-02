@@ -1,6 +1,7 @@
 // Sync in the built web app, through its settings. A build made here with a test client id, over Google
 // faked at the network layer: Google's token client with a real consent window, and Drive served by the
-// fake Drive in Node. The page's sync object (the test handle) is only read, to wait for a status.
+// fake Drive in Node. The page's sync object (the test handle) is read to wait for a status; a test
+// that needs a failure or a count replaces one of its methods.
 // The usual build, made without client ids, shows nothing of sync, asks nothing of any other host and
 // holds no test handle. MAEL_SHOTS=<dir> saves a screenshot of every state, wide and narrow, light and dark.
 import assert from 'node:assert/strict';
@@ -847,7 +848,7 @@ test('a held Enter on "Отмена" closes the confirmation for good; a card ch
   assert.match(await page.evaluate(() => document.activeElement?.textContent ?? ''), /^Синхронизируйте заметки/);
 });
 
-test('a first exchange that failed and waits: "Синхронизировать сейчас" is there once the connecting is over, and pressing it calls sync(), which ends the wait', async (t) => {
+test('a first exchange that failed and waits: "Синхронизировать сейчас" is there once the connecting is over, and pressing it calls sync()', async (t) => {
   freshCloud();
   const { page, net } = await profile(t);
   await openSettings(page);
@@ -862,7 +863,8 @@ test('a first exchange that failed and waits: "Синхронизировать 
   }, HANDLE, { timeout: 15000 });
   await settings(page).getByText('Первая синхронизация…', { exact: true }).waitFor();
   await button(page, 'Синхронизировать сейчас').waitFor({ timeout: 15000 });
-  // The engine retries by itself after a while too: what the button adds is the call, counted here.
+  // The engine retries by itself after a while too: what the button adds is the call, counted here. That
+  // sync() cuts a backoff short is the engine's own test (sync-engine.test.ts, "the cloud sets the pace").
   await page.evaluate((handle) => {
     const sync = window[handle];
     const real = sync.sync;
