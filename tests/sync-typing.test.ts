@@ -489,13 +489,15 @@ for (const count of [8, 9]) {
   });
 }
 
-test('a page touched lately goes last with every new page under it', async () => {
+for (const held of [true, false]) {
+  test(`a page touched lately goes last with every new page under it (${held ? 'a page the replica holds' : 'a new page of the import'})`, async () => {
   const provider = memoryProvider();
-  const y = device(provider, [note('top', 'Страница')], undefined, { portion: 1 });
+  const y = device(provider, held ? [note('top', 'Страница')] : [note('p', 'Другая')], undefined, { portion: 1 });
   await y.engine.connect();
   await settle(provider, [y]);
-  // New pages under it in a write of many, as an import makes, then a save of the page itself.
-  await save(y.backend, [...pages('k', 12).map((n, i) => ({ ...n, parentId: i < 4 ? 'top' : 'k000' })), ...pages('m', 3)]);
+  // New pages under it in a write of many, as an import makes (with the page itself where it is new), then a save
+  // of the page alone: it goes last as one touched lately, not only as one the replica holds.
+  await save(y.backend, [...(held ? [] : [note('top', 'Страница')]), ...pages('k', 12).map((n, i) => ({ ...n, parentId: i < 4 ? 'top' : 'k000' })), ...pages('m', 3)]);
   await save(y.backend, [note('top', 'Страница', 'Текст')]);
   const before = new Set(await names(provider));
   await y.engine.sync();
@@ -504,7 +506,8 @@ test('a page touched lately goes last with every new page under it', async () =>
   assert.ok(last.ids.includes('top'), JSON.stringify(made));
   assert.deepEqual(last.ids.filter((id) => id.startsWith('k')).sort(), pages('k', 12).map((n) => n.id));
   assert.ok(made.length > 1, 'the other new pages go before: ' + JSON.stringify(made));
-});
+  });
+}
 
 test('a commit that fails once packets of it stand drops the replica, and the next exchange stores and sends everything', async () => {
   const provider = memoryProvider();
@@ -582,9 +585,12 @@ for (const reconnect of ['ffff', '0000']) for (const pageIds of ['02', '20']) fo
 
 test('the last packet of a store holds only pages of the commit: never more than the one packet main makes of it', async () => {
   const provider = memoryProvider();
-  const y = device(provider, pages('p', 30), undefined, { portion: 2000 });
+  const y = device(provider, [...pages('p', 30), note('unrelated', 'Другая')], undefined, { portion: 2000 });
   await y.engine.connect();
   await settle(provider, [y]);
+  // A page saved and sent before: still among the last writes the log keeps, but no page of the next commit.
+  await save(y.backend, [note('unrelated', 'Другая, правка')]);
+  await y.engine.sync();
   // Pages the replica holds, each saved alone, as a person stars them one after another; new pages beside them.
   for (const n of pages('p', 30)) await save(y.backend, [{ ...n, favorite: !n.favorite }]);
   await save(y.backend, pages('n', 20).map((n) => ({ ...n, blocks: [{ ...n.blocks[0], text: 'т'.repeat(300) }] })));

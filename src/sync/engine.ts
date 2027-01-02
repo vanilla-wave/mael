@@ -350,7 +350,6 @@ function perPage<T>() {
       else kept.set(id, value);
       return value;
     },
-    clear: () => kept.clear(),
   };
 }
 

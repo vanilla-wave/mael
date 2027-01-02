@@ -761,12 +761,20 @@ test('an import into a connected notebook goes in packets of about a portion, pa
     const parents = new Map<string, string | null>([['a', null], ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
     assert.deepEqual(orphans(before, after, parents), [], `seed ${seed}: parents first`);
   }
+  // At the usual portion the same import goes in one packet: packets are about a portion, not a page each.
+  const provider = memoryProvider();
+  const x = device(provider, [note('a', 'A')]);
+  await x.engine.connect();
+  await settle(provider, [x]);
+  const before = await packets(provider);
+  await write(x, Array.from({ length: 25 }, (_, i) => note('q' + String(i).padStart(2, '0'), 'q' + i, null, 'т'.repeat(200))));
+  await settle(provider, [x]);
+  assert.equal((await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq)).length, 1);
 });
 
 test('a letter typed at every attempt of storing an import, also with a listed file that cannot be read: everything is sent, and every page stays where it was put', async () => {
   for (let seed = 1; seed <= 24; seed++) {
     const r = numbers(seed);
-    const mode = 'store' as 'join' | 'store';
     const open = seed % 4 < 2;
     const provider = memoryProvider();
     // A file no device can read: every page might be held by someone, so none goes on top of its earlier version.
@@ -782,13 +790,11 @@ test('a letter typed at every attempt of storing an import, also with a listed f
       const n = tree.find((t) => t.id === typed)!;
       await write(x, [{ ...n, blocks: [{ ...n.blocks[0], text: n.blocks[0].text + 'а'.repeat(++letters) }] }]);
     };
-    const x = device(provider, mode === 'join' ? tree : [note('a', 'A')], 1 + Math.floor(r.next() * 900));
-    if (mode === 'store') {
-      await x.engine.connect();
-      await x.engine.sync();
-      // One write, as an import makes.
-      await write(x, tree);
-    }
+    const x = device(provider, [note('a', 'A')], 1 + Math.floor(r.next() * 900));
+    await x.engine.connect();
+    await x.engine.sync();
+    // One write, as an import makes.
+    await write(x, tree);
     const before = await packets(provider);
     if (r.next() < 0.5) await type();
     // A letter after every read that returns notes.
@@ -798,12 +804,12 @@ test('a letter typed at every attempt of storing an import, also with a listed f
       if (got.notes.length) await type();
       return got;
     };
-    await (mode === 'join' ? x.engine.connect() : x.engine.sync());
+    await x.engine.sync();
     on = false;
     for (let i = 0; i < 3; i++) await x.engine.sync();
     const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
     assert.ok(letters >= 1, `seed ${seed}: typed`);
-    const parents = new Map<string, string | null>([...(mode === 'store' ? [['a', null] as [string, null]] : []), ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
+    const parents = new Map<string, string | null>([['a', null] as [string, null], ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
     // A loop of parents as written has no place to keep: its pages are left out.
     const looped = (id: string) => {
       const seen = new Set<string>();
@@ -813,7 +819,7 @@ test('a letter typed at every attempt of storing an import, also with a listed f
       }
       return false;
     };
-    for (const [id, parent] of parents) if (shown(x)[id] && !looped(id)) assert.equal(shown(x)[id].parentId, parent, `seed ${seed}: ${mode}${open ? ', a file unread' : ''}: ${id}`);
+    for (const [id, parent] of parents) if (shown(x)[id] && !looped(id)) assert.equal(shown(x)[id].parentId, parent, `seed ${seed}${open ? ', a file unread' : ''}: ${id}`);
     assert.deepEqual(x.backend.data.pending.size, 0, `seed ${seed}: everything stored`);
     // The page typed in holds its text with every letter typed, here and in what went up.
     const typedText = tree.find((t) => t.id === typed)!.blocks[0].text + 'а'.repeat(letters);
