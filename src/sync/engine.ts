@@ -1199,8 +1199,8 @@ export class SyncEngine {
         })(), signal);
         for (const id of since ?? pending) if (!raws.has(id) && (!sent.has(id) || sent.get(id) !== undefined)) changes[id] = null;
         const rejected = new Set<string>();
-        // A page's note depends on its raw one too: every page packed now is worked out again.
-        const redo = new Set([...Object.keys(changes), ...undone]);
+        // A page's note depends on its raw one too: every page written since, or packed now, is worked out again.
+        const redo = new Set([...(since ?? []), ...Object.keys(changes), ...undone]);
         for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)) {
           if (r.packet) made.push({ packet: r.packet, bytes: r.bytes! });
           for (const id of r.delta.records) records.add(id);

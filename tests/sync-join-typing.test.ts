@@ -123,6 +123,8 @@ async function join(scene: Scene, log = true) {
   let stale = 0;
   const commit = y.backend.commitSync.bind(y.backend);
   y.backend.commitSync = async (c: SyncCommit) => {
+    // A sync commit a save makes for another tab is no commit of the join.
+    if (c.nextRevision.startsWith('elsewhere')) return commit(c);
     if (!y.backend.data.records.has('state')) await scene.saves[commits++]?.(y.backend);
     try {
       await commit(c);
@@ -282,6 +284,27 @@ test('a page removed between two attempts with its mark cleared by a sync commit
     }],
   });
   assert.equal(stored(here.y.backend, 'a')?.title, 'Своя');
+});
+
+test('a page written back as it was packed, after a gap had it removed elsewhere, is stored as main stores it', async () => {
+  // a is stored as JSON with spaces: a write of it is seen. The first attempt packs it; another tab's sync commit
+  // removes it and clears its mark, so the second attempt, after the gap, would write it back; a save puts back
+  // the same bytes before the third. Main writes nothing for a then, and neither does this.
+  const raw = JSON.stringify(note('a', 'Своя'), null, 1);
+  const here = await sameAsMain({
+    cloud: [note('x', 'Из облака')],
+    here: [['a', raw], note('y', 'Другая')],
+    saves: [
+      async (b) => {
+        await save(b, [], ['a']);
+        const r = await b.readSync([], {});
+        await b.commitSync({ revision: r.revision, syncRevision: r.syncRevision, nextRevision: 'elsewhere' + revisions, clear: ['a'] });
+      },
+      (b) => save(b, [['a', raw]]),
+    ],
+  });
+  assert.equal(here.stale, 2);
+  assert.equal(here.y.backend.data.notes.get('a'), raw, 'as saved');
 });
 
 /** A small seeded random generator. */
