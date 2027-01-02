@@ -122,7 +122,7 @@ async function run(seed: number, steps: number, rnd: () => number, slow: boolean
       run();
     }
   };
-  const inner = memoryProvider({ pageSize: 4 });
+  const inner = memoryProvider({ pageSize: 4, now: () => clock.now });
   /** The cloud as it is: file id → name and text. */
   const cloud = new Map<string, { name: string; text: string }>();
   const gone = new Map<string, { name: string; data: Uint8Array }>();

@@ -110,13 +110,13 @@ export type SyncOptions = {
    * for every debt the live ones do not cover. It rests on how long a listing may still show a removed file, which
    * has not been measured on a real Google Drive account yet; once that check confirms no listing shows a removed
    * file a day after its removal, it can be turned on. Off, the engine does what it did before: no memory of
-   * removals, no own time, no mark, a debt with a hole stays open.
+   * removals, no time of the cloud, no mark, a debt with a hole stays open.
    */
   judgeByListing?: boolean;
   /**
-   * In ms, three days: a listing answers for a debt only once the memory of removals ran this long. The assumption,
-   * not measured yet, is that no listing shows a removed file a day after its removal; three days are on its safe side. Counted in the engine's own
-   * time, which runs no faster than real time (State.followed).
+   * In ms, three days: a listing answers for a debt only once the memory of removals ran this long, and a removal
+   * is remembered this long. The assumption, not measured yet, is that no listing shows a removed file a day after its
+   * removal; three days are on its safe side. Counted in the cloud's own time (State.cloudNow), never a device's.
    */
   linger?: number;
   /**
@@ -176,20 +176,17 @@ type State = {
   later?: Clock | null;
   /**
    * The record GONE holds every removal the feed reported up to `cursor` in the last `linger` (see Gone); absent in
-   * states written before it. Another cursor in the state means a feed read without it. `since` (in `followed` time):
-   * when the memory began.
+   * states written before it. Another cursor in the state means a feed read without it. `since` (in the cloud's time):
+   * when the memory began, null when the cloud told no time then.
    */
-  gone?: { cursor: string | null; since: number };
+  gone?: { cursor: string | null; since: number | null };
   /**
-   * A time of its own in ms, by which `since` and the batches of GONE are measured: each exchange an hour or more
-   * after the last step (`stepped`, the highest wall time seen) adds the time since, at most twelve hours. It runs no
-   * faster than real time: a clock set back and right again adds nothing, one set ahead twelve hours at most, so a
-   * wrong clock takes half a day off the three a listing waits, where one day is needed. An app opened once a day
-   * comes to trust a listing in about six days. Once a listing answers, it steps only with a commit made anyway:
-   * lagging, it keeps removals longer.
+   * "Now" of the cloud, in ms of its own clock: the newest time of a change or of a file's creation this device has
+   * seen (CloudChanges.at, CloudFile.created), never going back. No clock of a device measures anything that guards
+   * notes: the memory of removals, a listing's trust and R's rest are measured by this. It stands still while nothing
+   * changes, and then everything is kept longer. Absent while the cloud told no time, or with judgeByListing off.
    */
-  followed?: number;
-  stepped?: number;
+  cloudNow?: number;
   /** The debt window (its debtAt) a listing was begun for, stored before it: a start that finds it lists no more. */
   listing?: number;
   /** The cleanup round under way, or null; no round begins before `cleanAt`. */
@@ -207,10 +204,11 @@ type There = { names: Set<string>; ids: Set<string> };
 const MAX_GONE = 20_000;
 
 /**
- * The GONE record: the removals the memory holds, in batches dated in `followed` time by when the feed reported them.
- * A batch goes once it is `linger` old, and only when the record is written anyway because removals came: no listing
- * shows a removed file a day after its removal, and nothing renews a date. Written as the memory begins and when
- * removals come, so a record that is missing or does not read was lost: the memory begins anew.
+ * The GONE record: the removals the memory holds, in batches dated in the cloud's time by the pull that reported
+ * them (its newest change, never earlier than a removal in it), -1 when the cloud told no time: such a batch never
+ * goes. A batch goes once it is `linger` old, and only when the record is written anyway because removals came: no
+ * listing shows a removed file a day after its removal, and nothing renews a date. Written as the memory begins and
+ * when removals come, so a record that is missing or does not read was lost: the memory begins anew.
  */
 type Gone = Array<[at: number, ids: string[]]>;
 function parseGone(raw: string | undefined): Gone | null {
@@ -225,25 +223,20 @@ function parseGone(raw: string | undefined): Gone | null {
 }
 const goneIds = (gone: Gone | null) => new Set((gone ?? []).flatMap(([, ids]) => ids));
 
-/**
- * `followed` and `stepped` after a commit at `now`: a step an hour or more after the last, or at once when `since`
- * begins (`begin`), so that it counts no part of an hour twice. A clock behind the highest seen adds nothing.
- */
-function step(state: State, now: number, begin = false): { followed: number; stepped: number } {
-  const [followed, stepped] = [state.followed ?? 0, state.stepped ?? 0];
-  if (!stepped) return { followed, stepped: now };
-  if (now <= stepped || (now - stepped < HOUR && !begin)) return { followed, stepped };
-  return { followed: followed + Math.min(now - stepped, 12 * HOUR), stepped: now };
-}
+/** The newest of times of the cloud, undefined when none tells. */
+const newest = (...times: Array<number | undefined>) => {
+  const known = times.filter((t): t is number => t !== undefined);
+  return known.length ? Math.max(...known) : undefined;
+};
 
 /** A live recovery snapshot that was read: what it covers. */
 type Recovery = { name: string; clock: Clock };
 
 /**
- * A cleanup round: its R (file id, name, what it covers, when it was written, its length and checksum), whether R
+ * A cleanup round: its R (file id, name, what it covers, when the cloud made it, its length and checksum), whether R
  * was read back after its rest, and the snapshots read that R does not cover, not read again.
  */
-type Round = { id: string; name: string; clock: Clock; at: number; size: number; sum: string; read?: boolean; kept?: string[] };
+type Round = { id: string; name: string; clock: Clock; created: number; size: number; sum: string; read?: boolean; kept?: string[] };
 
 /**
  * Why the last look at cleanup did nothing more, or what it did: off (not asked for, or `because` judgeByListing is
@@ -285,9 +278,10 @@ type Pulled = {
   owed: Clock | null;
   checkAt: number;
   looked: string[];
-  /** This pull's removals; whether the cursor expired. */
+  /** This pull's removals; whether the cursor expired; the newest time of the cloud it saw. */
   removed: string[];
   expired: boolean;
+  at?: number;
 };
 
 /** `outbox`: the keys of the packets to upload; `made`: the bytes of those this exchange made. */
@@ -770,9 +764,15 @@ export class SyncEngine {
   private seen = 0;
   /** Likewise, times the facts became old (storage announced as moved, a job cut short) and how many a read can show. */
   private told = 0;
-  /** sync() and wake() calls: each stops a go of cleanup removals, and the exchange it asks for cleans nothing. */
+  /**
+   * sync() and wake() calls, and the count when the running exchange began and when an exchange last skipped cleanup
+   * for them: an exchange that began after a call cleans nothing, so "sync now" never waits for cleanup.
+   */
   private asked = 0;
-  private heardAsk = 0;
+  private askedAtStart = 0;
+  private askServed = 0;
+  /** The cleanup under way: an edit, an announcement, sync() and wake() cut it off, a request under way included. */
+  private going: AbortController | null = null;
   private heard = 0;
   private readonly marks = new WeakMap<SyncRead, [edits: number, told: number]>();
   private get dirty() { return this.edits > this.seen; }
@@ -869,6 +869,7 @@ export class SyncEngine {
     const first = !this.on;
     this.on = true;
     this.told++;
+    this.going?.abort();
     void this.look(first);
     this.report();
   }
@@ -895,6 +896,7 @@ export class SyncEngine {
   /** A local edit was saved. */
   edited(): void {
     this.edits++;
+    this.going?.abort();
     this.report();
     this.kick(this.editDelay);
   }
@@ -902,6 +904,7 @@ export class SyncEngine {
   /** The app came back to the foreground, or the network came back: a wait for the network ends. */
   wake(): void {
     this.asked++;
+    this.going?.abort();
     if (this.error === 'offline') this.backoffAt = 0;
     this.kick(0);
   }
@@ -909,6 +912,7 @@ export class SyncEngine {
   /** Exchanges now, also after signing in again or during a backoff. Resolves when that exchange is over. */
   async sync(): Promise<void> {
     this.asked++;
+    this.going?.abort();
     if (this.halt === 'auth') this.halt = null;
     this.backoffAt = 0;
     if (!this.on) return;
@@ -1509,6 +1513,7 @@ export class SyncEngine {
   }
 
   private async cycle(signal: AbortSignal) {
+    this.askedAtStart = this.asked;
     let stored: Stored | null = null;
     let failure: unknown = null;
     let met: unknown = null;
@@ -1655,13 +1660,15 @@ export class SyncEngine {
   private async drain(cursor: string | null, signal: AbortSignal) {
     const files: CloudFile[] = [];
     const removed: string[] = [];
+    let at: number | undefined;
     for (;;) {
       const page = await this.cloud.changes(cursor, signal);
       this.alive(signal);
       files.push(...page.files);
       removed.push(...page.removed);
+      at = newest(at, page.at, ...page.files.map((f) => f.created));
       cursor = page.cursor;
-      if (!page.more) return { files, removed, cursor };
+      if (!page.more) return { files, removed, cursor, at };
     }
   }
 
@@ -1801,7 +1808,7 @@ export class SyncEngine {
     const remembers = this.remembers(state);
     let full = state.cursor === null || relist || check;
     let expired = false;
-    const feeds: Array<{ files: CloudFile[]; removed: string[]; cursor: string }> = [];
+    const feeds: Array<{ files: CloudFile[]; removed: string[]; cursor: string; at?: number }> = [];
     const follow = async () => {
       try {
         feeds.push(await this.drain(state.cursor, signal));
@@ -1911,7 +1918,7 @@ export class SyncEngine {
       device: state.device, cursor: (feeds.length ? feeds[feeds.length - 1] : listing!).cursor, files, packets: [...got.packets.values()],
       listed, snapshot, full: !!listing, error: fail.error, racy: !!listing && listing.removed.length > 0, recs, takes, looked,
       loss: expired || removed.size > 0 || gone.length > 0, owed: owed && Object.keys(owed).length ? owed : null, checkAt: unchecked ? began + HOUR : listing && check ? 0 : state.checkAt,
-      removed: [...removed], expired,
+      removed: [...removed], expired, at: newest(listing?.at, ...feeds.map((f) => f.at)),
     };
   }
 
@@ -1920,9 +1927,10 @@ export class SyncEngine {
     return !!state.gone && state.cursor !== null && state.gone.cursor === state.cursor;
   }
 
-  /** A listing answers: the memory ran `linger` (in `followed` time) since it began. */
+  /** A listing answers: the memory ran `linger` in the cloud's time since it began. */
   private trusted(state: State) {
-    return this.remembers(state) && (state.followed ?? 0) - state.gone!.since >= this.linger;
+    const since = state.gone?.since ?? null;
+    return this.remembers(state) && since !== null && state.cloudNow !== undefined && state.cloudNow - since >= this.linger;
   }
 
   /** The GONE record as storage holds it. */
@@ -2107,20 +2115,19 @@ export class SyncEngine {
         const debt = opens ? joined(state.debt ?? {}, pulled.loss ? holds : {}, pulled.owed ?? {}, back ?? {}) : state.debt;
         const elsewhere = (state.place ?? null) !== this.place;
         const now = this.now();
-        const { anew, ids, followed, stepped } = this.judging ? this.remember(state, pulled, read, memory, now)
-          : { anew: false, ids: null, followed: state.followed, stepped: state.stepped };
-        const gone = !this.judging ? state.gone : { cursor: pulled.cursor, since: anew ? followed! : state.gone!.since };
+        const cloudNow = this.judging ? newest(state.cloudNow, pulled.at) : state.cloudNow;
+        const { anew, ids } = this.judging ? this.remember(state, pulled, read, memory, cloudNow) : { anew: false, ids: null };
+        // A memory begun while the cloud told no time begins at the first time it tells: later, the safe side.
+        const gone = !this.judging ? state.gone : { cursor: pulled.cursor, since: (anew ? null : state.gone!.since) ?? cloudNow ?? null };
         const next = this.settle({
           ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
           debtSince: opens && !(state.debt && state.debtSince) ? now : state.debtSince, debtAt: opens ? now : state.debtAt, checkAt: pulled.checkAt,
           looked: hole(replica.applied(), replica.waiting()) ? pulled.looked : [], later, gone,
-          followed, stepped,
+          ...(cloudNow !== undefined ? { cloudNow } : {}),
         }, replica, pulled.files, pulled.full, pulled.racy);
         const clear = [...pending].filter((id) => !rejected.has(id));
-        // Once a listing answers, the own time steps only with a commit made anyway.
-        const time = this.judging && !anew && this.trusted(state) ? { followed: 0, stepped: 0 } : {};
         const quiet = !clear.length && !putRecords.length && !put.length && !remove.length && !arrived.length && !ids &&
-          same({ ...next, gen: '', ...time }, { ...state, gen: '', ...time });
+          same({ ...next, gen: '' }, { ...state, gen: '' });
         const made = new Map(putRecords.filter(([key]) => key.startsWith(OUT)));
         const outbox = [...stored.filter((key) => !arrived.includes(key)), ...made.keys()];
         if (quiet) {
@@ -2160,29 +2167,26 @@ export class SyncEngine {
   }
 
   /**
-   * The memory of removals after a pull at `now`: whether it begins anew, the own time after it, and the GONE record
-   * when it is written. It goes on from the stored cursor; else (none yet, a feed read by a version without it, an
-   * expired cursor, a record lost or damaged, more than MAX_GONE removals) it begins anew with this pull. Removals
-   * come in a batch dated by the own time; batches `linger` old go then, as the record is written anyway. An id a
-   * batch holds keeps its date. `withRecord`: storage was read with it.
+   * The memory of removals after a pull, the cloud's "now" being `cloudNow` after it: whether it begins anew, and the
+   * GONE record when it is written. It goes on from the stored cursor; else (none yet, a feed read by a version
+   * without it, an expired cursor, a record lost or damaged, more than MAX_GONE removals) it begins anew with this
+   * pull. Removals come in a batch dated by `cloudNow`; batches `linger` old go then, as the record is written
+   * anyway. An id a batch holds keeps its date. `withRecord`: storage was read with it.
    */
-  private remember(state: State, pulled: Pulled, read: SyncRead, withRecord: boolean, now: number) {
+  private remember(state: State, pulled: Pulled, read: SyncRead, withRecord: boolean, cloudNow: number | undefined) {
     const stored = withRecord ? parseGone(read.records.find(([key]) => key === GONE)?.[1]) : null;
     const on = this.remembers(state) && !pulled.expired && !(withRecord && !stored);
     const removed = [...new Set(pulled.removed)];
-    const begin = () => {
-      const time = step(state, now, true);
-      return { anew: true, ids: removed.length && removed.length <= MAX_GONE ? [[time.followed, removed]] as Gone : [], ...time };
-    };
-    if (!on) return begin();
-    const time = step(state, now);
-    if (!removed.length) return { anew: false, ids: null, ...time };
-    const kept = stored!.filter(([at]) => time.followed - at < this.linger);
+    const date = cloudNow ?? -1;
+    const begin = (ids: string[]) => ({ anew: true, ids: ids.length && ids.length <= MAX_GONE ? [[date, ids]] as Gone : [] as Gone });
+    if (!on) return begin(removed);
+    if (!removed.length) return { anew: false, ids: null };
+    const kept = stored!.filter(([at]) => at < 0 || cloudNow === undefined || cloudNow - at < this.linger);
     const known = goneIds(kept);
     const fresh = removed.filter((id) => !known.has(id));
-    const ids: Gone = fresh.length ? [...kept, [time.followed, fresh]] : kept;
+    const ids: Gone = fresh.length ? [...kept, [date, fresh]] : kept;
     // Above the cap the memory begins anew, empty: it drops none one by one.
-    return known.size + fresh.length <= MAX_GONE ? { anew: false, ids, ...time } : { ...begin(), ids: [] as Gone };
+    return known.size + fresh.length <= MAX_GONE ? { anew: false, ids } : begin([]);
   }
 
   /**
@@ -2311,12 +2315,25 @@ export class SyncEngine {
       const bytes = new TextEncoder().encode(encodeSnapshot(replica.snapshot()));
       await this.cloud.create(`s.${covers}.${replica.device}.json`, bytes, signal).catch(() => (this.snapshotAt = time + HOUR));
     }
-    // Cleanup, the very last: what it meets touches nothing else.
+    // Cleanup, the very last: what it meets touches nothing else. Cut off by an edit, an announcement, sync() or
+    // wake(), it goes on at the next quiet exchange; anything else that fails (the line, a listing, a read of R, a
+    // removal) waits an hour, in this one place.
     if (this.cleanup) {
-      await this.clean(now, signal).catch((e: unknown) => {
+      const going = (this.going = new AbortController());
+      const cut = () => going.abort();
+      signal.addEventListener('abort', cut);
+      try {
+        await this.clean(now, signal, going.signal);
+      } catch (e) {
         if (signal.aborted || e instanceof UpdateNeeded || e instanceof Unbound) throw e;
-        this.cleaned.why = 'cut';
-      });
+        if (!going.signal.aborted) {
+          if (this.cleaned.why !== 'failed') this.cleaned.why = 'cut';
+          await this.keep({ cleanAt: this.now() + HOUR }, signal).catch(() => {});
+        }
+      } finally {
+        signal.removeEventListener('abort', cut);
+        if (this.going === going) this.going = null;
+      }
     }
     return true;
   }
@@ -2327,22 +2344,20 @@ export class SyncEngine {
    * what goes is decided by R alone. A round begins once `above` packets beyond the newest live recovery snapshot
    * are applied, and the day after the last at the earliest; its removals come once R has rested.
    */
-  private async clean(last: State, signal: AbortSignal) {
+  private async clean(last: State, signal: AbortSignal, going: AbortSignal) {
     const f = this.facts;
     // What needs no read first: most exchanges end here.
     if (!last.clean && total(this.replica!.applied()) - Math.max(0, ...Object.values(last.recs).map((r) => Number(of(r)[1]))) < this.cleanup!.above) {
       return void (this.cleaned.why = 'few');
     }
-    const asked = this.asked !== this.heardAsk;
-    this.heardAsk = this.asked;
-    if (f?.bound !== 'this' || f.due || this.dirty || this.stale || asked) return void (this.cleaned.why = 'busy');
+    const asked = this.askedAtStart !== this.askServed;
+    this.askServed = this.askedAtStart;
+    if (f?.bound !== 'this' || f.due || this.dirty || this.stale || asked || going.aborted) return void (this.cleaned.why = 'busy');
     // Storage as it is now, read without acting on it: another connection or engine is the next exchange's to meet.
     const read = await this.load(signal);
     this.alive(signal);
     const state = readState(read);
-    if (state?.account !== this.account || state.gen !== this.gen || read.pending.some((id) => !state.rejected.includes(id))) {
-      return void (this.cleaned.why = 'busy');
-    }
+    if (state?.account !== this.account || state.gen !== this.gen) return void (this.cleaned.why = 'busy');
     const { rest } = this.cleanup!;
     const time = this.now();
     const round = state.clean ?? null;
@@ -2353,14 +2368,14 @@ export class SyncEngine {
       // A time further away than a rest comes from a wrong clock.
       const at = state.cleanAt ?? 0;
       if (time < at && at - time <= rest) return void (this.cleaned.why = 'later');
-      return this.begin(state, read.revision, signal);
+      return this.begin(state, read.revision, signal, going);
     }
     const at = state.cleanAt ?? 0;
     if (time < at && at - time <= rest) return void (this.cleaned.why = 'later');
-    // Written "later" than now by more than a rest: a clock set back; the rest starts again from now.
-    if (round.at - time > rest) return void (await this.keep({ clean: { ...round, at: time } }, signal), (this.cleaned.why = 'resting'));
-    if (time < round.at + rest) return void (this.cleaned.why = 'resting');
-    return this.remove(state, round, signal);
+    // R rests a day of the cloud's own time: R and the newest packet it covers of every id are a day old, which a
+    // listing shows, before anything goes.
+    if ((state.cloudNow ?? -Infinity) - round.created < rest) return void (this.cleaned.why = 'resting');
+    return this.remove(state, round, signal, going);
   }
 
   /**
@@ -2369,39 +2384,33 @@ export class SyncEngine {
    * bytes, and stored as a live recovery snapshot with its checksum. Whatever fails, nothing is removed, and the
    * next try is a rest later; an R that went up and reads otherwise is removed at once.
    */
-  private async begin(state: State, revision: SyncRead['revision'], signal: AbortSignal) {
+  private async begin(state: State, revision: SyncRead['revision'], signal: AbortSignal, going: AbortSignal) {
     const { rest } = this.cleanup!;
     const replica = this.replica!;
     const clock = replica.applied();
     const name = `r.${total(clock)}.${replica.device}.json`;
-    const later = async (why: CleanupReport['why'], wait = rest) => {
+    const later = async (why: CleanupReport['why']) => {
       this.cleaned.why = why;
-      await this.keep({ cleanAt: this.now() + wait }, signal);
-    };
-    // The line, access or the cloud's pace: the exchange reports it, and the next try is an hour later.
-    const line = async (e: unknown) => {
-      if (!signal.aborted) await later('failed', HOUR).catch(() => {});
-      return e;
+      await this.keep({ cleanAt: this.now() + rest }, signal);
     };
     const text = encodeSnapshot(replica.snapshot());
-    const proved = await this.proves(text, replica, state, revision, signal);
+    const proved = await this.proves(text, replica, state, revision, going);
     // A note written meanwhile is the next exchange's: no refusal.
     if (proved === 'moved') return void (this.cleaned.why = 'busy');
     if (!proved) return later('refused');
     let file: CloudFile;
+    this.cleaned = { why: 'failed', removed: 0 };
     try {
-      file = await this.cloud.create(name, new TextEncoder().encode(text), signal);
+      file = await this.cloud.create(name, new TextEncoder().encode(text), going);
     } catch (e) {
-      // The cloud full, or anything else: a rest later.
-      if (signal.aborted) throw e;
-      if (ofConnection(e) && !(e instanceof CloudError && e.kind === 'full')) throw await line(e);
+      // The line, access or the cloud's pace: an hour later (see finish); the cloud full, or anything else: a rest.
+      if (going.aborted || (ofConnection(e) && !(e instanceof CloudError && e.kind === 'full'))) throw e;
       return later('failed');
     }
-    this.alive(signal);
+    this.alive(going);
     // Not read for the line: R stays an ordinary recovery snapshot, not relied on; a later round dominates it.
-    const back = await this.read(file.id, signal).catch(async (e: unknown) => {
-      if (signal.aborted || e instanceof UpdateNeeded) throw e;
-      if (ofConnection(e)) throw await line(e);
+    const back = await this.read(file.id, going).catch((e: unknown) => {
+      if (going.aborted || e instanceof UpdateNeeded || ofConnection(e)) throw e;
       return null;
     });
     if (back !== text) {
@@ -2411,9 +2420,10 @@ export class SyncEngine {
       return later('refused');
     }
     const sum = await this.slices(checksum(text), signal);
+    // A cloud that does not tell when it made R: R is an ordinary recovery snapshot, and no round rests on it.
     const stored = await this.keep((now) => ({
       recs: { ...now.recs, [file.id]: { name, clock } },
-      clean: { id: file.id, name, clock, at: this.now(), size: text.length, sum },
+      ...(file.created === undefined ? { cleanAt: this.now() + rest } : { clean: { id: file.id, name, clock, created: file.created, size: text.length, sum } }),
     }), signal);
     // Not stored (storage moved): R is an ordinary recovery snapshot, and a later round dominates it.
     this.cleaned = { why: stored ? 'resting' : 'busy', removed: 0 };
@@ -2451,95 +2461,92 @@ export class SyncEngine {
    * gone or trashed, as the feed from there on tells every CLEAN_CHECK removals and before the first snapshot. What
    * is left goes at the next quiet exchange; an hour on after an error.
    */
-  private async remove(state: State, round: Round, signal: AbortSignal) {
+  private async remove(state: State, round: Round, signal: AbortSignal, going: AbortSignal) {
     const { most, rest } = this.cleanup!;
     const end = async (why: CleanupReport['why'], removed = 0) => {
       this.cleaned = { why, removed };
       await this.keep({ clean: null, cleanAt: this.now() + rest }, signal);
     };
     let kept = round.kept ?? [];
-    const stop = async (removed: number, wait = 0) => {
-      this.cleaned = { why: 'cut', removed };
-      await this.keep({ clean: { ...round, read: true, kept }, ...(wait ? { cleanAt: this.now() + wait } : {}) }, signal);
-    };
-    const asked = this.asked;
-    const there = await this.there(state, signal);
-    this.alive(signal);
-    if (!there) return stop(0, HOUR);
-    if (there.gone.has(round.id)) return end('gone');
-    const byName = new Map<string, string[]>();
-    const sizes = new Map<string, number>();
-    let listed = false;
-    let trashed = false;
-    for (const f of there.files) {
-      if (!(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
-      sizes.set(f.id, f.size);
-      // The last word on R: the feed after the listing.
-      if (f.id === round.id) [listed, trashed] = [true, !!f.trashed];
-    }
-    // In the trash, R is deleted with it: the round ends.
-    if (trashed) return end('gone');
-    // Not listed, nor remembered as removed (the memory may have begun anew since): read by id. Gone, the round
-    // ends. There, it is older than a day, which a listing shows: a look a rest later.
-    if (!listed) {
-      const here = await this.cloud.read(round.id, signal).then(() => true, (e: unknown) => {
-        if (signal.aborted) throw e;
-        return e instanceof CloudError && e.kind === 'missing' ? false : null;
-      });
-      this.alive(signal);
-      if (here === false) return end('gone');
-      this.cleaned.why = 'unlisted';
-      return void (await this.keep({ cleanAt: this.now() + (here ? rest : HOUR) }, signal));
-    }
-    // Read again by id once, not as the state remembers it: a larger recovery snapshot of this device drops R from
-    // the live ones there, and R still covers what it covers. Files do not change: later goes need not read it.
-    if (!round.read) {
-      const back = await this.read(round.id, signal).catch((e: unknown) => {
-        if (signal.aborted || e instanceof UpdateNeeded || ofConnection(e)) throw e;
-        return null;
-      });
-      if (back === null || back.length !== round.size || (await this.slices(checksum(back), signal)) !== round.sum) return end('gone');
-    }
-    const { packets, clash } = await this.packetsToGo(byName, round, signal);
-    // Snapshots are read only when the packets leave room for them, and no more of them than R's length twice.
-    const snapshots = packets.length >= most ? null : await this.snapshotsToGo(byName, sizes, round, state, clash, signal);
-    const full = !snapshots || snapshots.left;
-    if (snapshots) kept = snapshots.kept;
-    const doomed = [...packets, ...(snapshots?.ids ?? [])];
-    if (!doomed.length) return full ? stop(0) : end('done');
-    // R still there, neither removed nor in the trash, as the feed from there on tells.
-    let cursor = there.cursor;
-    const present = async () => {
-      const feed = await this.drain(cursor, signal);
-      cursor = feed.cursor;
-      return !feed.removed.includes(round.id) && !feed.files.some((f) => f.id === round.id && f.trashed);
-    };
+    let read = !!round.read;
     let count = 0;
-    for (const id of doomed) {
-      if (count >= most || this.dirty || this.stale || this.asked !== asked) return stop(count);
-      if ((count && count % CLEAN_CHECK === 0) || (count === packets.length && snapshots?.ids.length)) {
-        const still = await present().catch((e: unknown) => {
-          if (signal.aborted) throw e;
+    // What the go found stays for the next one: R read back, the snapshots read that R does not cover.
+    const stop = async () => {
+      this.cleaned = { why: 'cut', removed: count };
+      await this.keep({ clean: { ...round, read, kept } }, signal);
+    };
+    try {
+      const there = await this.there(state, going);
+      this.alive(going);
+      if (!there) throw new Error('The record of removals does not read');
+      if (there.gone.has(round.id)) return end('gone');
+      const byName = new Map<string, string[]>();
+      const sizes = new Map<string, number>();
+      let listed = false;
+      let trashed = false;
+      for (const f of there.files) {
+        if (!(byName.get(f.name) ?? []).includes(f.id)) byName.set(f.name, [...(byName.get(f.name) ?? []), f.id]);
+        sizes.set(f.id, f.size);
+        // The last word on R: the feed after the listing.
+        if (f.id === round.id) [listed, trashed] = [true, !!f.trashed];
+      }
+      // In the trash, R is deleted with it: the round ends.
+      if (trashed) return end('gone');
+      // Not listed, nor remembered as removed (the memory may have begun anew since): read by id. Gone, the round
+      // ends. There, it is older than a day, which a listing shows: a look a rest later.
+      if (!listed) {
+        const here = await this.cloud.read(round.id, going).then(() => true, (e: unknown) => {
+          if (going.aborted || !(e instanceof CloudError && e.kind === 'missing')) throw e;
+          return false;
+        });
+        if (!here) return end('gone');
+        this.cleaned.why = 'unlisted';
+        return void (await this.keep({ cleanAt: this.now() + rest }, signal));
+      }
+      // Read again by id once, not as the state remembers it: a larger recovery snapshot of this device drops R from
+      // the live ones there, and R still covers what it covers. Files do not change: later goes need not read it.
+      if (!read) {
+        const back = await this.read(round.id, going).catch((e: unknown) => {
+          if (going.aborted || e instanceof UpdateNeeded || ofConnection(e)) throw e;
           return null;
         });
-        if (still === null) return stop(count, HOUR);
-        if (!still) return end('gone', count);
+        if (back === null || back.length !== round.size || (await this.slices(checksum(back), going)) !== round.sum) return end('gone');
+        read = true;
       }
-      try {
-        await this.cloud.remove(id, signal);
-      } catch (e) {
-        if (signal.aborted) throw e;
-        return stop(count, HOUR);
+      const { packets, clash } = await this.packetsToGo(byName, round, going);
+      // Snapshots are read only when the packets leave room for them, and no more of them than R's length twice.
+      const snapshots = packets.length >= most ? null : await this.snapshotsToGo(byName, sizes, round, state, clash, going);
+      const full = !snapshots || snapshots.left;
+      if (snapshots) kept = snapshots.kept;
+      const doomed = [...packets, ...(snapshots?.ids ?? [])];
+      if (!doomed.length) return full ? await stop() : await end('done');
+      // R still there, neither removed nor in the trash, as the feed from there on tells.
+      let cursor = there.cursor;
+      const present = async () => {
+        const feed = await this.drain(cursor, going);
+        cursor = feed.cursor;
+        return !feed.removed.includes(round.id) && !feed.files.some((f) => f.id === round.id && f.trashed);
+      };
+      for (const id of doomed) {
+        if (count >= most) return await stop();
+        if (((count && count % CLEAN_CHECK === 0) || (count === packets.length && snapshots?.ids.length)) && !(await present())) {
+          return await end('gone', count);
+        }
+        await this.cloud.remove(id, going);
+        this.alive(going);
+        count++;
       }
-      this.alive(signal);
-      count++;
+      return full ? await stop() : await end('done', count);
+    } catch (e) {
+      // Cut off, or failed: what was found stays, and the one place in finish decides when to go on.
+      if (!signal.aborted) await stop();
+      throw e;
     }
-    return full ? stop(count) : end('done', count);
   }
 
   /**
-   * What a round removes, from the names listed: the packets R covers, but for copies with other bytes, the newest
-   * packet R covers of each device id (the place rule reads it) and devices that are no ids. Whatever of a maker has
+   * What a round removes, from the names listed: the packets R covers, but for copies with other bytes and the newest
+   * packet R covers of each device id (the place rule reads it); a name of no device id is covered by nothing. Whatever of a maker has
    * copies of one name that differ is kept, R's own name included: two devices ran under its id.
    */
   private async packetsToGo(byName: Map<string, string[]>, round: Round, signal: AbortSignal) {
@@ -2571,7 +2578,7 @@ export class SyncEngine {
     const packets: string[] = [];
     for (const [name, ids] of byName) {
       const p = PACKET.exec(name);
-      if (p && isDevice(p[1]) && !clash.has(p[1]) && Number(p[2]) < (top[p[1]] ?? 0)) packets.push(...ids);
+      if (p && !clash.has(p[1]) && Number(p[2]) < (top[p[1]] ?? 0)) packets.push(...ids);
     }
     return { packets, clash };
   }

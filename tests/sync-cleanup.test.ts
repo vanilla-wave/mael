@@ -40,7 +40,11 @@ type Device = {
 function world() {
   const clock = { now: 1e12 };
   const timers = new Map<object, { run: () => void; at: number; device: Device }>();
-  const inner = memoryProvider({ pageSize: 50 });
+  // The cloud's own clock, which dates files and changes; `skew` puts the devices' clocks off it.
+  const server = { skew: 0, ticks: true };
+  const inner = memoryProvider({ pageSize: 50, now: () => clock.now - server.skew });
+  /** When the cloud last changed: in a quiet hour a file of no known kind comes, so that its time runs on. */
+  let changed = 0;
   /** The cloud as it is: id → name and text. */
   const cloud = new Map<string, { name: string; text: string }>();
   /** Every packet name uploaded. */
@@ -90,6 +94,7 @@ function world() {
       create: (name, data, signal) => call(async () => {
         hooks.create?.(d, name);
         const file = await inner.create(name, data, signal);
+        changed = clock.now - server.skew;
         const text = new TextDecoder().decode(data);
         cloud.set(file.id, { name, text });
         if (name.startsWith('p.')) ever.add(name);
@@ -98,6 +103,7 @@ function world() {
       }),
       remove: (id, signal) => call(async () => {
         await inner.remove(id, signal);
+        changed = clock.now - server.skew;
         const f = cloud.get(id);
         if (f) {
           cloud.delete(id);
@@ -161,6 +167,10 @@ function world() {
     for (let t = 0; t < ms; t += by) {
       await each?.(t);
       clock.now += by;
+      if (server.ticks && clock.now - server.skew - changed >= HOUR) {
+        changed = clock.now - server.skew;
+        await inner.create('tick.json', new Uint8Array(1));
+      }
       for (const [timer, { run, at }] of [...timers]) if (at <= clock.now && timers.has(timer)) {
         timers.delete(timer);
         run();
@@ -228,7 +238,7 @@ function world() {
   const names = () => [...cloud.values()].map((f) => f.name);
   /** The person puts a file in the trash. */
   const trash = (id: string) => inner.trash(id);
-  return { passUntil, excused, clock, cloud, ever, removed, problems, recWrites, recReads, snapReads, hooks, lists, trash, devices, device, reopen, pass, edit, history, end, names, notes, set person(v: boolean) { person = v; } };
+  return { server, passUntil, excused, clock, cloud, ever, removed, problems, recWrites, recReads, snapReads, hooks, lists, trash, devices, device, reopen, pass, edit, history, end, names, notes, set person(v: boolean) { person = v; } };
 }
 
 type World = ReturnType<typeof world>;
@@ -642,20 +652,23 @@ test('cleanup: a note storage shows that R does not hold refuses R', async () =>
   assert.equal(w.removed.length, 0);
 });
 
-test('cleanup: a clock set back by more than a rest starts the rest again from then', async () => {
-  const w = world();
-  const { a, b, c } = await three(w);
-  await w.history([b, c], ABOVE + 5);
-  await w.passUntil('R rests', () => a.whys.includes('resting'));
-  // The clock goes back; timers set before fire only when it catches up, so the app is opened again.
-  w.clock.now -= 4 * REST;
-  for (const d of [a, b, c]) w.reopen(d);
-  await w.pass(REST / 2, 10 * MIN);
-  assert.equal(w.removed.length, 0, 'the rest began again');
-  await w.pass(REST, 10 * MIN);
-  assert.ok(removedBy(w, a).length > 0, 'a rest after the clock went back');
-  await w.end('clock back');
-});
+for (const how of ['ahead', 'back'] as const) {
+  test(`cleanup: R rests a day of the cloud's time, a device's clock set ${how} by days or not`, async () => {
+    const w = world();
+    const { a, b, c } = await three(w);
+    await w.history([b, c], ABOVE + 5);
+    await w.passUntil('R rests', () => a.whys.includes('resting'));
+    // The devices' clocks go two rests off the cloud's; their timers are set again.
+    w.server.skew = (how === 'ahead' ? 1 : -1) * 2 * REST;
+    w.clock.now += w.server.skew;
+    for (const d of [a, b, c]) w.reopen(d);
+    await w.pass(REST / 2, 10 * MIN);
+    assert.equal(w.removed.length, 0, 'half a rest of the cloud: nothing goes');
+    await w.pass(REST, 10 * MIN);
+    assert.ok(removedBy(w, a).length > 0, 'a rest of the cloud: it goes');
+    await w.end(`clock ${how}`);
+  });
+}
 
 test('cleanup: R the full listing does not show yet waits, and looks again an hour later', async () => {
   const w = world();
@@ -1011,4 +1024,217 @@ test('cleanup: R removed while the memory began anew ends the round: it is read 
   assert.ok(a.whys.includes('gone'), a.whys.join(' '));
   assert.notEqual(stateOf(a).clean?.id, r, 'the round of that R ended');
   await w.end('R gone beyond the memory');
+});
+
+test('cleanup: a listed file left to read holds a go back', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  // More files than one exchange reads come at once, as the rest ends.
+  w.clock.now += REST + MIN;
+  for (let i = 0; i < 120; i++) {
+    await w.edit(b);
+    await b.engine.sync();
+  }
+  let early = 0;
+  w.hooks.removed = async (d) => {
+    const left = Object.values((JSON.parse(a.backend.data.records.get('state')!) as { files: Record<string, { failed?: string }> }).files).some((x) => !x.failed);
+    if (d === a && left) early++;
+  };
+  await w.pass(30 * MIN, MIN);
+  w.hooks.removed = undefined;
+  assert.ok(removedBy(w, a).length > 0, a.whys.join(' '));
+  assert.equal(early, 0, 'no removal while a listed file waits to be read');
+});
+
+test('cleanup: a packet not uploaded yet holds a round back', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  w.clock.now += REST - 5 * MIN;
+  // A's own packet cannot go up for a while: it waits in the outbox.
+  let down = true;
+  w.hooks.create = (d, name) => {
+    if (d === a && name.startsWith('p.') && down) throw new CloudError('full', 'Full');
+  };
+  await w.edit(a);
+  let early = 0;
+  w.hooks.removed = async (d) => {
+    if (d === a && [...a.backend.data.records.keys()].some((k) => k.startsWith('out:'))) early++;
+  };
+  await w.pass(30 * MIN, MIN);
+  assert.equal(removedBy(w, a).length, 0, 'nothing while the packet waits');
+  down = false;
+  await w.pass(30 * MIN, MIN);
+  w.hooks.removed = undefined;
+  w.hooks.create = undefined;
+  assert.equal(early, 0);
+  assert.ok(removedBy(w, a).length > 0, 'once it is up');
+  await w.end('an outbox first');
+});
+
+test('cleanup: R is read back once in a round, however many goes it takes', async () => {
+  const w = world();
+  const { a, b, c } = await three(w, { a: { cleanup: { above: ABOVE, rest: REST, most: 10 } } });
+  await w.history([b, c], ABOVE * 3);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  const r = stateOf(a).clean!.id;
+  const reads = () => w.snapReads.filter((x) => x.by === 'A' && x.name === w.cloud.get(r)?.name).length;
+  const before = reads();
+  await w.passUntil('the round ends', () => a.whys.includes('done'));
+  assert.ok(goesOf(w, a).length >= 3, `${goesOf(w, a).length} goes`);
+  assert.equal(reads() - before, 1);
+});
+
+test('cleanup: a copy under one name that cannot be read counts as differing: its maker keeps every file', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  // A retry duplicate of one of B's early packets; reading one copy fails on A.
+  const dev = stateOf(b).device;
+  const [id, first] = [...w.cloud].find(([, f]) => f.name === `p.${dev}.2.json`)!;
+  const copy = await providerOf(b).create(first.name, new TextEncoder().encode(first.text));
+  w.hooks.read = (d, at, data) => {
+    if (d === a && at === copy.id) throw new CloudError('other', 'Forbidden for this file');
+    return data;
+  };
+  await w.pass(REST, 10 * MIN);
+  w.hooks.read = undefined;
+  assert.ok(removedBy(w, a).length > 0, 'the others go');
+  assert.ok(!removedBy(w, a).some((x) => x.name.includes(`.${dev}.`)), 'nothing of B');
+  assert.ok(w.cloud.has(id));
+});
+
+test('cleanup: a page the replica holds and storage does not show refuses R', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE - 1);
+  // Storage lost a note the replica holds, with nothing pending.
+  const [id] = [...a.backend.data.notes].find(([, n]) => typeof n === 'string' && !JSON.parse(n).deletedAt)!;
+  a.backend.data.notes.delete(id);
+  await w.history([b, c], 6);
+  await w.pass(REST + 30 * MIN, 10 * MIN);
+  assert.ok(a.whys.includes('refused') && !a.whys.includes('resting'), a.whys.join(' '));
+  assert.equal(w.recWrites.filter((x) => x.by === 'A').length, 0, 'no R went up');
+});
+
+test('cleanup: R the cloud is too full for is tried again a rest later, not in an hour', async () => {
+  const w = world();
+  const { a, b, c } = await three(w, { a: { cleanup: { above: ABOVE, rest: 3 * HOUR, most: 2000 } } });
+  let tries = 0;
+  w.hooks.create = (d, name) => {
+    if (d !== a || !name.startsWith('r.')) return;
+    if (++tries === 1) throw new CloudError('full', 'Full');
+  };
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('the first try', () => tries === 1);
+  await w.pass(2 * HOUR, 10 * MIN);
+  assert.equal(tries, 1, 'no try within two hours');
+  await w.pass(2 * HOUR, 10 * MIN);
+  assert.equal(tries, 2, 'one a rest later');
+  w.hooks.create = undefined;
+});
+
+for (const what of ['listing', 'read of R', 'feed in the go'] as const) {
+  test(`cleanup: a ${what} that fails waits an hour`, async () => {
+    const w = world();
+    const { a, b, c } = await three(w, { b: { cleanup: false, snapshotEvery: 10 } });
+    await w.history([b, c], ABOVE + 5);
+    await w.passUntil('R rests', () => a.whys.includes('resting'));
+    const r = stateOf(a).clean!.id;
+    w.clock.now += REST - 12 * MIN;
+    await w.pass(10 * MIN, 10 * MIN);
+    let failed = 0;
+    let lists = 0;
+    w.hooks.changes = async (d, cursor, page) => {
+      if (d !== a) return page;
+      if (cursor === null) lists++;
+      if (what === 'listing' && cursor === null && !failed) failed = w.clock.now;
+      if (what === 'feed in the go' && cursor !== null && removedBy(w, a).length && !failed) failed = w.clock.now;
+      if (failed === w.clock.now && (what === 'listing' || what === 'feed in the go')) throw new CloudError('offline', 'Down');
+      return page;
+    };
+    w.hooks.read = (d, id, data) => {
+      if (d === a && id === r && what === 'read of R' && !failed) {
+        failed = w.clock.now;
+        throw new CloudError('offline', 'Down');
+      }
+      return data;
+    };
+    await w.passUntil('the failure', () => failed > 0);
+    const at = lists;
+    const removed = removedBy(w, a).length;
+    await w.pass(50 * MIN, 10 * MIN);
+    assert.equal(removedBy(w, a).length, removed, 'nothing more within the hour');
+    assert.ok(lists - at <= 1, `${lists - at} listings within the hour`);
+    w.hooks.changes = undefined;
+    w.hooks.read = undefined;
+    await w.pass(30 * MIN, 10 * MIN);
+    assert.ok(removedBy(w, a).length > removed, 'an hour later it goes on');
+  });
+}
+
+test('cleanup: a go reads no snapshot whose name counts more packets than R, nor any while the packets fill it', async () => {
+  const w = world();
+  const { a, b, c } = await three(w, { a: { cleanup: { above: ABOVE, rest: REST, most: 10 } }, b: { cleanup: false, snapshotEvery: 5 } });
+  await w.history([b, c], ABOVE * 3);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  const r = w.cloud.get(stateOf(a).clean!.id)!;
+  const total = Number(r.name.split('.')[1]);
+  const from = w.snapReads.length;
+  await w.passUntil('the round ends', () => a.whys.includes('done'));
+  const reads = w.snapReads.slice(from).filter((x) => x.by === 'A' && x.name.startsWith('s.'));
+  assert.ok(reads.length > 0);
+  assert.ok(!reads.some((x) => Number(x.name.split('.')[1]) > total), 'none above R');
+  // A go that removed ten packets read no snapshot.
+  for (const go of goesOf(w, a)) if (go.length === 10 && go.every((x) => x.name.startsWith('p.'))) {
+    assert.ok(!reads.some((x) => x.at === go[0].at), 'no snapshot read in a go the packets fill');
+  }
+});
+
+test('cleanup: a pause after a round on a clock set ahead ends when the clock is right again', async () => {
+  const w = world();
+  const { a, b, c } = await three(w);
+  await w.history([b, c], ABOVE + 5);
+  // A's clock is a week ahead while its round ends; then right again.
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  await w.pass(REST, 10 * MIN);
+  w.clock.now += 7 * DAY;
+  w.server.skew += 7 * DAY;
+  await a.engine.sync();
+  await w.pass(HOUR, 10 * MIN);
+  w.clock.now -= 7 * DAY;
+  w.server.skew -= 7 * DAY;
+  for (const d of [a, b, c]) w.reopen(d);
+  const rs = w.recWrites.filter((x) => x.by === 'A').length;
+  await w.history([b, c], ABOVE + 5);
+  await w.pass(3 * REST, 10 * MIN);
+  assert.ok(w.recWrites.filter((x) => x.by === 'A').length > rs, 'a new round within days, not a week later');
+});
+
+test('cleanup: an edit cuts off the reads of a go before its removals', async () => {
+  const w = world();
+  const { a, b, c } = await three(w, { b: { cleanup: false, snapshotEvery: 4 } });
+  await w.history([b, c], ABOVE + 5);
+  await w.passUntil('R rests', () => a.whys.includes('resting'));
+  let edited = false;
+  let after = 0;
+  w.hooks.read = (d, id, data) => {
+    if (d !== a || !w.cloud.get(id)?.name.startsWith('s.')) return data;
+    if (edited) after++;
+    else {
+      edited = true;
+      a.engine.edited();
+    }
+    return data;
+  };
+  await w.passUntil('an edit', () => edited);
+  w.hooks.read = undefined;
+  assert.equal(after, 0, 'no snapshot read after the edit');
+  assert.equal(removedBy(w, a).length, 0, 'no removal in that go');
+  await w.pass(30 * MIN, MIN);
+  assert.ok(removedBy(w, a).length > 0, 'a quiet exchange goes on');
 });
