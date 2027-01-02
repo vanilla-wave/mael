@@ -41,7 +41,7 @@ const FILES_QUERY = mine(FILE);
 const FOLDER_QUERY = mine(FOLDER) + ` and mimeType = '${FOLDER_MIME}' and trashed = false`;
 /** Folders tried for one new file, besides the first. */
 const ATTEMPTS = 3;
-const FILE_FIELDS = 'id,name,size,trashed';
+const FILE_FIELDS = 'id,name,size,trashed,createdTime';
 /**
  * The largest file sent in one multipart request. Google names multipart for "5 MB or less"; read as
  * 5,000,000 bytes, the smaller reading. A session works at any size, so the choice costs at most one request.
@@ -54,7 +54,7 @@ const SERVER = [500, 502, 503, 504];
 const STEP = 256 * 1024;
 /** The pause before asking a session its state again, in ms. */
 const PAUSE = 2000;
-const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(id,name,size,trashed,ownedByMe,appProperties))';
+const CHANGE_FIELDS = 'nextPageToken,newStartPageToken,changes(changeType,fileId,removed,time,file(id,name,size,trashed,createdTime,ownedByMe,appProperties))';
 
 type DriveFile = {
   id?: string;
@@ -65,7 +65,7 @@ type DriveFile = {
   ownedByMe?: boolean;
   appProperties?: Record<string, string>;
 };
-type DriveChange = { changeType?: string; fileId?: string; removed?: boolean; file?: DriveFile };
+type DriveChange = { changeType?: string; fileId?: string; removed?: boolean; time?: string; file?: DriveFile };
 
 export type GoogleDriveOptions = {
   /** Adds the user's access token. Called with googleapis.com URLs only. */
@@ -161,6 +161,12 @@ function received(range: string | null, total: number): number {
   return held;
 }
 
+/** A time of Drive's own clock (RFC 3339), in ms. */
+const created = (time: string | undefined) => {
+  const ms = time === undefined ? NaN : Date.parse(time);
+  return Number.isFinite(ms) ? ms : undefined;
+};
+
 function cloudFile(file: DriveFile, fallback: { name: string; size: number }): CloudFile {
   const size = Number(file.size);
   return {
@@ -168,6 +174,7 @@ function cloudFile(file: DriveFile, fallback: { name: string; size: number }): C
     name: file.name ?? fallback.name,
     size: file.size !== undefined && Number.isFinite(size) ? size : fallback.size,
     ...(file.trashed ? { trashed: true } : {}),
+    ...(created(file.createdTime) !== undefined ? { created: created(file.createdTime) } : {}),
   };
 }
 
@@ -395,7 +402,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
         pageSize,
         pageToken: page,
         spaces: 'drive',
-        fields: 'nextPageToken,incompleteSearch,files(id,name,size,trashed)',
+        fields: 'nextPageToken,incompleteSearch,files(id,name,size,trashed,createdTime)',
       })}`,
       signal,
       page !== undefined,
@@ -415,6 +422,8 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
     );
     const files: CloudFile[] = [];
     const removed: string[] = [];
+    // The newest time of Drive's own clock among the changes, those of files that are not ours included.
+    const times = (result.changes ?? []).map((c) => created(c.time)).filter((t): t is number => t !== undefined);
     for (const change of result.changes ?? []) {
       // Shared drive entries have no file; this provider lives in My Drive.
       if ((change.changeType && change.changeType !== 'file') || !change.fileId) continue;
@@ -430,7 +439,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
     }
     const next = result.nextPageToken ?? result.newStartPageToken;
     if (!next) throw new CloudError('other', 'Google Drive returned no page token');
-    return { files, removed, cursor: JSON.stringify(['feed', next]), more: !!result.nextPageToken };
+    return { files, removed, cursor: JSON.stringify(['feed', next]), more: !!result.nextPageToken, ...(times.length ? { at: Math.max(...times) } : {}) };
   }
 
   return {
@@ -477,7 +486,7 @@ export function googleDriveProvider(options: GoogleDriveOptions): CloudProvider 
         // Whether the start's fields reach the last answer of a session is not documented: ask when
         // they did not. The file is up by now; a failure here says nothing about the folder and sends
         // nothing again here. It leaves the file behind as a duplicate, which readers ignore.
-        if (file.size === undefined || file.trashed === undefined) file = await described(file.id, signal);
+        if (file.size === undefined || file.trashed === undefined || file.createdTime === undefined) file = await described(file.id, signal);
         // Never half a file that reads as whole: a file of another size is taken back.
         if (Number(file.size) !== data.length) {
           await send(`${API}/files/${encodeURIComponent(file.id!)}`, { method: 'DELETE' }, signal, { accept: [404] });

@@ -60,7 +60,7 @@ for (const [name, make] of subjects) {
         const all = new Uint8Array(256).map((_, i) => i);
         const a = await p.create('a.packet', all);
         const b = await p.create('b.packet', bytes('second'));
-        assert.deepEqual(a, { id: a.id, name: 'a.packet', size: 256 });
+        assert.deepEqual(a, { id: a.id, name: 'a.packet', size: 256, ...(a.created !== undefined ? { created: a.created } : {}) });
         assert.deepEqual(await p.read(a.id), all);
         assert.deepEqual(await p.read(b.id), bytes('second'));
         const listed = await drain(p, null);

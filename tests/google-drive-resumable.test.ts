@@ -58,18 +58,20 @@ test('up to 5 MB, empty included, is one multipart request; one byte more is a s
       drive.requests = [];
       const data = large(size);
       const file = await p.create('small', data);
-      assert.deepEqual(file, { id: file.id, name: 'small', size });
+      assert.deepEqual(file, { id: file.id, name: 'small', size, created: file.created });
+      assert.equal(typeof file.created, 'number', "the time Drive's own clock made it");
       assert.deepEqual(kinds(drive).filter((k) => k.startsWith('POST /upload') || k.startsWith('PUT')), ['POST /upload/drive/v3/files multipart']);
       same(await p.read(file.id), data);
     }
     drive.requests = [];
     const data = large();
     const file = await p.create('big', data);
-    assert.deepEqual(file, { id: file.id, name: 'big', size: MULTIPART_MAX + 1 });
+    assert.deepEqual(file, { id: file.id, name: 'big', size: MULTIPART_MAX + 1, created: file.created });
+    assert.equal(typeof file.created, 'number');
     assert.deepEqual(kinds(drive), [
       'POST /upload/drive/v3/files resumable',
       'PUT /upload/drive/v3/files resumable',
-      // The last answer has only the default fields: size and trash are asked for.
+      // The last answer has only the default fields: size, trash and the time Drive made it are asked for.
       `GET /drive/v3/files/${file.id}`,
     ]);
     same(await p.read(file.id), data);
@@ -189,7 +191,7 @@ test('two small steps that make 256 KB together are progress', () =>
     const { p, seen } = scripted(drive, (range) => {
       if (range?.startsWith('bytes */')) return Promise.reject(new TypeError('cut'));
       const held = steps.shift();
-      return held === undefined ? new Response(JSON.stringify({ id: 'f', name: 'big', size: String(total), trashed: false }), { status: 200 }) : incomplete(`bytes=0-${held - 1}`);
+      return held === undefined ? new Response(JSON.stringify({ id: 'f', name: 'big', size: String(total), trashed: false, createdTime: '2026-01-01T00:00:00.000Z' }), { status: 200 }) : incomplete(`bytes=0-${held - 1}`);
     });
     const file = await p.create('big', large());
     assert.equal(file.id, 'f');

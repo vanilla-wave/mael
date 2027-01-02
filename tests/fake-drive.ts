@@ -588,10 +588,12 @@ export class FakeDrive {
     let more = false;
     for (const [id, position] of entries) {
       const file = this.files.get(id);
+      // The time of the change on Drive's own clock: a second a change, never before the file was made.
+      const time = new Date(Date.UTC(2026, 0, 1, 0, 0, position)).toISOString();
       const change = this.visible(file)
-        ? { kind: 'drive#change', changeType: 'file', fileId: id, removed: false, time: '', file: this.resource(file) }
+        ? { kind: 'drive#change', changeType: 'file', fileId: id, removed: false, time, file: this.resource(file) }
         : includeRemoved
-          ? { kind: 'drive#change', changeType: 'file', fileId: id, removed: true, time: '' }
+          ? { kind: 'drive#change', changeType: 'file', fileId: id, removed: true, time }
           : null;
       if (!change) continue;
       if (changes.length === pageSize) {
