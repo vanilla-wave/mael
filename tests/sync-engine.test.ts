@@ -7186,3 +7186,19 @@ test('a packet nobody can complete neither holds a debt open nor stops housekeep
   }
   assert.ok((await c.files()).some((f) => f.name.startsWith('s.')));
 });
+
+test("the cloud's time never goes back: a listing after an expired cursor shows only older files", async () => {
+  const { c, hidden } = lagCloud();
+  const [d] = await dayOld(c, ['mine']);
+  const before = stateOf(d).cloudNow;
+  // The listing does not show the newest files yet.
+  let page = await c.inner.changes(null);
+  const files = [...page.files];
+  while (page.more) files.push(...(page = await c.inner.changes(page.cursor)).files);
+  for (const f of files) if ((f.created ?? 0) >= before - 8 * 3600_000) hidden.add(f.id);
+  c.fault((q) => (q.op === 'changes' && q.name !== 'start' ? new CloudError('cursor', 'Expired') : undefined));
+  clock.now += 3600_000;
+  await d.engine.sync();
+  assert.equal(stateOf(d).gone.since, before, 'the memory began anew, at the time it had');
+  assert.equal(stateOf(d).cloudNow, before);
+});

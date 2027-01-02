@@ -2352,7 +2352,7 @@ export class SyncEngine {
     }
     const asked = this.askedAtStart !== this.askServed;
     this.askServed = this.askedAtStart;
-    if (f?.bound !== 'this' || f.due || this.dirty || this.stale || asked || going.aborted) return void (this.cleaned.why = 'busy');
+    if (f?.bound !== 'this' || this.dirty || this.stale || asked || going.aborted) return void (this.cleaned.why = 'busy');
     // Storage as it is now, read without acting on it: another connection or engine is the next exchange's to meet.
     const read = await this.load(signal);
     this.alive(signal);
@@ -2479,7 +2479,6 @@ export class SyncEngine {
       const there = await this.there(state, going);
       this.alive(going);
       if (!there) throw new Error('The record of removals does not read');
-      if (there.gone.has(round.id)) return end('gone');
       const byName = new Map<string, string[]>();
       const sizes = new Map<string, number>();
       let listed = false;

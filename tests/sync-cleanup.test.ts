@@ -1184,6 +1184,9 @@ test('cleanup: a go reads no snapshot whose name counts more packets than R, nor
   await w.passUntil('R rests', () => a.whys.includes('resting'));
   const r = w.cloud.get(stateOf(a).clean!.id)!;
   const total = Number(r.name.split('.')[1]);
+  // Snapshots written after R count more packets than it covers.
+  await w.history([b, c], 20);
+  assert.ok(w.names().some((n) => n.startsWith('s.') && Number(n.split('.')[1]) > total));
   const from = w.snapReads.length;
   await w.passUntil('the round ends', () => a.whys.includes('done'));
   const reads = w.snapReads.slice(from).filter((x) => x.by === 'A' && x.name.startsWith('s.'));
@@ -1199,20 +1202,21 @@ test('cleanup: a pause after a round on a clock set ahead ends when the clock is
   const w = world();
   const { a, b, c } = await three(w);
   await w.history([b, c], ABOVE + 5);
-  // A's clock is a week ahead while its round ends; then right again.
   await w.passUntil('R rests', () => a.whys.includes('resting'));
-  await w.pass(REST, 10 * MIN);
+  // A's clock goes a week ahead of the cloud's while R rests and its round ends; then right again.
   w.clock.now += 7 * DAY;
   w.server.skew += 7 * DAY;
-  await a.engine.sync();
-  await w.pass(HOUR, 10 * MIN);
+  for (const d of [a, b, c]) w.reopen(d);
+  await w.passUntil('the round ends', () => a.whys.includes('done'));
+  const ended = w.clock.now - w.server.skew;
   w.clock.now -= 7 * DAY;
   w.server.skew -= 7 * DAY;
   for (const d of [a, b, c]) w.reopen(d);
   const rs = w.recWrites.filter((x) => x.by === 'A').length;
   await w.history([b, c], ABOVE + 5);
   await w.pass(3 * REST, 10 * MIN);
-  assert.ok(w.recWrites.filter((x) => x.by === 'A').length > rs, 'a new round within days, not a week later');
+  assert.ok(w.recWrites.filter((x) => x.by === 'A').length > rs, 'a new round within hours of the cloud, not a week later');
+  assert.ok(w.clock.now - ended < 7 * DAY);
 });
 
 test('cleanup: an edit cuts off the reads of a go before its removals', async () => {
