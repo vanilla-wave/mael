@@ -30,7 +30,7 @@ import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type S
 import { earlier as shippedBefore, seed as examples } from '../seed';
 import {
   FORMAT, Replica, decodingUtf8, encodePacket, encodeSnapshot, isDevice, parsePacket, parseSnapshot, same, wireVersion,
-  type Clock, type Packet, type ShippedText, type SyncSnapshot,
+  type Clock, type Packet, type ShippedText, type SyncSnapshot, type Version,
 } from './merge';
 import { Jobs } from './jobs';
 import { CloudError, abortError, untilAborted, type CloudFile, type CloudProvider } from './provider';
@@ -266,12 +266,12 @@ function treeOrder(ids: readonly string[], parentOf: (id: string) => string | nu
 const LATELY = 8;
 
 /**
- * Of `ids` (what a commit packages), those that go in its last packet: what is made again when the commit has to be
- * repeated, with every page written since, while the packets before it stand. In store() every page the replica
- * holds (`held`), together: a change of them is never cut. The pending pages a person touched lately, marked by one
- * of the last writes storage logs (`recent`) that marked few pages: they are the ones typed in next. And every page
- * under one of those: a reader who holds a part of the commit sees fewer pages there without their parent, and an
- * edit there moves fewer pages for good, as random histories show.
+ * Of `ids` (what store() packages), those that go in its last packet: what is made again when the commit has to be
+ * repeated, with every page written since, while the packets before it stand. Every page the replica holds (`held`),
+ * together: a change of them is never cut. The pending pages a person touched lately (see touchedLately): they are
+ * the ones typed in next. And every page under one of those: a reader who holds a part of the commit sees fewer
+ * pages there without their parent, and an edit there moves fewer pages for good, as random histories show.
+ * (join() has a last set of its own: see there.)
  *
  * A page another device may hold is packed once, as it is at the end: one on top of an earlier version of its own
  * could make a copy a single one does not. So a page written since that an earlier packet holds is packed there at
@@ -280,7 +280,7 @@ const LATELY = 8;
 function lastOf(
   recent: SyncRead['recent'], pending: ReadonlySet<string>, ids: readonly string[], held: (id: string) => boolean, parentOf: (id: string) => string | null,
 ): Set<string> {
-  const lately = new Set(recent.flatMap((marked) => (marked && marked.length <= LATELY ? marked : [])));
+  const lately = touchedLately(recent);
   const last = new Set(ids.filter((id) => held(id) || (lately.has(id) && pending.has(id))));
   // Per page, whether it is under one that goes last.
   const among = new Set(ids);
@@ -302,6 +302,9 @@ function lastOf(
   for (const [id, below] of under) if (below) last.add(id);
   return last;
 }
+
+/** The pages the last writes storage logs marked, those that marked few pages: a person touched them lately. */
+const touchedLately = (recent: SyncRead['recent']) => new Set(recent.flatMap((marked) => (marked && marked.length <= LATELY ? marked : [])));
 
 /** The parent a raw note names, or null. */
 const parentIn = (note: unknown) =>
@@ -1142,12 +1145,13 @@ export class SyncEngine {
       const cloud = await this.fetchCloud(signal);
       error = cloud.error;
       const device = newId().replace(/-/g, '');
-      // Own pages first, in packets of about a portion, then what the cloud holds, then the last packet, with the
-      // pages touched lately (see lastOf), in memory; then one commit, as one packet did. Own pages meet the cloud's
-      // as concurrent versions: the last packet is made in a copy of the replica that holds the own pages alone, so
-      // that its base names own versions only, and then received. A save meanwhile makes the commit stale; then only
-      // the notes written since are read, and only the last packet is made again, with the pages written since. A
-      // page written since that an earlier packet holds, or a sync commit meanwhile, packages everything again.
+      // Own pages first, in packets of about a portion, then what the cloud holds, then the last packets, with the
+      // pages touched lately that the cloud may hold, in memory; then one commit, as one packet did. Own pages meet
+      // the cloud's as concurrent versions: the last packets are made in a copy of the replica that holds the own
+      // pages alone, so that their base names own versions only, and then received. A save meanwhile makes the commit
+      // stale; then only the notes written since are read, and only the last packets are made again, with the pages
+      // written since (a page no other device can hold on top of its earlier version). A page written since that an
+      // earlier packet holds and the cloud may hold, or a sync commit meanwhile, packages everything again.
       const query: SyncQuery = { records: [STATE], keys: ['*'] };
       let replica = Replica.create(device);
       /** The notes here, as the reads of the attempts showed them. */
@@ -1159,11 +1163,9 @@ export class SyncEngine {
       let written: string | undefined;
       /** The packets that stand, and what they hold. */
       let own: { made: Array<{ packet: Packet; bytes: string }>; ids: Set<string>; rejected: Set<string>; records: Set<string> } | null = null;
-      /** The own pages alone, where the last packet is made; what receiving the cloud gave; the checkpoints before the last packet. */
-      let mine = replica;
+      /** What receiving the cloud gave; the checkpoint before the last packets. */
       let theirs: Array<ReturnType<Replica['receive']>> = [];
       let after: ReturnType<Replica['checkpoint']> | null = null;
-      let mineAfter: ReturnType<Replica['checkpoint']> | null = null;
       let last = new Set<string>();
       /**
        * What the commit writes per page. Kept between attempts: on a repeated one only the pages the last packet
@@ -1218,7 +1220,11 @@ export class SyncEngine {
             }
           })(), signal);
           for (const id of pending) if (!raws.has(id)) changes[id] = null;
-          last = lastOf(read.recent, pending, Object.keys(changes), () => false, (id) => parentIn(changes[id]));
+          // Touched lately, a page the cloud may hold goes last, alone: it is packed once, as it is at the end, and its
+          // readers hold it already. One no other device can hold goes with the packets that stand, in tree order;
+          // written since, it goes on top of its earlier version. So the last set is a handful of pages.
+          const lately = touchedLately(read.recent);
+          last = new Set(Object.keys(changes).filter((id) => lately.has(id) && pending.has(id) && !alone(id)));
           for (const id of last) delete changes[id];
           own = { made: [], ids: new Set(Object.keys(changes)), rejected: new Set(), records: new Set() };
           const before = prior(Object.keys(changes), () => false);
@@ -1228,21 +1234,27 @@ export class SyncEngine {
             for (const id of r.delta.records) own.records.add(id);
             for (const id of r.rejected) own.rejected.add(id);
           }
-          const saved = replica.save();
           theirs = [];
           for (const t of [...(cloud.snapshot ? [cloud.snapshot] : []), ...cloud.takes]) if (!covers(replica.applied(), t.clock)) theirs.push(replica.takeIn(t));
           theirs.push(replica.receive(cloud.packets));
-          // Numbers go on after a copy receiving the cloud made.
-          mine = await this.slices(Replica.restoring({ ...saved, next: Math.max(saved.next, ...theirs.map((r) => (r.packet ? r.packet.seq + 1 : 0))) }), signal);
           held = touchedBy(theirs, new Set(own.records));
           out.clear();
         } else {
           after!.undo();
-          mineAfter!.undo();
           for (const id of since) last.add(id);
         }
         after = replica.checkpoint();
-        mineAfter = mine.checkpoint();
+        // The last packets are made in a replica of the own versions of their pages alone, so that their bases name
+        // own versions only; its numbers go on after those of the own packets and of a copy receiving the cloud made.
+        // An example page an own packet held has the shipped text that packet started from, not one the cloud has.
+        const owned = (id: string) => (replica.record(id) ?? []).filter((v) => v.device === device || (v.root && own!.ids.has(id) && Object.hasOwn(this.seed, id) && same(v.note, this.seed[id])));
+        const mine = Replica.restore({
+          device, next: 1, waiting: [],
+          snapshot: {
+            format: FORMAT, kind: 'snapshot', clock: replica.applied(),
+            pages: [...last].map((id) => [id, owned(id).map(wireVersion)] as [string, Version[]]).filter(([, v]) => v.length),
+          },
+        });
         // An example page that shows its shipped text, now or from an earlier version, reads as untouched
         // (accepted): only shipped text can lose.
         const lastChanges: Record<string, unknown> = Object.create(null);
@@ -1334,7 +1346,6 @@ export class SyncEngine {
           throw e;
         }
         after.keep();
-        mineAfter.keep();
         // Stopped while the commit ran: what it wrote stays, and the job that follows finds it.
         this.alive(signal);
         this.replica = replica;
