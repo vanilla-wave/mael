@@ -735,3 +735,26 @@ test('a waiting packet without its record, a record without its entry, or a stat
     assert.equal(y.engine.status().state, 'synced', damage);
   }
 });
+
+test('parts that timed out, the end of their group gone, and a later packet of the maker read: the missing end is named', async () => {
+  const c = counted();
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  const f = Replica.create('F');
+  const { packets } = complete(f.committing(Object.fromEntries(pages('x', 3).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+  const later = f.commit({ x00: note('x00', 'Later') }).packet!;
+  const ups: CloudFile[] = [];
+  for (const p of [...packets, later]) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (ups.some((u) => u.id === id) ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
+  await y.engine.sync();
+  c.provider.read = read;
+  await c.inner.remove(ups[2].id);
+  for (let i = 0; i < 4; i++) {
+    clock.now += 5 * 3600_000;
+    await y.engine.sync();
+  }
+  assert.deepEqual(state(y).waiting.map((w: { seq: number }) => w.seq), [4]);
+  assert.equal(y.engine.status().state, 'damaged');
+  assert.equal(y.engine.status().file, 'p.F.3.json');
+});

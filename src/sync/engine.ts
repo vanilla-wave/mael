@@ -425,20 +425,14 @@ function fromCloud(device: string, cloud: { snapshot: SyncSnapshot | null; takes
 const halts = (e: unknown) => e instanceof UpdateNeeded || (e instanceof CloudError && e.kind === 'auth');
 
 /**
- * Names of listed packets whose group is not all listed yet: not there yet, so neither read nor a sign that
- * anything is missing. One with more to follow is, until a packet of its device after it that ends a group is
- * listed or read.
+ * Names of listed packets that are in no group all here, listed or read: not there yet, so neither read, nor a
+ * sign that anything is missing, nor a timeout that counts. A part with more to follow is one until its group
+ * is all listed; a packet that ends a group never is.
  */
-function unfinished(names: Iterable<string>, waiting: readonly Waiting[]): Set<string> {
-  const ends: Clock = {};
-  const parts: Array<[string, string, number]> = [];
-  for (const name of names) {
-    const m = PACKET.exec(name);
-    if (m?.[3]) parts.push([name, m[1], Number(m[2])]);
-    else if (m) ends[m[1]] = Math.max(ends[m[1]] ?? 0, Number(m[2]));
-  }
-  for (const p of waiting) if (!p.more) ends[p.device] = Math.max(ends[p.device] ?? 0, p.seq);
-  return new Set(parts.filter(([, d, s]) => (ends[d] ?? 0) < s).map(([name]) => name));
+function loose(names: Iterable<string>, waiting: readonly Waiting[]): Set<string> {
+  const listed = [...names].filter((name) => PACKET.test(name));
+  const grouped = new Set(groupsOf(new Set([...listed, ...waiting.map((p) => packetName(p.device, p.seq, !!p.more))])).flat());
+  return new Set(listed.filter((name) => !grouped.has(name)));
 }
 
 /** Whether anything listed can be read: a snapshot, or a packet of a group all here that did not fail. */
@@ -722,7 +716,7 @@ export class SyncEngine {
       if (cloud.error && (cloud.down || stops(cloud.error))) throw cloud.error;
       const replica = fromCloud('preview', cloud);
       // A group not all listed yet is not there yet.
-      const parts = unfinished(Object.keys(cloud.files), waitingAll(replica.waiting()));
+      const parts = loose(Object.keys(cloud.files), waitingAll(replica.waiting()));
       const read = await this.load(signal, 'all', { records: [], pendingNotes: false });
       const live = (n: unknown) => !!n && typeof n === 'object' && (n as Note).deletedAt === null;
       return {
@@ -992,7 +986,7 @@ export class SyncEngine {
     } else {
       const names = Object.keys(state.files).sort();
       const gap = hole(state.clock, state.waiting, state.files);
-      const parts = unfinished(names, state.waiting);
+      const parts = loose(names, state.waiting);
       // Seen by a pull and now in storage (applied, waiting, or listed to read), by whichever engine stored it.
       const waiting = new Set(state.waiting.map((p) => p.device + '.' + p.seq));
       for (const name of this.behind) {
@@ -1408,8 +1402,8 @@ export class SyncEngine {
       const m = PACKET.exec(name);
       return !m || (Number(m[2]) > (clock[m[1]] ?? 0) && !read.has(m[1] + '.' + m[2]));
     }));
-    // A part of a group not all listed is not read, so its timeout says nothing: it is listed, no more.
-    for (const name of unfinished(Object.keys(files), waiting)) {
+    // A part of a group not all here is not read, so its timeout says nothing: it is listed, no more.
+    for (const name of loose(Object.keys(files), waiting)) {
       if (files[name].late === undefined) continue;
       const { late: _, ...rest } = files[name];
       files[name] = rest;
