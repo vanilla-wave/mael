@@ -6111,8 +6111,8 @@ test('a listing for a debt that fails in the middle is not made again: the recov
   assert.equal(stateOf(d).debt, null);
 });
 
-test('an expired cursor, a clock set back, a state from before: the memory of removals starts again, and for a day the listing cannot answer', async () => {
-  for (const how of ['expired', 'clock', 'state'] as const) {
+test('an expired cursor, a clock set back, a state from before, a feed an older version read: the memory of removals starts again, and for a day the listing cannot answer', async () => {
+  for (const how of ['expired', 'clock', 'state', 'older'] as const) {
     const c = cloud();
     const [d] = await dayOld(c, ['mine']);
     if (how === 'expired') c.fault((x) => (x.op === 'changes' && x.name !== 'start' ? new CloudError('cursor', 'Expired') : undefined));
@@ -6124,11 +6124,13 @@ test('an expired cursor, a clock set back, a state from before: the memory of re
       d.engine = engineFor(d.backend, c.provider, { quiet: 60_000 }, d.timers);
       d.engine.start();
     }
+    // An older version read the feed on: the memory runs to another cursor than the one stored.
+    if (how === 'older') d.backend.data.records.set('state', JSON.stringify({ ...stateOf(d), gone: { ...stateOf(d).gone!, cursor: 'older' } }));
     await unrelatedRemoval(c);
     await judge([d]);
-    assert.equal(await snapshotsIn(c), how === 'expired' ? 1 : 1, how);
+    assert.equal(await snapshotsIn(c), 1, how);
     // A day later the listing answers again: an edit the recovery snapshot does not cover is there as a packet.
-    clock.now += DAY + (how === 'clock' ? 2 * DAY : 0);
+    clock.now += DAY;
     await d.engine.sync();
     await edit(d, (s) => s.update('mine', { title: 'v2' }));
     await d.engine.sync();
