@@ -119,7 +119,7 @@ export function moveWithUndo(
   const oldParent = parentOf(previous, id);
   // Undo gives a note shown at the root while its parent is not here or is in the trash that parent back.
   const had = previous.notes[id].parentId;
-  const home = had !== null && !live(previous, had) ? had : oldParent;
+  const home = had !== null && !live(previous, had) && !isWithin(previous, had, id) ? had : oldParent;
   const siblings = children(previous, oldParent);
   const next = siblings[siblings.findIndex((n) => n.id === id) + 1]?.id;
   if (oldParent === parentId && next === beforeId) return;
@@ -134,12 +134,14 @@ export function moveWithUndo(
       label: 'Отменить',
       run: () => ui.attempt(() => {
         const current = store.getSnapshot();
-        if (!canPlace(current, home, next, home !== oldParent) || parentOf(current, id) !== parentId ||
+        // That parent came back meanwhile: the note goes back under it.
+        const before = home !== oldParent && live(current, home!) ? undefined : next;
+        if (!canPlace(current, home, before, home !== oldParent) || parentOf(current, id) !== parentId ||
             current.notes[id].order !== after.notes[id].order) {
           ui.toast('Порядок страниц изменился. Переместите заметку вручную.');
           return;
         }
-        store.move(id, home, next);
+        store.move(id, home, before);
         revealNote(store, id);
       }, 'Не удалось отменить перенос'),
     });

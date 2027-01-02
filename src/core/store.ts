@@ -826,13 +826,13 @@ class LocalStore implements Store {
     if (fits) {
       notes[id] = { ...note, parentId, order, updatedAt: Math.max(t, note.updatedAt) };
     } else {
-      // No room between neighbours: renumber the siblings. One shown here only while its parent is away keeps
-      // its order, which is its place under that parent.
+      // No room between neighbours: renumber the siblings, one shown here only while its parent is away too: what
+      // the person sees must be what they did. It keeps its parent.
       const list = [...siblings];
       list.splice(at, 0, note);
       list.forEach((n, i) => {
         if (n.id === id) notes[id] = { ...note, parentId, order: i, updatedAt: Math.max(t, note.updatedAt) };
-        else if (n.order !== i && n.parentId === shown) {
+        else if (n.order !== i) {
           notes[n.id] = { ...n, order: i };
           changed.push(n.id);
         }
@@ -863,7 +863,7 @@ class LocalStore implements Store {
     this.commit(notes, ids, { selectedId });
   };
 
-  restore = (id: string): void => {
+  restore = (id: string, undo = false): void => {
     const notes0 = this.snap.notes;
     if (typeof id !== 'string' || !hasOwn(notes0, id) || notes0[id].deletedAt === null) return;
     const note = notes0[id];
@@ -871,9 +871,9 @@ class LocalStore implements Store {
     const ids = deletionGroup(this.snap, id);
     for (const x of ids) notes[x] = { ...notes[x], deletedAt: null };
     const p = parentOf(this.snap, id);
-    if (note.parentId !== null && hasOwn(notes0, note.parentId) && (p === null || notes0[p].deletedAt !== null)) {
+    if (!undo && note.parentId !== null && hasOwn(notes0, note.parentId) && (p === null || notes0[p].deletedAt !== null)) {
       // The parent is still in the trash: bring the note back at the root. One that is not here may still
-      // arrive: the note keeps it and is shown at the root meanwhile.
+      // arrive: the note keeps it and is shown at the root meanwhile. Undo keeps the parent in the trash too.
       notes[id] = { ...notes[id], parentId: null, order: this.endOrder(null) };
     }
     this.commit(notes, ids);

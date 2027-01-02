@@ -120,13 +120,15 @@ test('restored from the trash, a page whose parent is not here keeps it; one who
   assert.deepEqual(roots(store.getSnapshot()).sort(), ['k', 'm', 'q']);
 });
 
-test('a move with no room between the neighbours renumbers the pages at the root, not one only shown there', async () => {
-  const { store, stored } = await open([page('a', null, 1), page('k', 'late', 1, { createdAt: 2 }), page('z', null, 2)]);
-  assert.deepEqual(roots(store.getSnapshot()), ['a', 'k', 'z']);
+test('a move with no room between the neighbours renumbers the pages at the root, one only shown there too: the move is done', async () => {
+  const { store, stored } = await open([
+    page('a', null, 0), page('b', null, 1), page('k', 'late', 1, { createdAt: 2 }), page('z', null, 2, { createdAt: 3 }),
+  ]);
+  assert.deepEqual(roots(store.getSnapshot()), ['a', 'b', 'k', 'z']);
   store.move('z', null, 'k');
+  assert.deepEqual(roots(store.getSnapshot()), ['a', 'b', 'z', 'k'], 'what the person sees is what they did');
   await store.flush();
-  assert.deepEqual([stored('a').order, stored('z').order], [0, 1]);
-  assert.deepEqual([stored('k').parentId, stored('k').order], ['late', 1], 'its place under its parent');
+  assert.equal(stored('k').parentId, 'late', 'it keeps its parent');
 });
 
 test('Undo of a move gives a page shown at the root the parent it had, not here or in the trash', async () => {
@@ -144,6 +146,64 @@ test('Undo of a move gives a page shown at the root the parent it had, not here 
     assert.equal(stored('k').parentId, 'p', away);
     assert.deepEqual(roots(store.getSnapshot()), shown, away + ': where it was shown');
   }
+});
+
+test('Undo of a move, once the parent the page had has come back, puts it under that parent', async () => {
+  const { store, stored, arrive } = await open([page('q', null, 0), page('k', 'p', 1), page('z', null, 2)]);
+  const toasts: string[] = [];
+  let undo: (() => void) | undefined;
+  const ui = { store, attempt: (run: () => void) => run(), toast: (text: string, action?: { run: () => void }) => { toasts.push(text); undo = action?.run ?? undo; } };
+  moveWithUndo(ui, 'k', { parentId: 'q' });
+  await store.flush();
+  await arrive(page('p', null, 3), page('s', 'p', 5));
+  undo!();
+  assert.ok(!toasts.some((t) => t.startsWith('Порядок страниц изменился')), 'not refused');
+  await store.flush();
+  assert.equal(stored('k').parentId, 'p');
+  assert.deepEqual(children(store.getSnapshot(), 'p').map((n) => n.id), ['s', 'k']);
+});
+
+test('Undo of a move of a page in a loop through a parent in the trash gives back the place it was shown, as before', async () => {
+  // k -> p -> k: the loop is cut at k, which is shown at the root; p is in the trash.
+  const { store, stored } = await open([page('q', null, 0), page('k', 'p', 1), page('p', 'k', 0, { deletedAt: 5 }), page('z', null, 2)]);
+  const shown = roots(store.getSnapshot());
+  assert.deepEqual(shown, ['q', 'k', 'z']);
+  const toasts: string[] = [];
+  let undo: (() => void) | undefined;
+  const ui = { store, attempt: (run: () => void) => run(), toast: (text: string, action?: { run: () => void }) => { toasts.push(text); undo = action?.run ?? undo; } };
+  moveWithUndo(ui, 'k', { parentId: 'q' });
+  undo!();
+  assert.ok(!toasts.some((t) => t.startsWith('Порядок страниц изменился')), 'not refused');
+  assert.deepEqual(roots(store.getSnapshot()), shown);
+  await store.flush();
+  assert.equal(stored('k').parentId, null, 'the loop stays cut');
+});
+
+test('restore for Undo of trashing a live page under a parent in the trash gives back its parent and order', async () => {
+  const { store, stored } = await open([page('p', null, 0, { deletedAt: 5 }), page('k', 'p', 4), page('q', null, 9)]);
+  store.trash('k');
+  store.restore('k', true);
+  await store.flush();
+  assert.deepEqual([stored('k').parentId, stored('k').order, stored('k').deletedAt], ['p', 4, null]);
+  assert.deepEqual(roots(store.getSnapshot()), ['k', 'q']);
+  store.restore('p');
+  assert.deepEqual(children(store.getSnapshot(), 'p').map((n) => n.id), ['k'], 'back under it once it is restored');
+});
+
+test('a page shown at the root while its parent is away: a move to the same place writes nothing; one to that parent writes it', async () => {
+  const { store, stored } = await open([page('q', null, 0), page('k', 'late', 1), page('m', null, 2), page('z', null, 3)]);
+  store.move('k', null, 'm');
+  await store.flush();
+  assert.equal(stored('k').parentId, 'late', 'dropped where it was shown: nothing is written');
+  store.move('k', 'late', 'm');
+  assert.equal(store.getSnapshot().notes.k.updatedAt, 1, 'nor when it is given the parent it has, at the same place');
+  store.move('m', 'gone', 'z');
+  await store.flush();
+  assert.equal(stored('m').parentId, 'gone', 'Undo gives a page at the same place the parent it had');
+  assert.deepEqual(roots(store.getSnapshot()), ['q', 'k', 'm', 'z']);
+  assert.ok(!store.getSnapshot().expanded.includes('gone'), 'a parent that is not here is not expanded');
+  store.move('m', 'q');
+  assert.ok(store.getSnapshot().expanded.includes('q'), 'a live one is');
 });
 
 test('a page whose parent never comes can be found, moved, trashed, restored, exported, imported and purged', async () => {
