@@ -12,7 +12,7 @@ import { CloudError } from '../../sync/provider';
 import { useUi } from '../context';
 import { Button, FOCUS_RETURN, Tap } from '../primitives';
 import { lastSynced, pages, syncWords } from '../syncText';
-import { font, isWeb, themed, untitled, useTheme } from '../theme';
+import { desktop, font, isTouchScreen, isWeb, themed, untitled, useTheme } from '../theme';
 import { useSyncView } from '../useSync';
 
 const PERMISSIONS = 'https://myaccount.google.com/permissions';
@@ -26,9 +26,10 @@ type Step =
 type Busy = null | 'cancel' | 'sync' | 'signin';
 /**
  * What went wrong with an action of this section, shown in the section while it is open. `state`: the
- * status it is about, if any; every failure of signing in again is about 'signin'.
+ * status it is about, if any; every failure of signing in again is about 'signin'. `final`: trying
+ * again cannot help before the person changes something (updates mael), so no button invites it.
  */
-type Problem = { text: string; retry?: { label: string; run: () => void }; state?: 'signin' };
+type Problem = { text: string; retry?: { label: string; run: () => void }; state?: 'signin'; final?: true };
 
 /** The connection as view() shows it: connected or not, and to which account if known. */
 const connectionOf = (view: SyncView) => (view.status.state === 'off' ? 'off' : 'on:' + (view.account?.id ?? ''));
@@ -93,10 +94,11 @@ function Heading({ style, children, at }: { style: object; children: React.React
 }
 
 /**
- * `reveal`: the offer appeared; the settings bring the section into sight. `offering`: whether an offer
- * waits for "Подключить", so that the settings' own button steps back meanwhile.
+ * `reveal`: the offer appeared; the settings bring the section into sight. `leading`: whether the
+ * section shows a main button of its own ("Подключить", "Войти снова"…), so that the settings' own
+ * button steps back meanwhile.
  */
-export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; reveal?: () => void; offering?: (open: boolean) => void }) {
+export function SyncSection({ sync, reveal, leading }: { sync: CloudSync; reveal?: () => void; leading?: (lead: boolean) => void }) {
   const ui = useUi();
   const styles = useStyles();
   const { color, text } = useTheme();
@@ -112,7 +114,21 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
 
   const connected = view.status.state !== 'off' || !!making;
   const card = !connected ? (step.kind === 'offer' ? 'offer' : 'start') : 'connected';
-  useEffect(() => offering?.(card === 'offer'), [card]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Null when the store has no such page to open. */
+  const title = (id: string) => {
+    const notes = ui.store.getSnapshot().notes;
+    if (!Object.hasOwn(notes, id)) return null;
+    return notes[id].title.trim() || firstLine(notes[id]) || untitled;
+  };
+  // Confirmed, and storage does not show the connection yet.
+  const words = making && view.status.state === 'off'
+    ? { title: 'Подключение…', detail: '', step: null, retry: false, attention: false, alarm: false } as const
+    : syncWords(view.status, title, isWeb && !desktop ? 'browser' : 'app');
+  // The archive is a precaution, not the way out: it never leads.
+  const lead = (card === 'start' && !problem?.final) || card === 'offer' || words.step === 'signin' || words.step === 'disconnect' || (words.step === 'page' && !!view.status.page);
+  useEffect(() => leading?.(lead), [lead]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** Phones and touch screens: every control at least 44 px high, and the buttons filling their rows. */
+  const touch = ui.compact || isTouchScreen();
   // A new card (the offer, the start again, the connection): when the focus was on nothing or on a
   // control that went with the old card, it goes to the new card's heading, never to a button that
   // acts. Focus the person put elsewhere, in the name field say, stays there. Only on the web.
@@ -145,7 +161,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       closed();
       // A problem belongs to the section that showed it: none waits for the next opening.
       if (!screen.isOpen()) screen.set({ problem: null });
-      offering?.(false);
+      leading?.(false);
       // Closing the settings during the sign-in or the count cancels; after "Подключить" it goes on.
       const s = current.step;
       // An open offer is cancelled here rather than by the abort, which says nothing of a failed sign-out.
@@ -213,6 +229,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     screen.set({ problem: null });
     setStep({ kind: 'asking', stop });
     live.current.step = { kind: 'asking', stop };
+    // What to do in the window, and "Отмена", in sight on a small phone too.
+    setTimeout(() => live.current.mounted && reveal?.(), 0);
     try {
       const offer = await sync.preview(stop.signal);
       // Cancelled just as the count came: the offer cancels itself on that abort.
@@ -229,8 +247,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       if (aborted(e) || stop.signal.aborted) return;
       // Connected meanwhile: the section shows that connection now.
       if (e instanceof AlreadyConnected) return;
-      // Trying again does not help before mael is updated.
-      show({ text: connectProblem(e), retry: e instanceof UpdateNeeded ? undefined : { label: 'Попробовать снова', run: () => void begin() } }, 'off');
+      // "Подключить Google Drive" itself is the way to try again.
+      show(connectFailed(e), 'off');
     }
   };
 
@@ -252,7 +270,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       await offer.connect();
     } catch (e) {
       // Ended by "Отключить", or by a connection another tab made: that connection shows, nothing to say.
-      if (!aborted(e) && !(e instanceof AlreadyConnected)) show({ text: connectProblem(e) }, 'off');
+      if (!aborted(e) && !(e instanceof AlreadyConnected)) show(connectFailed(e), 'off');
     } finally {
       if (screen.get().making === offer) screen.set({ making: null });
     }
@@ -285,7 +303,7 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       // leaves the connection as it was, and "Отключить" itself is the way to try again; once another tab
       // changed it, nobody is told.
       if (e instanceof NotSignedOut) show(signOutAgain(), began, 'off');
-      else show({ text: 'Не удалось отключить синхронизацию. Попробуйте ещё раз.' }, began);
+      else show({ text: 'Не удалось отключить синхронизацию — она по-прежнему включена. Попробуйте ещё раз.' }, began);
     } finally {
       screen.set({ leaving: false });
     }
@@ -304,8 +322,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     ui.open({
       type: 'confirm',
       title: 'Отключить синхронизацию?',
-      message: 'Синхронизация остановится только на этом устройстве. Заметки останутся здесь, а отправленное — в Google Drive.'
-        + (sync.view().status.unsent > 0 ? ' Отправка последних изменений ещё не подтверждена: на этом устройстве они останутся.' : ''),
+      message: 'Синхронизация остановится только на этом устройстве. Заметки останутся здесь, а файлы в Google Drive не удалятся.'
+        + (sync.view().status.unsent > 0 ? ' Последние изменения могли ещё не попасть в Google Drive — на этом устройстве они сохранятся.' : ''),
       confirmLabel: 'Отключить',
       destructive: true,
       onConfirm: () => void disconnect(asked),
@@ -322,8 +340,8 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
       if (aborted(e) || stop.signal.aborted) return;
       const email = sync.view().account?.email;
       show(e instanceof WrongAccount
-        ? { text: email ? 'Это другой аккаунт. Войдите в ' + email + ': к нему подключено пространство.' : 'Это другой аккаунт. Войдите в тот, к которому подключено пространство.', state: 'signin' }
-        : { text: connectProblem(e), state: 'signin' }, began);
+        ? { text: email ? 'Выбран другой аккаунт. Чтобы синхронизация продолжилась, войдите в аккаунт ' + email + '.' : 'Выбран другой аккаунт. Войдите в тот, к которому подключено пространство.', state: 'signin' }
+        : { text: connectProblem(e, 'Войти снова'), state: 'signin' }, began);
     } finally {
       if (live.current.signIn === stop) live.current.signIn = null;
     }
@@ -331,12 +349,6 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
 
   const syncNow = () => run('sync', () => sync.sync().catch(() => {}));
 
-  /** Null when the store has no such page to open. */
-  const title = (id: string) => {
-    const notes = ui.store.getSnapshot().notes;
-    if (!Object.hasOwn(notes, id)) return null;
-    return notes[id].title.trim() || firstLine(notes[id]) || untitled;
-  };
   const openArchive = () => {
     ui.close();
     ui.open({ type: 'archive' });
@@ -346,34 +358,35 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     ui.selectNote(id);
   };
 
+  const big = touch && styles.big;
+  const fill = touch && styles.fill;
   const problemView = problem && (
     <View style={styles.problem} accessibilityRole="alert">
-      <Text style={[text.body, { color: color.dangerText }]}>{problem.text}</Text>
-      {problem.retry && <Button label={problem.retry.label} onPress={problem.retry.run} disabled={held} style={styles.self} />}
+      <Text style={[styles.body, { color: color.dangerText }]}>{problem.text}</Text>
+      {problem.retry && <Button label={problem.retry.label} onPress={problem.retry.run} disabled={held} style={[styles.self, big]} />}
     </View>
   );
 
   if (!connected && step.kind === 'offer') {
     const { offer } = step;
+    const empty = offer.cloud === 0 && !offer.partial;
     return (
       <View key="offer" style={styles.card} accessibilityLiveRegion="polite">
         <Heading at={heading} style={styles.strong}>{offer.account.email}</Heading>
-        <Text style={text.body}>
-          На этом устройстве {pages(offer.here)}, {cloudCount(offer)}.
+        <View style={styles.group}>
+          <Text style={styles.body}>На этом устройстве — {pages(offer.here)}</Text>
+          <Text style={styles.body}>{cloudCount(offer)}</Text>
+        </View>
+        <Text style={styles.body}>
+          {empty
+            ? 'После подключения заметки с этого устройства появятся в Google Drive и останутся здесь.'
+            : 'Заметки с этого устройства и из Google Drive объединятся. Если версии страницы различаются, может появиться её копия. Страницы, удалённые насовсем, могут вернуться.'}
         </Text>
-        {offer.partial && (
-          <Text style={styles.note}>Сейчас не удалось точно посчитать страницы в Google Drive. Подключить можно и так.</Text>
-        )}
-        <Text style={styles.note}>Страницы в корзине не посчитаны, но синхронизируются тоже.</Text>
-        {(offer.cloud > 0 || offer.partial) && (
-          <Text style={styles.note}>
-            Страницы объединятся: если страница здесь и в облаке различается, может появиться её копия. Удалённые насовсем страницы могут вернуться.
-          </Text>
-        )}
+        <Text style={styles.note}>Корзина тоже синхронизируется, но в подсчёт не входит.</Text>
         {problemView}
         <View style={styles.actions}>
-          <Button label="Подключить" kind="primary" disabled={held} onPress={() => void connect(offer)} />
-          <Button label="Отмена" disabled={held} onPress={() => void cancel(offer)} />
+          <Button label="Подключить" kind="primary" disabled={held} onPress={() => void connect(offer)} style={[big, fill]} />
+          <Button label="Отмена" disabled={held} onPress={() => void cancel(offer)} style={[big, fill]} />
         </View>
       </View>
     );
@@ -383,90 +396,107 @@ export function SyncSection({ sync, reveal, offering }: { sync: CloudSync; revea
     const asking = step.kind === 'asking';
     return (
       <View key="start" style={styles.card}>
-        <Heading at={heading} style={text.body}>Заметки будут одинаковыми на всех устройствах, где вы подключите тот же аккаунт Google.</Heading>
+        <Heading at={heading} style={styles.body}>Синхронизируйте заметки между устройствами через свой Google Drive.</Heading>
         <Text style={styles.note}>
-          Заметки, в том числе из корзины, будут храниться в вашем Google Drive, в папке «mael». Они не защищены сквозным шифрованием: технически Google может их прочитать.
+          Заметки, включая корзину, будут храниться в папке «mael» на вашем Google Drive. Технически Google может их прочитать.
         </Text>
-        {asking && <Text style={styles.note} accessibilityLiveRegion="polite">Войдите в Google в открывшемся окне. Потом mael посчитает страницы здесь и в облаке.</Text>}
+        {asking && <Text style={styles.body} accessibilityLiveRegion="polite">Войдите в Google в открывшемся окне. Перед подключением вы увидите, что произойдёт с заметками.</Text>}
         {problemView}
         <View style={styles.actions}>
-          <Button label="Подключить Google Drive" kind="primary" disabled={asking || held} onPress={() => void begin()} />
-          {asking && <Button label="Отмена" onPress={() => step.stop.abort()} />}
+          <Button label="Подключить Google Drive" kind={problem?.final ? 'secondary' : 'primary'} disabled={asking || held} onPress={() => void begin()} style={[big, fill]} />
+          {asking && <Button label="Отмена" onPress={() => step.stop.abort()} style={[big, fill]} />}
         </View>
       </View>
     );
   }
 
-  // Confirmed, and storage does not show the connection yet.
-  const words = making && view.status.state === 'off'
-    ? { title: 'Подключение…', detail: '', step: null, attention: false, alarm: false } as const
-    : syncWords(view.status, title);
   const damagedPage = view.status.page;
   // The window's part: once signed in, signIn() still waits for the exchange, and nothing is to cancel.
   const signingIn = busy === 'signin' && view.status.state === 'signin';
+  // While connecting, before storage knows the account, the offer's.
+  const account = view.account ?? making?.account ?? null;
+  const synced = lastSynced(view.status.synced, Date.now());
+  // Connecting, or the first exchange: nothing for "Синхронизировать сейчас" to hurry.
+  const first = !!making || (view.status.state === 'working' && view.status.synced === null);
+  /** The status's own way out leads; "Отключить" then steps back. */
+  const main = words.step === 'signin' ? !signingIn : words.step === 'page' ? !!damagedPage : !!words.step;
   return (
     <View key="connected" style={styles.card}>
-      <Heading at={heading} style={styles.strong}>{view.account ? 'Google Drive · ' + view.account.email : 'Google Drive'}</Heading>
+      <Heading at={heading} style={styles.account}>{account ? 'Google Drive · ' + account.email : 'Google Drive'}</Heading>
       <View accessibilityLiveRegion="polite" style={styles.status}>
-        <Text style={[styles.strong, words.alarm && { color: color.dangerText }]}>{words.title}</Text>
-        {!!words.detail && <Text style={styles.note}>{words.detail}</Text>}
-        <Text style={text.small}>{lastSynced(view.status.synced, Date.now())}</Text>
+        <Text style={[styles.state, words.alarm && { color: color.dangerText }]}>{words.title}</Text>
+        {!!words.detail && <Text style={styles.detail}>{words.detail}</Text>}
+        {!!synced && <Text style={text.small}>{synced}</Text>}
       </View>
-      {signingIn && <Text style={styles.note} accessibilityLiveRegion="polite">Войдите в Google в открывшемся окне.</Text>}
+      {signingIn && <Text style={styles.body} accessibilityLiveRegion="polite">Войдите в Google в открывшемся окне.</Text>}
       {problemView}
       <View style={styles.actions}>
-        {words.step === 'signin' && <Button label="Войти снова" kind="primary" disabled={held} onPress={() => void signIn()} />}
-        {signingIn && <Button label="Отмена" onPress={() => live.current.signIn?.abort()} />}
-        {words.step === 'page' && damagedPage && <Button label="Открыть страницу" kind="primary" onPress={() => openPage(damagedPage)} />}
-        {words.step === 'archive' && <Button label="Открыть архив" onPress={openArchive} />}
-        {words.step !== 'signin' && <Button label="Синхронизировать сейчас" disabled={held || !!making} onPress={() => void syncNow()} />}
-        <Button label="Отключить" disabled={leaving} onPress={() => confirmDisconnect()} />
+        {words.step === 'signin' && <Button label="Войти снова" kind="primary" disabled={held} onPress={() => void signIn()} style={[big, fill]} />}
+        {signingIn && <Button label="Отмена" onPress={() => live.current.signIn?.abort()} style={[big, fill]} />}
+        {words.step === 'page' && damagedPage && <Button label="Открыть страницу" kind="primary" onPress={() => openPage(damagedPage)} style={[big, fill]} />}
+        {words.retry && !first && <Button label="Синхронизировать сейчас" disabled={held || !!making} onPress={() => void syncNow()} style={[big, fill]} />}
+        {words.step === 'archive' && <Button label="Сохранить архив…" onPress={openArchive} style={[big, fill]} />}
+        <Button label={leaving ? 'Отключение…' : 'Отключить'} kind={words.step === 'disconnect' ? 'primary' : main ? 'ghost' : 'secondary'}
+          disabled={leaving} onPress={() => confirmDisconnect()} style={[big, fill]} />
       </View>
       <View style={styles.revoke}>
-        <Tap accessibilityRole="link" accessibilityLabel="Отозвать доступ в аккаунте Google"
+        {/* What it does, read before the link that does it. */}
+        <Text style={text.small}>Остановить синхронизацию на всех устройствах этого аккаунта:</Text>
+        <Tap accessibilityRole="link" accessibilityLabel="Отозвать доступ mael к Google Drive" style={[styles.self, touch && styles.linkRow]}
           // On the web a real link, so that Enter opens it too; the desktop app opens it in the browser.
           {...(isWeb ? { href: PERMISSIONS, hrefAttrs: { target: '_blank', rel: 'noopener noreferrer' } } as object
             : { onPress: () => void Linking.openURL(PERMISSIONS).catch(() => ui.toast('Не удалось открыть ссылку')) })}>
-          {({ hovered }) => <Text style={[styles.link, hovered && styles.linkHover]}>Отозвать доступ в аккаунте Google</Text>}
+          {({ hovered }) => <Text style={[styles.link, hovered && styles.linkHover]}>Отозвать доступ mael к Google Drive</Text>}
         </Tap>
-        <Text style={text.small}>Это остановит синхронизацию на всех ваших устройствах.</Text>
       </View>
     </View>
   );
 }
 
 /**
- * The pages in the cloud, as far as they could be counted. An incomplete count is neither the whole nor
- * a lower bound: a file not read may trash pages counted, or add others.
+ * The pages in the cloud. An incomplete count is neither the whole nor a lower bound (a file not read
+ * may trash pages counted, or add others): no number then.
  */
 function cloudCount(offer: Offer): string {
-  if (!offer.partial) return 'в Google Drive ' + (offer.cloud ? pages(offer.cloud) : 'страниц пока нет');
-  if (!offer.cloud) return 'а сколько их в Google Drive, сейчас посчитать не удалось';
-  return 'в Google Drive по прочитанным файлам ' + pages(offer.cloud);
+  if (offer.partial) return 'Не удалось точно посчитать страницы в Google Drive. Подключить синхронизацию всё равно можно.';
+  return offer.cloud ? 'В Google Drive — ' + pages(offer.cloud) : 'В Google Drive пока нет страниц';
 }
 
-/** What went wrong with a sign-in or a count, in words: never the error's own text. */
-function connectProblem(e: unknown): string {
+/** A failed sign-in, count or connection, before the notebook is connected. */
+function connectFailed(e: unknown): Problem {
+  return e instanceof UpdateNeeded ? { text: connectProblem(e), final: true } : { text: connectProblem(e) };
+}
+
+/** What went wrong with a sign-in or a count, in words: never the error's own text. `again`: the button that tries again. */
+function connectProblem(e: unknown, again = 'Подключить Google Drive'): string {
   if (e instanceof CloudError && e.kind === 'offline') return 'Нет связи с Google. Проверьте интернет и попробуйте ещё раз.';
   // The web sign-in's own words for a window the browser did not open.
-  if (e instanceof CloudError && e.kind === 'auth' && e.message === 'Google sign-in window was blocked') return 'Разрешите всплывающие окна для этого сайта и нажмите ещё раз.';
-  if (e instanceof CloudError && e.kind === 'auth') return 'Google не дал доступ к Drive. Разрешите доступ в окне Google и попробуйте ещё раз.';
-  if (e instanceof CloudError && e.kind === 'full') return 'В Google Drive закончилось место.';
-  if (e instanceof UpdateNeeded) return 'В Google Drive есть данные новой версии приложения. Обновите mael, чтобы подключить синхронизацию.';
+  if (e instanceof CloudError && e.kind === 'auth' && e.message === 'Google sign-in window was blocked') return 'Браузер не открыл окно входа. Разрешите всплывающие окна для этого сайта и нажмите «' + again + '» ещё раз.';
+  if (e instanceof CloudError && e.kind === 'auth') return 'Без доступа к Google Drive синхронизация не работает. Попробуйте ещё раз и разрешите доступ в окне Google.';
+  if (e instanceof CloudError && e.kind === 'full') return 'В Google Drive закончилось место. Освободите его и попробуйте ещё раз.';
+  if (e instanceof UpdateNeeded) return 'Заметки в Google Drive сохранены более новой версией mael. Обновите приложение, чтобы подключить синхронизацию.';
   if (e instanceof CloudError) return 'Не удалось связаться с Google Drive. Попробуйте ещё раз.';
   // Not the cloud: this device's own storage did not answer.
   return 'Не удалось прочитать или сохранить данные на этом устройстве. Попробуйте ещё раз.';
 }
 
 const useStyles = themed(({ color, text }) => StyleSheet.create({
-  card: { gap: 10, padding: 14, borderRadius: 8, borderWidth: 1, borderColor: color.outline, backgroundColor: color.canvas },
-  strong: { fontFamily: font.medium, fontSize: 14, color: color.text },
+  card: { gap: 12, padding: 14, borderRadius: 8, borderWidth: 1, borderColor: color.outline, backgroundColor: color.canvas },
+  strong: { fontFamily: font.medium, fontSize: 14, lineHeight: 20, color: color.text },
+  body: { ...text.body, lineHeight: 20 },
   note: { ...text.small, lineHeight: 18 },
+  group: { gap: 2 },
+  account: { ...text.label, lineHeight: 20 },
   status: { gap: 4 },
+  state: { fontFamily: font.medium, fontSize: 15, lineHeight: 21, color: color.text },
+  detail: { fontFamily: font.regular, fontSize: 13, lineHeight: 19, color: color.textSoft },
   problem: { gap: 8 },
   self: { alignSelf: 'flex-start' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  revoke: { gap: 2 },
-  link: { ...text.small, color: color.brand, alignSelf: 'flex-start' },
-  linkHover: { textDecorationLine: 'underline' },
+  big: { minHeight: 44 },
+  fill: { flexGrow: 1 },
+  revoke: { gap: 2, paddingTop: 12, borderTopWidth: 1, borderTopColor: color.hairline },
+  linkRow: { minHeight: 44, justifyContent: 'center' },
+  link: { ...text.small, color: color.brand, textDecorationLine: 'underline' },
+  linkHover: { color: color.text },
 }));

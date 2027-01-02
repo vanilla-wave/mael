@@ -47,23 +47,42 @@ test('next steps: signing in again, and the page that cannot be sent by its titl
   assert.doesNotMatch(gone.detail, /Откройте/);
   const file = syncWords(status('damaged', { file: 'p.device.1.json' }), title);
   assert.equal(file.step, 'archive');
-  assert.match(file.detail, /в безопасности, остальное синхронизируется/);
-  assert.match(file.detail, /попробует прочитать файл снова/);
+  assert.match(file.detail, /Остальное синхронизируется, заметки на этом устройстве в безопасности/);
+  assert.match(file.detail, /попробует снова/);
   assert.doesNotMatch(file.detail, /подключите снова/);
 });
 
-test('working and offline say that changes are unsent, never how many pages: unsent counts packets too', () => {
-  assert.match(syncWords(status('working', { unsent: 1 }), title).detail, /Есть неотправленные изменения\./);
-  assert.doesNotMatch(syncWords(status('working', { unsent: 3 }), title).detail, /\d/);
-  assert.match(syncWords(status('offline', { unsent: 5 }), title).detail, /Есть неотправленные изменения\./);
-  assert.equal(syncWords(status('working'), title).detail, '');
+test('working says that changes are unsent, never how many pages: unsent counts packets too', () => {
+  const after = { synced: 1 };
+  assert.match(syncWords(status('working', { ...after, unsent: 1 }), title).detail, /Ещё не все изменения отправлены в Google Drive\./);
+  assert.doesNotMatch(syncWords(status('working', { ...after, unsent: 3 }), title).detail, /\d/);
+  assert.doesNotMatch(syncWords(status('offline', { ...after, unsent: 5 }), title).detail, /\d/);
+  assert.equal(syncWords(status('working', after), title).detail, '');
 });
 
-test('the last full exchange in local time', () => {
+test('the first exchange has words of its own: it may take long, and nothing needs to wait for it', () => {
+  const first = syncWords(status('working', { unsent: 40 }), title);
+  assert.equal(first.title, 'Первая синхронизация…');
+  assert.match(first.detail, /может занять время/);
+  assert.match(first.detail, /отправленные заметки останутся в Google Drive/);
+  // A closed tab forgets the sign-in; the apps go on when opened again.
+  assert.match(first.detail, /когда вы снова откроете mael/);
+  assert.match(syncWords(status('working', { unsent: 40 }), title, 'browser').detail, /Если закрыть вкладку[^.]*\. Остальные отправятся, когда вы снова войдёте в Google\./);
+  assert.doesNotMatch(first.detail, /\d/);
+  assert.equal(syncWords(status('working', { synced: 1, unsent: 40 }), title).title, 'Идёт синхронизация…');
+});
+
+test('syncing now is offered only where it can help; another account leads to disconnecting', () => {
+  for (const state of ['signin', 'account', 'update', 'off'] as const) assert.equal(syncWords(status(state), title).retry, false, state);
+  for (const state of ['synced', 'working', 'offline', 'full', 'damaged'] as const) assert.equal(syncWords(status(state, { file: 'x' }), title).retry, true, state);
+  assert.equal(syncWords(status('account'), title).step, 'disconnect');
+});
+
+test('the last full exchange in local time; nothing before the first', () => {
   const now = new Date(2027, 0, 15, 18, 30).getTime();
-  assert.equal(lastSynced(null, now), 'Полного обмена ещё не было');
-  assert.equal(lastSynced(new Date(2027, 0, 15, 9, 5).getTime(), now), 'Последний полный обмен: сегодня в 9:05');
-  assert.equal(lastSynced(new Date(2027, 0, 14, 23, 59).getTime(), now), 'Последний полный обмен: вчера в 23:59');
-  assert.equal(lastSynced(new Date(2027, 0, 3, 12, 0).getTime(), now), 'Последний полный обмен: 3 января в 12:00');
-  assert.equal(lastSynced(new Date(2026, 11, 31, 12, 0).getTime(), now), 'Последний полный обмен: 31 декабря 2026 в 12:00');
+  assert.equal(lastSynced(null, now), '');
+  assert.equal(lastSynced(new Date(2027, 0, 15, 9, 5).getTime(), now), 'Последняя синхронизация — сегодня в\u00a09:05');
+  assert.equal(lastSynced(new Date(2027, 0, 14, 23, 59).getTime(), now), 'Последняя синхронизация — вчера в\u00a023:59');
+  assert.equal(lastSynced(new Date(2027, 0, 3, 12, 0).getTime(), now), 'Последняя синхронизация — 3 января в\u00a012:00');
+  assert.equal(lastSynced(new Date(2026, 11, 31, 12, 0).getTime(), now), 'Последняя синхронизация — 31 декабря 2026 в\u00a012:00');
 });

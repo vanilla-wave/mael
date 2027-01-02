@@ -210,7 +210,7 @@ const until = (page, state) => holds(`the status is ${state}`, () => page.evalua
   const status = window[handle].view().status;
   return status.state === state && (state !== 'synced' || status.unsent === 0);
 }, [HANDLE, state]), 15000);
-const counted = (text, where) => Number(new RegExp(where + ' (\\d+) страниц').exec(text)?.[1] ?? 0);
+const counted = (text, where) => Number(new RegExp(where + ' — (\\d+) страниц').exec(text)?.[1] ?? 0);
 
 /** Edits a page title through the screen, settings closed. */
 async function rename(page, from, to) {
@@ -230,19 +230,20 @@ test('connect from the settings with a count, an edit reaches the second profile
   await openSettings(a.page);
   assert.deepEqual(a.outside.filter((url) => !url.includes('/gsi/client')), [], 'nothing but the sign-in script asked before connecting');
   const before = await settings(a.page).innerText();
-  assert.match(before, /в вашем Google Drive, в папке «mael»/);
-  assert.match(before, /не защищены сквозным шифрованием: технически Google может их прочитать/);
+  assert.match(before, /в папке «mael» на вашем Google Drive/);
+  assert.match(before, /Технически Google может их прочитать\./);
   await a.page.keyboard.press('Escape');
 
   const first = await connect(a.page, '01');
   assert.match(first, /alice@example\.com/);
-  assert.match(first, /в Google Drive страниц пока нет/);
+  assert.match(first, /В Google Drive пока нет страниц/);
+  assert.match(first, /появятся в Google Drive и останутся здесь/);
   assert.doesNotMatch(first, /объединятся/, 'nothing to merge in an empty cloud');
   const here = counted(first, 'На этом устройстве');
   assert.ok(here > 0);
   // Right after the first exchange the section may still say "Идёт синхронизация…" for a moment.
   await holds('the section names the account and the full exchange', async () =>
-    /Google Drive · alice@example\.com[\s\S]*Последний полный обмен: сегодня в/.test(await settings(a.page).innerText()));
+    /Google Drive · alice@example\.com[\s\S]*Последняя синхронизация — сегодня в/.test(await settings(a.page).innerText()));
   await shot(a.page, '02-connected-synced');
   await a.page.keyboard.press('Escape');
   // Connected, the example's "only in this browser" is no longer true: it goes.
@@ -258,8 +259,8 @@ test('connect from the settings with a count, an edit reaches the second profile
 
   const b = await profile(t);
   const second = await connect(b.page, '03');
-  assert.equal(counted(second, 'в Google Drive'), here);
-  assert.match(second, /Страницы объединятся: если страница здесь и в облаке различается, может появиться её копия/);
+  assert.equal(counted(second, 'В Google Drive'), here);
+  assert.match(second, /объединятся\. Если версии страницы различаются, может появиться её копия/);
   await b.page.keyboard.press('Escape');
   await b.page.getByRole('link', { name: 'Путешествия и маршруты', exact: true }).first().waitFor();
 
@@ -288,7 +289,7 @@ test('connect from the settings with a count, an edit reaches the second profile
   await shot(b.page, '05-signin-settings');
   drive.user = { ...BOB };
   await allow(await signInWindow(b.page, 'Войти снова'));
-  await settings(b.page).getByText('Это другой аккаунт. Войдите в alice@example.com: к нему подключено пространство.').waitFor();
+  await settings(b.page).getByText('Выбран другой аккаунт. Чтобы синхронизация продолжилась, войдите в аккаунт alice@example.com.').waitFor();
   await shot(b.page, '06-wrong-account');
   assert.doesNotMatch(await b.page.content(), /bob@example\.com|0456bob/, 'the refused account shows nowhere');
   drive.user = { ...ALICE };
@@ -439,7 +440,7 @@ test('every status has its words and its next step, and the sign shows only when
   net.hold = new Promise((resolve) => (release = resolve));
   await rename(page, 'Без сети', 'В пути');
   await until(page, 'working');
-  await section('working', 'Есть неотправленные изменения.', '09-working-unsent');
+  await section('working', 'Ещё не все изменения отправлены в Google Drive.', '09-working-unsent');
   assert.equal(await sign.count(), 0);
   net.hold = null;
   release();
@@ -472,7 +473,7 @@ test('every status has its words and its next step, and the sign shows only when
   assert.equal(await sign.count(), 1);
   // The way to the archive, from the settings.
   await openSettings(page);
-  await button(page, 'Открыть архив').click();
+  await button(page, 'Сохранить архив…').click();
   await page.getByRole('dialog', { name: /Архив/ }).waitFor();
   await page.keyboard.press('Escape');
 
@@ -481,7 +482,7 @@ test('every status has its words and its next step, and the sign shows only when
   await openSettings(page);
   await button(page, 'Синхронизировать сейчас').click();
   await page.keyboard.press('Escape');
-  await section('update', 'Обновите mael', '13-update');
+  await section('update', 'Нужно обновить mael', '13-update');
   assert.equal(await sign.count(), 1);
   assert.doesNotMatch(await page.content(), new RegExp(drive.token), 'no token in the page');
 });
@@ -533,7 +534,7 @@ test('edits unsent for long show a quiet sign', async (t) => {
   net.down = true;
   await rename(page, 'Путешествия', 'Давно не отправлено');
   await page.waitForFunction((handle) => window[handle].view().status.unsent > 0, HANDLE);
-  const sign = page.getByRole('button', { name: 'Изменения давно не отправлены. Настройки синхронизации' });
+  const sign = page.getByRole('button', { name: 'Изменения давно не отправлены в Google Drive. Настройки синхронизации' });
   await page.clock.fastForward('04:00');
   assert.equal(await sign.count(), 0, 'not before five minutes');
   await page.clock.fastForward('01:30');
@@ -543,7 +544,7 @@ test('edits unsent for long show a quiet sign', async (t) => {
   await page.getByRole('link', { name: /^Пространство «/ }).click();
   await sign.waitFor();
   await sign.click();
-  await settings(page).getByText('Есть неотправленные изменения', { exact: false }).waitFor();
+  await settings(page).getByText('Нет связи с Google Drive', { exact: true }).waitFor();
 });
 
 test('a disconnect that fails after the settings closed says so in a toast; one about a connection that is gone says nothing', async (t) => {
@@ -565,7 +566,7 @@ test('a disconnect that fails after the settings closed says so in a toast; one 
   await page.keyboard.press('Escape');
   await settings(page).waitFor({ state: 'detached' });
   await page.evaluate(() => window.failDisconnect());
-  await page.getByText('Не удалось отключить синхронизацию. Попробуйте ещё раз.').waitFor();
+  await page.getByText('Не удалось отключить синхронизацию — она по-прежнему включена. Попробуйте ещё раз.').waitFor();
   // Still connected: "Отключить" is the way to try again; the failure does not wait in the section.
   await openSettings(page);
   assert.equal(await settings(page).getByRole('alert').count(), 0);
@@ -649,7 +650,7 @@ test('signing in again can be cancelled in the settings; the revoke link opens f
   await until(page, 'synced');
 
   await context.route('https://myaccount.google.com/**', (route) => route.fulfill({ contentType: 'text/html', body: '<title>Permissions</title>' }));
-  await settings(page).getByRole('link', { name: 'Отозвать доступ в аккаунте Google' }).focus();
+  await settings(page).getByRole('link', { name: 'Отозвать доступ mael к Google Drive' }).focus();
   const opened = page.waitForEvent('popup');
   await page.keyboard.press('Enter');
   assert.match((await opened).url(), /^https:\/\/myaccount\.google\.com\/permissions/);
@@ -842,7 +843,7 @@ test('a held Enter on "Отмена" closes the confirmation for good; a card ch
   await page.waitForFunction((handle) => window[handle].view().status.state === 'off', HANDLE, { timeout: 15000 });
   await asked.getByRole('button', { name: 'Отмена' }).click();
   await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'heading');
-  assert.match(await page.evaluate(() => document.activeElement?.textContent ?? ''), /^Заметки будут одинаковыми/);
+  assert.match(await page.evaluate(() => document.activeElement?.textContent ?? ''), /^Синхронизируйте заметки/);
 });
 
 test('a cloud of a newer version before connecting asks to update mael, with no retry', async (t) => {
@@ -852,8 +853,12 @@ test('a cloud of a newer version before connecting asks to update mael, with no 
   const { page } = await profile(t);
   await openSettings(page);
   await allow(await signInWindow(page, 'Подключить Google Drive'));
-  await settings(page).getByRole('alert').getByText('Обновите mael', { exact: false }).waitFor({ timeout: 15000 });
+  await settings(page).getByRole('alert').getByText('Обновите приложение', { exact: false }).waitFor({ timeout: 15000 });
   assert.equal(await button(page, 'Попробовать снова').count(), 0);
+  // Pressing again cannot help before mael is updated: "Подключить Google Drive" no longer leads, "Готово" does.
+  const tone = (name) => button(page, name).evaluate((el) => getComputedStyle(el).backgroundColor);
+  assert.notEqual(await tone('Подключить Google Drive'), await tone('Готово'));
+  assert.equal(await tone('Готово'), 'rgb(55, 106, 198)');
   assert.equal((await view(page)).status.state, 'off');
 });
 
@@ -881,12 +886,10 @@ test('a count that could not read every cloud file says so, and connecting still
   await allow(await signInWindow(a.page, 'Подключить Google Drive'));
   await button(a.page, 'Подключить').waitFor({ timeout: 15000 });
   const none = await settings(a.page).innerText();
-  assert.match(none, /а сколько их в Google Drive, сейчас посчитать не удалось/);
-  assert.doesNotMatch(none, /страниц пока нет/, 'an incomplete count never reads as an empty cloud');
-  assert.match(none, /Сейчас не удалось точно посчитать страницы в Google Drive\. Подключить можно и так\./);
-  assert.match(none, /если страница здесь и в облаке различается, может появиться её копия/);
+  assert.match(none, /Не удалось точно посчитать страницы в Google Drive\. Подключить синхронизацию всё равно можно\./);
+  assert.doesNotMatch(none, /пока нет страниц/, 'an incomplete count never reads as an empty cloud');
+  assert.match(none, /Если версии страницы различаются, может появиться её копия/);
   await shot(a.page, '17-offer-uncounted');
-  const here = counted(none, 'На этом устройстве');
   await button(a.page, 'Подключить').click();
   await settings(a.page).getByText('Google Drive · alice@example.com').waitFor({ timeout: 15000 });
   await a.page.waitForFunction((handle) => window[handle].view().status.state !== 'working', HANDLE, { timeout: 15000 });
@@ -896,9 +899,9 @@ test('a count that could not read every cloud file says so, and connecting still
   await allow(await signInWindow(b.page, 'Подключить Google Drive'));
   await button(b.page, 'Подключить').waitFor({ timeout: 15000 });
   const some = await settings(b.page).innerText();
-  assert.equal(Number(/в Google Drive по прочитанным файлам (\d+) страниц/.exec(some)?.[1]), here, some);
-  assert.doesNotMatch(some, /в Google Drive \d+ страниц/, 'never shown as the whole count');
-  assert.match(some, /не удалось точно посчитать страницы/);
+  // Some pages were read, but an incomplete count is neither the whole nor a lower bound: no number.
+  assert.match(some, /Не удалось точно посчитать страницы в Google Drive/);
+  assert.doesNotMatch(some, /В Google Drive — \d/, 'never shown as a count');
   assert.doesNotMatch(some, /не меньше/, 'an incomplete count is no lower bound');
   await shot(b.page, '18-offer-as-read');
   await button(b.page, 'Отмена').click();
