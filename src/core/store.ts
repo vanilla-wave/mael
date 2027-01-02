@@ -861,7 +861,7 @@ class LocalStore implements Store {
     this.commit(notes, ids, { selectedId });
   };
 
-  restore = (id: string): void => {
+  restore = (id: string, undo = false): void => {
     const notes0 = this.snap.notes;
     if (typeof id !== 'string' || !hasOwn(notes0, id) || notes0[id].deletedAt === null) return;
     const note = notes0[id];
@@ -869,8 +869,9 @@ class LocalStore implements Store {
     const ids = deletionGroup(this.snap, id);
     for (const x of ids) notes[x] = { ...notes[x], deletedAt: null };
     const p = parentOf(this.snap, id);
-    if (note.parentId !== null && (p === null || notes0[p].deletedAt !== null)) {
-      // The parent is gone or still in the trash: bring the note back at the root.
+    if (!undo && note.parentId !== null && hasOwn(notes0, note.parentId) && (p === null || notes0[p].deletedAt !== null)) {
+      // The parent is still in the trash: bring the note back at the root. One that is not here may still
+      // arrive: the note keeps it and is shown at the root meanwhile. Undo keeps the parent in the trash too.
       notes[id] = { ...notes[id], parentId: null, order: this.endOrder(null) };
     }
     this.commit(notes, ids);
