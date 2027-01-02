@@ -253,6 +253,21 @@ test('a page saved as no valid page after the first attempt wrote its cut stays 
   assert.deepEqual(JSON.parse(here.y.backend.data.records.get('state')!).rejected, ['c1'], 'reported');
 });
 
+test('a page removed between two attempts with its mark cleared by a sync commit elsewhere is stored again, as main does', async () => {
+  // Another tab connects, which clears the pending deletion of a, and disconnects: a gap in the log. The page the
+  // first attempt packed is still in the replica and in the packet that goes up.
+  const here = await sameAsMain({
+    cloud: [note('x', 'Из облака')],
+    here: [note('a', 'Своя'), note('y', 'Другая')],
+    saves: [async (b) => {
+      await save(b, [], ['a']);
+      const r = await b.readSync([], {});
+      await b.commitSync({ revision: r.revision, syncRevision: r.syncRevision, nextRevision: 'elsewhere' + revisions, clear: ['a'] });
+    }],
+  });
+  assert.equal(stored(here.y.backend, 'a')?.title, 'Своя');
+});
+
 /** A small seeded random generator. */
 function random(seed: number) {
   let s = seed >>> 0;

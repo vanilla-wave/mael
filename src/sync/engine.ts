@@ -1147,9 +1147,9 @@ export class SyncEngine {
       // memory; then one commit, as one packet did. Own pages meet the cloud's as concurrent versions. A save
       // meanwhile makes the commit stale: the cloud's part is undone, the pages changed since are packaged
       // again (one more packet on top of the others), and it is received again. Only the work of a repeated
-      // attempt is smaller, never its result: it reads the notes written since the read before (a gap in the
-      // log: every note), and works out again what it writes only for the pages that the packet on top or the
-      // cloud's part touched, now or at the attempt before.
+      // attempt is smaller, never its result: it reads the notes written since the read before, and works out
+      // again what it writes only for the pages that the packet on top or the cloud's part touched, now or at the
+      // attempt before. A gap in the log reads every note and works out every page, as the first attempt does.
       const replica = Replica.create(device);
       const made: Array<{ packet: Packet; bytes: string }> = [];
       /** Each page as it was packaged: a raw note, or undefined for a deletion. */
@@ -1181,7 +1181,11 @@ export class SyncEngine {
             if (notes.has(id)) raws.set(id, notes.get(id));
             else raws.delete(id);
           }
-        } else [raws, pending] = [new Map(read.notes), new Set(read.pending)];
+        } else {
+          [raws, pending] = [new Map(read.notes), new Set(read.pending)];
+          // A note may have gone meanwhile with its mark (a sync commit elsewhere): every page is worked out again.
+          out.clear();
+        }
         // Ids are data: no prototype to meet one.
         const changes: Record<string, unknown> = Object.create(null);
         // An example page that shows its shipped text, now or from an earlier version, reads as untouched
