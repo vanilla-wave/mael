@@ -6011,7 +6011,6 @@ const listings = (c: Cloud) => c.calls.filter((q) => q.op === 'changes' && q.nam
 /** Recovery snapshots written and read. */
 const recoveryCalls = (c: Cloud, op: 'create' | 'read') => c.calls.filter((q) => q.op === op && q.name?.startsWith('r.')).length;
 
-/** Devices that exchanged everything and then followed the feed a day: a listing of theirs can answer. */
 /** `ms` pass with an exchange every four hours at most, as the engine's own time (State.followed) counts. */
 async function follow(ds: Device[], ms: number) {
   for (let left = ms; left > 0; left -= 4 * 3600_000) {
