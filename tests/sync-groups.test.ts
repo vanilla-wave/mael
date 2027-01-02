@@ -559,14 +559,15 @@ test('a group goes in the batches where its one packet would, as one: the same c
     await r.engine.connect();
     const z = Replica.create('Z');
     const b = Replica.create('B');
-    const { packets } = complete(z.committing(Object.fromEntries([...pages('x', 24), note('p', 'Z')].map((n) => [n.id, n])), {}, {}, { bytes, size: () => 1 }));
-    assert.equal(packets.length, bytes === 1 ? 25 : 1);
+    const { packets } = complete(z.committing(Object.fromEntries([...pages('x', 50), note('p', 'Z')].map((n) => [n.id, n])), {}, {}, { bytes, size: () => 1 }));
+    assert.equal(packets.length, bytes === 1 ? 51 : 1);
     for (const p of packets) await upload(c, `p.Z.${p.seq}${p.more ? '.more' : ''}.json`, p);
-    // Another device's edits of the same page, more than a batch holds beside the group's parts.
-    for (let i = 1; i <= 26; i++) await upload(c, `p.B.${i}.json`, b.commit({ p: note('p', 'B' + i) }).packet!);
+    // Another device's edits of the same page: the first batch holds Z's commit and 49 of them, whatever the
+    // number of Z's packets, so the copies are those of B49 and of B50.
+    for (let i = 1; i <= 50; i++) await upload(c, `p.B.${i}.json`, b.commit({ p: note('p', 'B' + i) }).packet!);
     await settle(c.provider, [r]);
-    const copies = Object.values(shown(r)).filter((n) => n.conflictOf).map((n) => n.title);
-    assert.deepEqual(copies, ['B26'], `${packets.length} packets`);
+    const copies = Object.values(shown(r)).filter((n) => n.conflictOf).map((n) => n.title).sort();
+    assert.deepEqual(copies, ['B49', 'B50'], `${packets.length} packets`);
   }
 });
 
@@ -668,35 +669,39 @@ test('a copied profile uploads a packet made on its old unsent group after the w
   assert.deepEqual(state(y).waiting, []);
 });
 
-test('a long read of a group keeps what it read as it goes: cut off, a restart reads only the rest', async () => {
-  const c = counted();
-  // A small portion: what was read is stored after about every packet.
-  const y = device(c.provider, [], 1);
-  await y.engine.connect();
-  const f = Replica.create('F');
-  const { packets } = complete(f.committing(Object.fromEntries(pages('x', 10).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
-  const ups: CloudFile[] = [];
-  for (const p of packets) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
-  const read = c.provider.read;
-  // The seventh part never answers: the app goes to the background and is closed there.
-  let asked = false;
-  c.provider.read = (id, signal) => (id === ups[6].id ? ((asked = true), new Promise(() => {})) : read(id, signal));
-  const running = y.engine.sync();
-  await until('the seventh part asked for', () => asked);
-  y.engine.stop();
-  await running;
-  assert.deepEqual(state(y).waiting.map((w: { seq: number }) => w.seq), [1, 2, 3, 4, 5, 6]);
-  assert.deepEqual(waitingRecords(y), [1, 2, 3, 4, 5, 6].map((n) => `in:F.${n}`));
-  assert.deepEqual(shown(y), {});
-  c.provider.read = read;
-  y.engine = y.make();
-  y.engine.start();
-  const again = c.reads.length;
-  await y.engine.sync();
-  assert.deepEqual(c.reads.slice(again).filter((n) => n.startsWith('p.')), ups.slice(6).map((u) => u.name));
-  assert.equal(Object.keys(shown(y)).length, 10);
-  assert.deepEqual(waitingRecords(y), []);
-  assert.equal(y.engine.status().state, 'synced');
+test('a long read of a group keeps what it read as it goes: cut off, the same engine or a restart reads only the rest, even with a part gone meanwhile', async () => {
+  for (const again of ['restart', 'same engine'] as const) {
+    const c = counted();
+    // A small portion: what was read is stored after about every packet.
+    const y = device(c.provider, [], 1);
+    await y.engine.connect();
+    const f = Replica.create('F');
+    const { packets } = complete(f.committing(Object.fromEntries(pages('x', 10).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+    const ups: CloudFile[] = [];
+    for (const p of packets) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
+    const read = c.provider.read;
+    // The seventh part never answers: the app goes to the background and is closed there.
+    let asked = false;
+    c.provider.read = (id, signal) => (id === ups[6].id ? ((asked = true), new Promise(() => {})) : read(id, signal));
+    const running = y.engine.sync();
+    await until('the seventh part asked for', () => asked);
+    y.engine.stop();
+    await running;
+    assert.deepEqual(state(y).waiting.map((w: { seq: number }) => w.seq), [1, 2, 3, 4, 5, 6], again);
+    assert.deepEqual(waitingRecords(y), [1, 2, 3, 4, 5, 6].map((n) => `in:F.${n}`), again);
+    assert.deepEqual(shown(y), {});
+    c.provider.read = read;
+    // A part already kept is deleted from the cloud meanwhile: the kept one is what there is.
+    await c.inner.remove(ups[0].id);
+    if (again === 'restart') y.engine = y.make();
+    y.engine.start();
+    const at = c.reads.length;
+    await y.engine.sync();
+    assert.deepEqual(c.reads.slice(at).filter((n) => n.startsWith('p.')), ups.slice(6).map((u) => u.name), again);
+    assert.equal(Object.keys(shown(y)).length, 10, again);
+    assert.deepEqual(waitingRecords(y), [], again);
+    assert.equal(y.engine.status().state, 'synced', again);
+  }
 });
 
 test('a waiting packet without its record, a record without its entry, or a state with whole packets: read again, never a crash', async () => {
@@ -721,6 +726,12 @@ test('a waiting packet without its record, a record without its entry, or a stat
     if (damage === 'whole') {
       records.set('state', JSON.stringify({ ...s, waiting: [...packets.filter((p) => p.seq > 2), edit] }));
       for (const key of waitingRecords(y)) records.delete(key);
+      // A full listing that lags would not show M's edit: the whole packets are taken over, not read again.
+      const changes = c.provider.changes;
+      c.provider.changes = async (cursor, signal) => {
+        const page = await changes(cursor, signal);
+        return cursor === null ? { ...page, files: page.files.filter((f) => f.name !== 'p.M.1.json') } : page;
+      };
     }
     await upload(c, 'p.F.2.more.json', packets[1]);
     y.engine.stop();
@@ -757,4 +768,24 @@ test('parts that timed out, the end of their group gone, and a later packet of t
   assert.deepEqual(state(y).waiting.map((w: { seq: number }) => w.seq), [4]);
   assert.equal(y.engine.status().state, 'damaged');
   assert.equal(y.engine.status().file, 'p.F.3.json');
+});
+
+test('parts of a group that always time out do not keep the others from being read: a snapshot that covers the group fills it', async () => {
+  const c = counted();
+  const y = device(c.provider, []);
+  await y.engine.connect();
+  const f = Replica.create('F');
+  const { packets } = complete(f.committing(Object.fromEntries(pages('x', 3).map((n) => [n.id, n])), {}, {}, { bytes: 1, size: () => 1 }));
+  const ups: CloudFile[] = [];
+  for (const p of packets) ups.push(await upload(c, `p.F.${p.seq}${p.more ? '.more' : ''}.json`, p));
+  f.receive(packets);
+  await c.inner.create('s.3.F.json', new TextEncoder().encode(encodeSnapshot(f.snapshot())));
+  const read = c.provider.read;
+  c.provider.read = (id, signal) => (id === ups[0].id || id === ups[1].id ? Promise.reject(new CloudError('offline', 'Timed out')) : read(id, signal));
+  for (let i = 0; i < 6; i++) {
+    clock.now += 5 * 3600_000;
+    await y.engine.sync().catch(() => {});
+  }
+  assert.deepEqual(Object.keys(shown(y)).sort(), ['x00', 'x01', 'x02']);
+  assert.equal(y.engine.status().state, 'synced');
 });

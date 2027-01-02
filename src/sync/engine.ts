@@ -566,6 +566,8 @@ export class SyncEngine {
   private gen = '';
   /** A waiting packet without its record, or the other way round: list everything, so that it is read again. */
   private relist = false;
+  /** keep() stored packets the replica does not hold: until an exchange stores, the next one rebuilds. */
+  private kept = false;
   /** Outbox keys whose upload was confirmed, maybe still stored. */
   private sent = new Set<string>();
   private failures = 0;
@@ -1268,7 +1270,7 @@ export class SyncEngine {
       this.observe(read);
       let state = this.check(read);
       // Storage moved under another engine: the pull starts from what storage holds, or it skips packets.
-      if (!this.replica || this.gen !== state.gen) state = await this.rebuild(signal);
+      if (!this.replica || this.gen !== state.gen || this.kept) state = await this.rebuild(signal);
       const pulled = await this.pull(state, this.replica!, signal);
       met = pulled.error;
       const done = await this.store(pulled, signal);
@@ -1352,21 +1354,30 @@ export class SyncEngine {
    */
   private async rebuild(signal: AbortSignal): Promise<State> {
     this.replica = null;
+    this.kept = false;
     const read = await this.load(signal, [], PAGES);
     this.alive(signal);
     const state = this.check(read);
     // Each record is read from JSON in its own step, and taken over as it is.
     const pages = read.records.filter(([key]) => key.startsWith(PAGE));
     const snapshot = { format: FORMAT, kind: 'snapshot', clock: state.clock, pages } as unknown as SyncSnapshot;
-    // The waiting packets from their records. One without its record, or a record no entry names (a damaged
-    // store, or a state kept before the records): what it held is read again, from a full listing.
+    // The waiting packets from their records; a state kept before the records holds them whole, and they are
+    // taken over from there (the next commit stores their records). One without its record, or a record no
+    // entry names (a damaged store): what it held is read again, from a full listing.
     const bodies = new Map(read.records.filter(([key]) => key.startsWith(IN)));
+    let whole: Map<string, unknown> | null = null;
+    const raw = read.records.find(([key]) => key === STATE)![1];
     const waiting = await this.slices((function* () {
       const out: Packet[] = [];
       for (const w of state.waiting) {
         yield;
-        const bytes = bodies.get(inKey(w));
+        let bytes = bodies.get(inKey(w));
         bodies.delete(inKey(w));
+        if (bytes === undefined) {
+          whole ??= new Map((JSON.parse(raw).waiting as Array<Record<string, unknown>>).filter((p) => 'pages' in p).map((p) => [inKey(p as Packet), p]));
+          const p = whole.get(inKey(w));
+          if (p) bytes = JSON.stringify(p);
+        }
         const parsed = bytes === undefined ? null : parsePacket(bytes);
         if (parsed?.ok && parsed.value.device === w.device && parsed.value.seq === w.seq && !!parsed.value.more === !!w.more) out.push(parsed.value);
       }
@@ -1502,7 +1513,8 @@ export class SyncEngine {
       const seq = (name: string) => Number(PACKET.exec(name)![2]);
       const left = names.filter((name) => seq(name) > (known[device] ?? 0) || void delete files[name]);
       if (!left.length || groups() >= limit) continue;
-      for (const name of left) {
+      // As files go: what did not time out first, then what did, the longest ago first.
+      for (const name of [...left].sort((x, y) => (files[x].late ?? -Infinity) - (files[y].late ?? -Infinity))) {
         if (files[name].failed || got.packets.has(device + '.' + seq(name))) continue;
         if (fail.stop || fail.down) return;
         const one = await this.readOne(name, files[name], signal, fail);
@@ -1812,6 +1824,7 @@ export class SyncEngine {
         const outbox = [...stored.filter((key) => !arrived.includes(key)), ...made.keys()];
         if (quiet) {
           kept = true;
+          this.kept = false;
           return { state, outbox, made };
         }
         this.alive(signal);
@@ -1832,6 +1845,8 @@ export class SyncEngine {
         // Stopped while the commit ran: nothing more; the next exchange rebuilds from storage.
         this.alive(signal);
         this.gen = gen;
+        // What keep() stored came in with the pulled packets.
+        this.kept = false;
         for (const key of arrived) this.sent.delete(key);
         return { state: next, outbox, made };
       } finally {
@@ -1926,6 +1941,7 @@ export class SyncEngine {
     }
     this.alive(signal);
     this.gen = gen;
+    this.kept = true;
   }
 
   /**
