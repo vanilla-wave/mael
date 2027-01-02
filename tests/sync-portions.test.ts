@@ -1,8 +1,7 @@
 // Joining packages the pages here into several packets of about `portion` bytes, made in memory with a pause
-// after each; then one storage commit, as one packet was. Pages the replica holds go together in the last packet.
-// A reader may see a part of them for a while; every page ends where it was put. Whatever the number of packets, own pages meet the cloud's as
-// concurrent versions, and the notes, copies and ids are those of one packet. Other commits (an import) go in
-// packets of about `portion` bytes too.
+// after each, parents before their children; then one storage commit, as one packet was. Pages the replica
+// holds go together in the first packet. Whatever the number of packets, own pages meet the cloud's as
+// concurrent versions, and the notes, copies and ids are those of one packet. Other commits are one packet.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { memoryBackend, openStoreWith, type Note, type SyncCommit } from '../src/core';
@@ -199,31 +198,26 @@ test('a disconnect after a first upload that was cut leaves nothing', async () =
   assert.equal(y.engine.status().state, 'off');
 });
 
-test('an edit typed while the packets are made travels and makes no copy; a page the cloud holds is packed once, as it ends', async () => {
+test('an edit typed while the packets are made travels, makes no copy, and only the pages changed are packed again', async () => {
   const provider = memoryProvider();
   const x = device(provider, xNotes);
   await x.engine.connect();
   await settle(provider, [x]);
   let pauses = 0;
   const y = device(provider, yNotes, 1, undefined, async () => {
-    // After a packet or two: edits of pages packed already, or not yet; s1 is in the cloud too, c1 and yz only here.
-    if (++pauses === 2) await write(y, [note('c1', 'Петля 1 правка', 'c2'), note('yz', 'Корень Y правка'), note('s1', 'Общая Y правка')]);
+    // After a packet or two: an edit of a page packed already, and one of a page not packed yet.
+    if (++pauses === 2) await write(y, [note('c1', 'Петля 1 правка', 'c2'), note('yz', 'Корень Y правка')]);
   });
   await withIds('bbbb', () => y.engine.connect());
   await settle(provider, [x, y]);
   const titles = Object.values(shown(x)).map((n) => n.title);
-  for (const t of ['Петля 1 правка', 'Корень Y правка', 'Общая Y правка', 'Общая X']) assert.ok(titles.includes(t), t);
-  for (const t of ['Корень Y', 'Петля 1', 'Общая Y']) assert.ok(!titles.includes(t), 'no copy of the text replaced: ' + t);
+  assert.ok(titles.includes('Петля 1 правка') && titles.includes('Корень Y правка'));
+  assert.ok(!titles.includes('Корень Y') && !titles.includes('Петля 1'), 'no copy of the text replaced');
   assert.deepEqual(shown(x), shown(y));
-  // A packet per page (a portion is one byte here). A page the cloud holds is packed once, as it ends; one only here
-  // may be packed again on top of its earlier version, which nothing else meets.
+  // A packet per page (a portion is one byte here), then packets of the two pages changed meanwhile alone.
   const mine = (await packets(provider)).filter((p) => p.device.startsWith('bbbb') && p.pages.some((c) => !('root' in c) || !c.note.conflictOf));
-  const sent = (id: string) => mine.sort((a, b) => a.seq - b.seq).flatMap((p) => p.pages).filter((c) => c.id === id && 'note' in c).map((c) => (c as { note: Note }).note.title);
-  assert.deepEqual(sent('s1'), ['Общая Y правка']);
-  assert.equal(sent('c1').at(-1), 'Петля 1 правка');
-  assert.equal(sent('yz').at(-1), 'Корень Y правка');
   const ids = mine.flatMap((p) => [...new Set(p.pages.map((c) => c.id))]);
-  assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i && !['c1', 'yz'].includes(id)), [], 'packed again: ' + ids.join());
+  assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i).sort(), ['c1', 'yz'], 'packed again: ' + ids.join());
 });
 
 test('a notebook joined again after a disconnect sends every page, not only those marked', async () => {
@@ -517,7 +511,6 @@ test('a save at every pause while the packets are made: the join ends, nothing l
   assert.deepEqual(shown(z), shown(y));
 });
 
-
 /**
  * After every prefix of `own`, read in order by a reader that holds `before`: pages whose parent is in the
  * notebook `parents` but not there yet. A loop of parents has no order: its pages are left out.
@@ -546,7 +539,7 @@ function orphans(before: readonly Packet[], own: readonly Packet[], parents: Map
   return found;
 }
 
-test('a first connection packs parents before their children: every prefix is a closed tree', async () => {
+test('every prefix of a large first connection is a closed tree: no page comes before its parent', async () => {
   for (let seed = 1; seed <= 30; seed++) {
     const r = numbers(seed);
     const ids = Array.from({ length: 25 }, (_, i) => 'q' + String(i).padStart(2, '0'));
@@ -563,153 +556,7 @@ test('a first connection packs parents before their children: every prefix is a 
   }
 });
 
-
-test('an import into a connected notebook goes in packets of about a portion, parents first', async () => {
-  for (let seed = 1; seed <= 10; seed++) {
-    const r = numbers(seed);
-    const provider = memoryProvider();
-    const portion = 1 + Math.floor(r.next() * 600);
-    const x = device(provider, [note('a', 'A')], portion);
-    await x.engine.connect();
-    await settle(provider, [x]);
-    const before = await packets(provider);
-    const ids = Array.from({ length: 25 }, (_, i) => 'q' + String(i).padStart(2, '0'));
-    const tree = ids.map((id) => note(id, id, r.next() < 0.75 ? r.pick([...ids, 'a', 'gone']) : null, 'т'.repeat(Math.floor(r.next() * 300))));
-    for (const n of tree) if (n.parentId === n.id) n.parentId = null;
-    // One write, as an import makes: nothing touched lately, everything in portions.
-    await write(x, tree);
-    await settle(provider, [x]);
-    const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
-    assert.ok(after.length > 1, `seed ${seed}: in packets: ${after.length}`);
-    // A packet of more than one page holds about a portion at most: the pages' stored size.
-    const sizeOf = new Map(tree.map((n) => [n.id, new TextEncoder().encode(JSON.stringify(n)).length]));
-    for (const p of after) if (p.pages.length > 1) assert.ok(p.pages.reduce((sum, c) => sum + (sizeOf.get(c.id) ?? 0), 0) <= portion, `seed ${seed}: packet ${p.seq} over ${portion}`);
-    assert.deepEqual(new Set(after.flatMap((p) => p.pages.map((c) => c.id))), new Set(ids), `seed ${seed}: every page sent`);
-    // Parents before their children: after every prefix, no page of the import without its parent.
-    const parents = new Map<string, string | null>([['a', null], ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
-    assert.deepEqual(orphans(before, after, parents), [], `seed ${seed}: parents first`);
-  }
-});
-
-test('a letter typed at every attempt, joining or storing, also with a listed file that cannot be read: everything is sent, and every page stays where it was put', async () => {
-  for (let seed = 1; seed <= 24; seed++) {
-    const r = numbers(seed);
-    const mode = seed % 2 ? 'join' : 'store';
-    const open = seed % 4 < 2;
-    const provider = memoryProvider();
-    // A file no device can read: every page might be held by someone, so none goes on top of its earlier version.
-    if (open) await provider.create('p.unreadable0000.1.json', new TextEncoder().encode('{'));
-    const ids = Array.from({ length: 25 }, (_, i) => 'q' + String(i).padStart(2, '0'));
-    const tree = ids.map((id) => note(id, id, r.next() < 0.8 ? r.pick([...ids, 'a', 'gone']) : null, 'т'.repeat(Math.floor(r.next() * 300))));
-    for (const n of tree) if (n.parentId === n.id) n.parentId = null;
-    const typed = r.pick(ids);
-    let letters = 0;
-    let on = true;
-    const type = async () => {
-      if (!on || letters >= 3) return;
-      const n = tree.find((t) => t.id === typed)!;
-      await write(x, [{ ...n, blocks: [{ ...n.blocks[0], text: n.blocks[0].text + 'а'.repeat(++letters) }] }]);
-    };
-    const x = device(provider, mode === 'join' ? tree : [note('a', 'A')], 1 + Math.floor(r.next() * 900));
-    if (mode === 'store') {
-      await x.engine.connect();
-      await x.engine.sync();
-      // One write, as an import makes.
-      await write(x, tree);
-    }
-    const before = await packets(provider);
-    if (r.next() < 0.5) await type();
-    // A letter after every read that returns notes.
-    const read = x.backend.readSync.bind(x.backend);
-    x.backend.readSync = async (...args) => {
-      const got = await read(...args);
-      if (got.notes.length) await type();
-      return got;
-    };
-    await (mode === 'join' ? x.engine.connect() : x.engine.sync());
-    on = false;
-    for (let i = 0; i < 3; i++) await x.engine.sync();
-    const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
-    assert.ok(letters >= 1, `seed ${seed}: typed`);
-    const parents = new Map<string, string | null>([...(mode === 'store' ? [['a', null] as [string, null]] : []), ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
-    // A loop of parents as written has no place to keep: its pages are left out.
-    const looped = (id: string) => {
-      const seen = new Set<string>();
-      for (let cur: string | null | undefined = id; cur != null && parents.has(cur); cur = parents.get(cur)) {
-        if (seen.has(cur)) return true;
-        seen.add(cur);
-      }
-      return false;
-    };
-    for (const [id, parent] of parents) if (shown(x)[id] && !looped(id)) assert.equal(shown(x)[id].parentId, parent, `seed ${seed}: ${mode}${open ? ', a file unread' : ''}: ${id}`);
-    assert.deepEqual(x.backend.data.pending.size, 0, `seed ${seed}: everything stored`);
-    // The page typed in holds its text with every letter typed, here and in what went up.
-    const typedText = tree.find((t) => t.id === typed)!.blocks[0].text + 'а'.repeat(letters);
-    assert.equal(shown(x)[typed].blocks[0].text, typedText, `seed ${seed}: the letters here`);
-    // Sent: the last version of every page in the packets that went up is the page as it is here, the letters too.
-    const sent = new Map<string, Note>();
-    for (const p of [...after].sort((a, b) => a.seq - b.seq)) for (const c of p.pages) if ('note' in c) sent.set(c.id, c.note);
-    for (const n of tree) {
-      const here = shown(x)[n.id];
-      assert.ok(sent.has(n.id), `seed ${seed}: ${n.id} sent`);
-      assert.equal(sent.get(n.id)!.blocks[0].text, n.id === typed ? typedText : here.blocks[0].text, `seed ${seed}: ${n.id} as it is here`);
-      if (!looped(n.id)) assert.equal(sent.get(n.id)!.parentId, here.parentId, `seed ${seed}: ${n.id} where it is here`);
-    }
-  }
-});
-
-/**
- * X and Y share page p. Y writes new pages under p in one write, as an import does, and an edit of p: in the
- * same write (`split` false: one packet, as on main), or as a save of its own with small portions (`split`: p
- * goes last, and the new pages under it with it, so it is one packet all the same). An upload of Y's is cut after
- * its first packet; X, which purged or moved p meanwhile, reads that much, then the rest. What X and Y end with,
- * and Y's packets.
- */
-async function sharedLast(split: boolean, how: 'purge' | 'move') {
-  return withIds('dddd', async () => {
-    const provider = memoryProvider();
-    const x = device(provider, [note('p', 'P'), note('q', 'Q')]);
-    await withIds('aaaa', () => x.engine.connect());
-    await settle(provider, [x]);
-    const y = device(provider, [], split ? 600 : 1e9);
-    await withIds('bbbb', () => y.engine.connect());
-    await settle(provider, [x, y]);
-    const kids = Array.from({ length: 12 }, (_, i) => note('n' + String(i).padStart(2, '0'), 'Новая ' + i, i < 3 ? 'p' : 'n00', 'т'.repeat(200)));
-    const edit = note('p', 'P, правка Y');
-    if (split) {
-      await write(y, kids);
-      await write(y, [edit]);
-    } else await write(y, [...kids, edit]);
-    if (how === 'purge') await write(x, [], ['p']);
-    else await write(x, [note('p', 'P', 'q')]);
-    const create = provider.create;
-    let made = 0;
-    provider.create = async (name, data, signal) => {
-      if (name.startsWith('p.bbbb') && ++made > 1) throw new CloudError('offline', 'Line cut');
-      return create(name, data, signal);
-    };
-    await y.engine.sync();
-    await x.engine.sync();
-    provider.create = create;
-    await settle(provider, [x, y]);
-    // A copy is named after the own packet that lost: its number is taken out inside the notes as well.
-    const plain = (d: Device) => JSON.parse(JSON.stringify(shown(d)).replace(/~([A-Za-z0-9_-]+)\.\d+/g, '~$1'));
-    return { x: plain(x), y: plain(y), own: (await packets(provider)).filter((p) => p.device.startsWith('bbbb') && p.pages.some((c) => c.id === 'p')) };
-  });
-}
-
-test('a page the cloud holds, typed in after new pages were written under it, goes in one packet with them and ends where one packet puts it, when another device purged or moved it meanwhile', async () => {
-  for (const how of ['purge', 'move'] as const) {
-    const once = await sharedLast(false, how);
-    const apart = await sharedLast(true, how);
-    assert.deepEqual(once.x, once.y, how);
-    assert.deepEqual(apart.x, apart.y, how);
-    assert.deepEqual(apart.x, once.x, how);
-    assert.deepEqual(apart.own.map((p) => p.pages.map((c) => c.id).sort()), [[...Array.from({ length: 12 }, (_, i) => 'n' + String(i).padStart(2, '0')), 'p']], how);
-  }
-});
-
-test('a device that joins in the middle of a first upload: a page edited there keeps its place', async () => {
+test('a device that joins in the middle of a first upload shows no page without its parent, and a page edited there keeps its place', async () => {
   const provider = memoryProvider();
   const create = provider.create;
   let made = 0;
@@ -726,6 +573,7 @@ test('a device that joins in the middle of a first upload: a page edited there k
   const engine = new SyncEngine({ backend, provider, account: 'google:1', locks: null, seed: {}, earlier: {}, portion: 1, quiet: 0, setTimer: () => ({}), clearTimer: () => {} });
   await engine.connect();
   await engine.sync();
+  for (const n of Object.values(store.getSnapshot().notes)) assert.ok(n.parentId === null || store.getSnapshot().notes[n.parentId], `${n.id} without its parent`);
   open = true;
   for (let i = 0; i < 4; i++) {
     await x.engine.sync();
@@ -848,7 +696,7 @@ test('a join with a page whose parent is named like a built-in property sends ev
   }
 });
 
-test('a page there already, moved under a new page while a join packs, ends under it', async () => {
+test('a page there already, moved under a new page while a join packs, goes in the first new packet with its parent', async () => {
   const provider = memoryProvider();
   let pauses = 0;
   const pages = ['p1', 'p2', 'p3', 'p4', 'p5'].map((id) => note(id, id));
@@ -858,6 +706,8 @@ test('a page there already, moved under a new page while a join packs, ends unde
   });
   await x.engine.connect();
   await settle(provider, [x]);
+  const parents = new Map<string, string | null>([...pages.map((n) => [n.id, n.parentId] as [string, string | null]), ['zz', null], ['p1', 'zz']]);
+  assert.deepEqual(orphans([], await packets(provider), parents), []);
   assert.equal(shown(x).p1.parentId, 'zz');
 });
 
@@ -884,6 +734,151 @@ test('a stored page whose id is "__proto__" is reported and stays pending, after
   await z.engine.connect();
   for (let i = 0; i < 3; i++) await z.engine.sync();
   assert.deepEqual(Object.keys(shown(z)).sort(), ['a', 'b']);
+});
+
+test('an import into a connected notebook goes in packets of about a portion, parents first', async () => {
+  for (let seed = 1; seed <= 10; seed++) {
+    const r = numbers(seed);
+    const provider = memoryProvider();
+    const portion = 1 + Math.floor(r.next() * 600);
+    const x = device(provider, [note('a', 'A')], portion);
+    await x.engine.connect();
+    await settle(provider, [x]);
+    const before = await packets(provider);
+    const ids = Array.from({ length: 25 }, (_, i) => 'q' + String(i).padStart(2, '0'));
+    const tree = ids.map((id) => note(id, id, r.next() < 0.75 ? r.pick([...ids, 'a', 'gone']) : null, 'т'.repeat(Math.floor(r.next() * 300))));
+    for (const n of tree) if (n.parentId === n.id) n.parentId = null;
+    // One write, as an import makes: nothing touched lately, everything in portions.
+    await write(x, tree);
+    await settle(provider, [x]);
+    const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
+    assert.ok(after.length > 1, `seed ${seed}: in packets: ${after.length}`);
+    // A packet of more than one page holds about a portion at most: the pages' stored size.
+    const sizeOf = new Map(tree.map((n) => [n.id, new TextEncoder().encode(JSON.stringify(n)).length]));
+    for (const p of after) if (p.pages.length > 1) assert.ok(p.pages.reduce((sum, c) => sum + (sizeOf.get(c.id) ?? 0), 0) <= portion, `seed ${seed}: packet ${p.seq} over ${portion}`);
+    assert.deepEqual(new Set(after.flatMap((p) => p.pages.map((c) => c.id))), new Set(ids), `seed ${seed}: every page sent`);
+    // Parents before their children: after every prefix, no page of the import without its parent.
+    const parents = new Map<string, string | null>([['a', null], ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
+    assert.deepEqual(orphans(before, after, parents), [], `seed ${seed}: parents first`);
+  }
+});
+
+test('a letter typed at every attempt of storing an import, also with a listed file that cannot be read: everything is sent, and every page stays where it was put', async () => {
+  for (let seed = 1; seed <= 24; seed++) {
+    const r = numbers(seed);
+    const mode = 'store' as 'join' | 'store';
+    const open = seed % 4 < 2;
+    const provider = memoryProvider();
+    // A file no device can read: every page might be held by someone, so none goes on top of its earlier version.
+    if (open) await provider.create('p.unreadable0000.1.json', new TextEncoder().encode('{'));
+    const ids = Array.from({ length: 25 }, (_, i) => 'q' + String(i).padStart(2, '0'));
+    const tree = ids.map((id) => note(id, id, r.next() < 0.8 ? r.pick([...ids, 'a', 'gone']) : null, 'т'.repeat(Math.floor(r.next() * 300))));
+    for (const n of tree) if (n.parentId === n.id) n.parentId = null;
+    const typed = r.pick(ids);
+    let letters = 0;
+    let on = true;
+    const type = async () => {
+      if (!on || letters >= 3) return;
+      const n = tree.find((t) => t.id === typed)!;
+      await write(x, [{ ...n, blocks: [{ ...n.blocks[0], text: n.blocks[0].text + 'а'.repeat(++letters) }] }]);
+    };
+    const x = device(provider, mode === 'join' ? tree : [note('a', 'A')], 1 + Math.floor(r.next() * 900));
+    if (mode === 'store') {
+      await x.engine.connect();
+      await x.engine.sync();
+      // One write, as an import makes.
+      await write(x, tree);
+    }
+    const before = await packets(provider);
+    if (r.next() < 0.5) await type();
+    // A letter after every read that returns notes.
+    const read = x.backend.readSync.bind(x.backend);
+    x.backend.readSync = async (...args) => {
+      const got = await read(...args);
+      if (got.notes.length) await type();
+      return got;
+    };
+    await (mode === 'join' ? x.engine.connect() : x.engine.sync());
+    on = false;
+    for (let i = 0; i < 3; i++) await x.engine.sync();
+    const after = (await packets(provider)).filter((p) => !before.some((b) => b.device === p.device && b.seq === p.seq));
+    assert.ok(letters >= 1, `seed ${seed}: typed`);
+    const parents = new Map<string, string | null>([...(mode === 'store' ? [['a', null] as [string, null]] : []), ...tree.map((n): [string, string | null] => [n.id, n.parentId])]);
+    // A loop of parents as written has no place to keep: its pages are left out.
+    const looped = (id: string) => {
+      const seen = new Set<string>();
+      for (let cur: string | null | undefined = id; cur != null && parents.has(cur); cur = parents.get(cur)) {
+        if (seen.has(cur)) return true;
+        seen.add(cur);
+      }
+      return false;
+    };
+    for (const [id, parent] of parents) if (shown(x)[id] && !looped(id)) assert.equal(shown(x)[id].parentId, parent, `seed ${seed}: ${mode}${open ? ', a file unread' : ''}: ${id}`);
+    assert.deepEqual(x.backend.data.pending.size, 0, `seed ${seed}: everything stored`);
+    // The page typed in holds its text with every letter typed, here and in what went up.
+    const typedText = tree.find((t) => t.id === typed)!.blocks[0].text + 'а'.repeat(letters);
+    assert.equal(shown(x)[typed].blocks[0].text, typedText, `seed ${seed}: the letters here`);
+    // Sent: the last version of every page in the packets that went up is the page as it is here, the letters too.
+    const sent = new Map<string, Note>();
+    for (const p of [...after].sort((a, b) => a.seq - b.seq)) for (const c of p.pages) if ('note' in c) sent.set(c.id, c.note);
+    for (const n of tree) {
+      const here = shown(x)[n.id];
+      assert.ok(sent.has(n.id), `seed ${seed}: ${n.id} sent`);
+      assert.equal(sent.get(n.id)!.blocks[0].text, n.id === typed ? typedText : here.blocks[0].text, `seed ${seed}: ${n.id} as it is here`);
+      if (!looped(n.id)) assert.equal(sent.get(n.id)!.parentId, here.parentId, `seed ${seed}: ${n.id} where it is here`);
+    }
+  }
+});
+
+/**
+ * X and Y share page p. Y writes new pages under p in one write, as an import does, and an edit of p: in the
+ * same write (`split` false: one packet, as on main), or as a save of its own with small portions (`split`: p
+ * goes last, and the new pages under it with it, so it is one packet all the same). An upload of Y's is cut after
+ * its first packet; X, which purged or moved p meanwhile, reads that much, then the rest. What X and Y end with,
+ * and Y's packets.
+ */
+async function sharedLast(split: boolean, how: 'purge' | 'move') {
+  return withIds('dddd', async () => {
+    const provider = memoryProvider();
+    const x = device(provider, [note('p', 'P'), note('q', 'Q')]);
+    await withIds('aaaa', () => x.engine.connect());
+    await settle(provider, [x]);
+    const y = device(provider, [], split ? 600 : 1e9);
+    await withIds('bbbb', () => y.engine.connect());
+    await settle(provider, [x, y]);
+    const kids = Array.from({ length: 12 }, (_, i) => note('n' + String(i).padStart(2, '0'), 'Новая ' + i, i < 3 ? 'p' : 'n00', 'т'.repeat(200)));
+    const edit = note('p', 'P, правка Y');
+    if (split) {
+      await write(y, kids);
+      await write(y, [edit]);
+    } else await write(y, [...kids, edit]);
+    if (how === 'purge') await write(x, [], ['p']);
+    else await write(x, [note('p', 'P', 'q')]);
+    const create = provider.create;
+    let made = 0;
+    provider.create = async (name, data, signal) => {
+      if (name.startsWith('p.bbbb') && ++made > 1) throw new CloudError('offline', 'Line cut');
+      return create(name, data, signal);
+    };
+    await y.engine.sync();
+    await x.engine.sync();
+    provider.create = create;
+    await settle(provider, [x, y]);
+    // A copy is named after the own packet that lost: its number is taken out inside the notes as well.
+    const plain = (d: Device) => JSON.parse(JSON.stringify(shown(d)).replace(/~([A-Za-z0-9_-]+)\.\d+/g, '~$1'));
+    return { x: plain(x), y: plain(y), own: (await packets(provider)).filter((p) => p.device.startsWith('bbbb') && p.pages.some((c) => c.id === 'p')) };
+  });
+}
+
+test('a page the cloud holds, typed in after new pages were written under it, goes in one packet with them and ends where one packet puts it, when another device purged or moved it meanwhile', async () => {
+  for (const how of ['purge', 'move'] as const) {
+    const once = await sharedLast(false, how);
+    const apart = await sharedLast(true, how);
+    assert.deepEqual(once.x, once.y, how);
+    assert.deepEqual(apart.x, apart.y, how);
+    assert.deepEqual(apart.x, once.x, how);
+    assert.deepEqual(apart.own.map((p) => p.pages.map((c) => c.id).sort()), [[...Array.from({ length: 12 }, (_, i) => 'n' + String(i).padStart(2, '0')), 'p']], how);
+  }
 });
 
 // An outcome test: where the pages end. It holds without this PR's rules for the last packet as well.

@@ -30,7 +30,7 @@ import { StaleWrite, newId, type Note, type SyncBackend, type SyncCommit, type S
 import { earlier as shippedBefore, seed as examples } from '../seed';
 import {
   FORMAT, Replica, decodingUtf8, encodePacket, encodeSnapshot, isDevice, parsePacket, parseSnapshot, same, wireVersion,
-  type Clock, type Packet, type ShippedText, type SyncSnapshot, type Version,
+  type Clock, type Packet, type ShippedText, type SyncSnapshot,
 } from './merge';
 import { Jobs } from './jobs';
 import { CloudError, abortError, untilAborted, type CloudFile, type CloudProvider } from './provider';
@@ -1145,207 +1145,110 @@ export class SyncEngine {
       const cloud = await this.fetchCloud(signal);
       error = cloud.error;
       const device = newId().replace(/-/g, '');
-      // Own pages first, in packets of about a portion, then what the cloud holds, then the last packets, with the
-      // pages touched lately that the cloud may hold, in memory; then one commit, as one packet did. Own pages meet
-      // the cloud's as concurrent versions: the last packets are made in a copy of the replica that holds the own
-      // pages alone, so that their base names own versions only, and then received. A save meanwhile makes the commit
-      // stale; then only the notes written since are read, and only the last packets are made again, with the pages
-      // written since (a page no other device can hold on top of its earlier version). A page written since that an
-      // earlier packet holds and the cloud may hold, or a sync commit meanwhile, packages everything again.
-      const query: SyncQuery = { records: [STATE], keys: ['*'] };
-      let replica = Replica.create(device);
-      /** The notes here, as the reads of the attempts showed them. */
-      let raws = new Map<string, unknown>();
-      /** Each page as an attempt before showed it, for one purged since (see `prior`). */
-      const seen = new Map<string, unknown>();
-      /** The pending ids, as the reads of the attempts showed them: one the log covers shows those marked since. */
-      let pending = new Set<string>();
-      let written: string | undefined;
-      /** The packets that stand, and what they hold. */
-      let own: { made: Array<{ packet: Packet; bytes: string }>; ids: Set<string>; rejected: Set<string>; records: Set<string> } | null = null;
-      /** What receiving the cloud gave; the checkpoint before the last packets. */
-      let theirs: Array<ReturnType<Replica['receive']>> = [];
-      let after: ReturnType<Replica['checkpoint']> | null = null;
-      let last = new Set<string>();
-      /**
-       * What the commit writes per page. Kept between attempts: on a repeated one only the pages the last packet
-       * touched, now or at the attempt before, are worked out again (`touched`); the rest stand as the packets
-       * before it and the cloud left them. `held`: the pages with a record from those.
-       */
-      const out = new Map<string, { put?: string; remove?: true; record?: string }>();
-      let touched = new Set<string>();
-      let held = new Set<string>();
-      const fresh = unshared(() => false, cloud.packets, [...(cloud.snapshot ? [cloud.snapshot] : []), ...cloud.takes], this.seed);
-      const alone = !!cloud.error || cloud.unread || cloud.racy || leftUnread(cloud.files, cloud.packets) ? () => false : fresh;
+      // Own pages first, in a replica of their own, in packets of about a portion, then what the cloud holds, in
+      // memory; then one commit, as one packet did. Own pages meet the cloud's as concurrent versions. A save
+      // meanwhile makes the commit stale: the cloud's part is undone, the pages changed since are packaged
+      // again (one more packet on top of the others), and it is received again.
+      const replica = Replica.create(device);
+      const made: Array<{ packet: Packet; bytes: string }> = [];
+      /** Each page as it was packaged: a raw note, or undefined for a deletion. */
+      const sent = new Map<string, unknown>();
+      const left = new Set<string>();
+      const records = new Set<string>();
       for (let attempt = 1; ; attempt++) {
-        let read = await this.load(signal, written === undefined ? 'all' : [], { ...query, since: written });
+        const read = await this.load(signal, 'all', { records: [STATE], keys: ['*'] });
         this.alive(signal);
         if (readState(read)) return (this.start(), false);
-        // Storage cannot tell what was written since: everything is read again.
-        if (written !== undefined && !read.changed) {
-          read = await this.load(signal, 'all', query);
-          this.alive(signal);
-          if (readState(read)) return (this.start(), false);
-        }
-        written = read.written;
-        const since = read.changed;
-        if (since) {
-          const got = new Map(read.notes);
-          for (const id of since) {
-            pending.add(id);
-            if (raws.has(id)) seen.set(id, raws.get(id));
-            if (got.has(id)) raws.set(id, got.get(id));
-            else raws.delete(id);
-          }
-        } else {
-          for (const [id, raw] of raws) seen.set(id, raw);
-          [raws, pending] = [new Map(read.notes), new Set(read.pending)];
-        }
-        // A page purged since an attempt before showed it: the own version it had then goes first, and the purge
-        // on top of it, as a commit that went on from that attempt would have it. The purge names that version
-        // alone, nothing of the cloud's: an edit made elsewhere that it did not see wins over it.
-        const prior = (ids: Iterable<string>, holds: (id: string) => boolean) => {
-          const out: Record<string, unknown> = Object.create(null);
-          for (const id of ids) if (!raws.has(id) && pending.has(id) && seen.has(id) && !holds(id)) out[id] = parseRaw(seen.get(id));
-          return out;
-        };
-        if (!own || !since || since.some((id) => own!.ids.has(id) && !alone(id))) {
-          replica = Replica.create(device);
-          // Ids are data: no prototype to meet one.
-          const changes: Record<string, unknown> = Object.create(null);
-          await this.slices((function* () {
-            for (const [id, raw] of raws) {
-              changes[id] = parseRaw(raw);
-              yield;
-            }
-          })(), signal);
-          for (const id of pending) if (!raws.has(id)) changes[id] = null;
-          // Touched lately, a page the cloud may hold goes last, alone: it is packed once, as it is at the end, and its
-          // readers hold it already. One no other device can hold goes with the packets that stand, in tree order;
-          // written since, it goes on top of its earlier version. So the last set is a handful of pages.
-          const lately = touchedLately(read.recent);
-          last = new Set(Object.keys(changes).filter((id) => lately.has(id) && pending.has(id) && !alone(id)));
-          for (const id of last) delete changes[id];
-          own = { made: [], ids: new Set(Object.keys(changes)), rejected: new Set(), records: new Set() };
-          const before = prior(Object.keys(changes), () => false);
-          const earlier = await this.packaged(replica, before, (id) => size(seen.get(id)), signal);
-          for (const r of [...earlier, ...await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)]) {
-            if (r.packet) own.made.push({ packet: r.packet, bytes: r.bytes! });
-            for (const id of r.delta.records) own.records.add(id);
-            for (const id of r.rejected) own.rejected.add(id);
-          }
-          theirs = [];
-          for (const t of [...(cloud.snapshot ? [cloud.snapshot] : []), ...cloud.takes]) if (!covers(replica.applied(), t.clock)) theirs.push(replica.takeIn(t));
-          theirs.push(replica.receive(cloud.packets));
-          held = touchedBy(theirs, new Set(own.records));
-          out.clear();
-        } else {
-          after!.undo();
-          for (const id of since) last.add(id);
-        }
-        after = replica.checkpoint();
-        // The last packets are made in a replica of the own versions of their pages alone, so that their bases name
-        // own versions only; its numbers go on after those of the own packets and of a copy receiving the cloud made.
-        // Of those only a page no other device can hold sits in an earlier packet too: never an example page, so no
-        // shipped text is taken along.
-        const owned = (id: string) => (replica.record(id) ?? []).filter((v) => v.device === device);
-        const mine = Replica.restore({
-          device, next: 1, waiting: [],
-          snapshot: {
-            format: FORMAT, kind: 'snapshot', clock: replica.applied(),
-            pages: [...last].map((id) => [id, owned(id).map(wireVersion)] as [string, Version[]]).filter(([, v]) => v.length),
-          },
-        });
+        const raws = new Map(read.notes);
+        // Ids are data: no prototype to meet one.
+        const changes: Record<string, unknown> = Object.create(null);
         // An example page that shows its shipped text, now or from an earlier version, reads as untouched
         // (accepted): only shipped text can lose.
-        const lastChanges: Record<string, unknown> = Object.create(null);
-        for (const id of last) lastChanges[id] = raws.has(id) ? parseRaw(raws.get(id)) : null;
-        const shown = prior(last, (id) => !!mine.record(id));
-        const pre = Object.keys(shown).length ? mine.commit(shown as Record<string, Note | null>, this.seed, this.earlier) : null;
-        // The last set is one commit, one packet: the pages touched lately that the cloud may hold, at most those of
-        // the 32 writes of at most 8 pages the log keeps. Cut, a page of it the own versions hold in an old version
-        // could meet a new parent in a loop that never was, and its repair would be written.
-        const made = mine.commit(lastChanges as Record<string, Note | null>, this.seed, this.earlier);
-        const got = replica.receive([pre?.packet, made.packet].filter((p): p is Packet => !!p));
-        // Whether a page is not a valid one: its latest packaging says.
-        const left = new Set([...[...own.rejected].filter((id) => !last.has(id)), ...made.rejected]);
-        const copies = [...theirs, got].map((r) => r.packet).filter((p): p is Packet => !!p);
-        const before = touched;
-        touched = touchedBy([got], new Set(last));
-        const recorded = touchedBy([got], new Set());
-        const gen = newId();
-        const state = this.settle({
-          account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
-          rejected: [...left].filter((id) => raws.has(id) || pending.has(id)).sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
-          debt: cloud.owed, debtSince: cloud.owed ? this.now() : 0, debtAt: cloud.owed ? this.now() : 0, recs: cloud.recs,
-          checkAt: this.now() + HOUR, looked: [],
-        }, replica, cloud.files, true, cloud.racy);
-        // Notes and records as the merge shows them, a slice at a time: a page here that cannot be read stays.
-        const merged = replica;
-        const work = (id: string) => {
-          const o: { put?: string; remove?: true; record?: string } = {};
-          if (!left.has(id)) {
-            const note = merged.note(id);
-            const raw = raws.get(id);
-            const text = note && JSON.stringify(note);
-            if (note && (raw === undefined || (raw !== text && !same(parseRaw(raw), note)))) o.put = text!;
-            else if (!note && raw !== undefined) o.remove = true;
+        await this.slices((function* () {
+          for (const [id, raw] of raws) {
+            if (sent.has(id) && sent.get(id) === raw) continue;
+            changes[id] = parseRaw(raw);
+            yield;
           }
-          const versions = merged.record(id);
-          if (versions) o.record = JSON.stringify(versions.map(wireVersion));
-          return o;
-        };
-        if (!out.size) {
-          const ids = new Set([...raws.keys(), ...held, ...recorded]);
+        })(), signal);
+        for (const id of read.pending) if (!raws.has(id) && (!sent.has(id) || sent.get(id) !== undefined)) changes[id] = null;
+        const rejected = new Set<string>();
+        for (const r of await this.packaged(replica, changes, (id) => size(raws.get(id)), signal)) {
+          if (r.packet) made.push({ packet: r.packet, bytes: r.bytes! });
+          for (const id of r.delta.records) records.add(id);
+          for (const id of r.rejected) rejected.add(id);
+        }
+        // Whether a page is not a valid one: its latest packaging says.
+        for (const id of Object.keys(changes)) {
+          sent.set(id, raws.get(id));
+          if (rejected.has(id)) left.add(id);
+          else left.delete(id);
+        }
+        const undo = replica.checkpoint();
+        let kept = false;
+        try {
+          const theirs = [];
+          for (const t of [...(cloud.snapshot ? [cloud.snapshot] : []), ...cloud.takes]) if (!covers(replica.applied(), t.clock)) theirs.push(replica.takeIn(t));
+          theirs.push(replica.receive(cloud.packets));
+          const copies = theirs.map((r) => r.packet).filter((p): p is Packet => !!p);
+          for (const r of theirs) for (const id of r.delta.records) records.add(id);
+          const gen = newId();
+          const state = this.settle({
+            account: this.account, device, place: this.place, clock: {}, waiting: [], cursor: cloud.cursor, files: {}, snapshot: cloud.total,
+            rejected: [...left].filter((id) => raws.has(id) || read.pending.includes(id)).sort(), suspect: false, relistAt: 0, relistDelay: 0, synced: null, gen,
+            debt: cloud.owed, debtSince: cloud.owed ? this.now() : 0, debtAt: cloud.owed ? this.now() : 0, recs: cloud.recs,
+            checkAt: this.now() + HOUR, looked: [],
+          }, replica, cloud.files, true, cloud.racy);
+          // Notes and records as the merge shows them, a slice at a time: a page here that cannot be read stays.
+          const put: Array<[string, string]> = [];
+          const remove: string[] = [];
+          const putRecords: Array<[string, string]> = [];
+          const ids = new Set([...raws.keys(), ...records]);
           await this.slices((function* () {
             for (const id of ids) {
-              out.set(id, work(id));
+              if (!left.has(id)) {
+                const note = replica.note(id);
+                const raw = raws.get(id);
+                const text = note && JSON.stringify(note);
+                if (note && (raw === undefined || (raw !== text && !same(parseRaw(raw), note)))) put.push([id, text!]);
+                else if (!note && raw !== undefined) remove.push(id);
+              }
+              const versions = replica.record(id);
+              if (versions) putRecords.push([PAGE + id, JSON.stringify(versions.map(wireVersion))]);
               yield;
             }
           })(), signal);
-        } else {
-          for (const id of new Set([...before, ...touched])) {
-            if (raws.has(id) || held.has(id) || recorded.has(id)) out.set(id, work(id));
-            else out.delete(id);
+          for (const p of made) putRecords.push([outKey(p.packet), p.bytes]);
+          for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
+          const keep = new Set([STATE, ...putRecords.map(([key]) => key)]);
+          this.alive(signal);
+          // In the tab lock, or next in its line, before the binding can be seen: a tab that follows the binding
+          // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
+          this.ask();
+          await this.ready;
+          this.alive(signal);
+          try {
+            await this.write({
+              revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen, put, remove, putRecords,
+              // Left by an interrupted disconnect.
+              removeRecords: keysOf(read).filter((key) => !keep.has(key)),
+              clear: read.pending.filter((id) => !left.has(id)),
+            }, state);
+          } catch (e) {
+            if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
+            throw e;
           }
+          kept = true;
+          // Stopped while the commit ran: what it wrote stays, and the job that follows finds it.
+          this.alive(signal);
+          this.replica = replica;
+          this.gen = gen;
+          // What the cloud held is stored: nothing seen is left out.
+          this.behind.clear();
+        } finally {
+          if (kept) undo.keep();
+          else undo.undo();
         }
-        const put: Array<[string, string]> = [];
-        const remove: string[] = [];
-        const putRecords: Array<[string, string]> = [];
-        for (const [id, o] of out) {
-          if (o.put !== undefined) put.push([id, o.put]);
-          if (o.remove) remove.push(id);
-          if (o.record !== undefined) putRecords.push([PAGE + id, o.record]);
-        }
-        for (const p of own.made) putRecords.push([outKey(p.packet), p.bytes]);
-        if (pre?.packet) putRecords.push([outKey(pre.packet), encodePacket(pre.packet)]);
-        if (made.packet) putRecords.push([outKey(made.packet), encodePacket(made.packet)]);
-        for (const p of copies) putRecords.push([outKey(p), encodePacket(p)]);
-        const keep = new Set([STATE, ...putRecords.map(([key]) => key)]);
-        this.alive(signal);
-        // In the tab lock, or next in its line, before the binding can be seen: a tab that follows the binding
-        // asks after this one, so it never exchanges first (#22). A lock another tab holds is not waited for.
-        this.ask();
-        await this.ready;
-        this.alive(signal);
-        try {
-          await this.write({
-            revision: read.revision, syncRevision: read.syncRevision, nextRevision: gen, put, remove, putRecords,
-            // Left by an interrupted disconnect.
-            removeRecords: keysOf(read).filter((key) => !keep.has(key)),
-            clear: [...pending].filter((id) => !left.has(id)),
-          }, state);
-        } catch (e) {
-          if (e instanceof StaleWrite && attempt < ATTEMPTS) continue;
-          throw e;
-        }
-        after.keep();
-        // Stopped while the commit ran: what it wrote stays, and the job that follows finds it.
-        this.alive(signal);
-        this.replica = replica;
-        this.gen = gen;
-        // What the cloud held is stored: nothing seen is left out.
-        this.behind.clear();
         break;
       }
     } catch (e) {
@@ -1773,16 +1676,26 @@ export class SyncEngine {
   }
 
   /**
-   * Commits `changes`, pages the replica does not hold yet, to `replica` in packets of about `portion` bytes, each
-   * page whole, parents before their children. A reader may see a part of them for a while: a page there without its
-   * parent is shown elsewhere and keeps its place (src/core); in this order it meets fewer of them. Pages the replica
-   * holds go in the last packet, together (see join and store). A pause after each packet; each is encoded as it is
-   * made. Nothing is stored here.
+   * Commits `changes` to `replica` in packets of about `portion` bytes, each page whole, parents before their
+   * children, so that a reader of the first packets never holds a page without its parent. The pages the
+   * replica holds already, with their parents among the changes, go together in the first packet whatever
+   * their size: a move is never cut in two. A pause after each packet; each is encoded as it is made.
+   * Nothing is stored here.
    */
   private async packaged(replica: Replica, changes: Record<string, unknown>, sizeOf: (id: string) => number, signal: AbortSignal) {
-    const portions: string[][] = [[]];
-    let total = 0;
-    for (const id of treeOrder(Object.keys(changes), (id) => parentIn(changes[id]))) {
+    const has = (id: string) => Object.hasOwn(changes, id);
+    const parentOf = (id: string) => {
+      const n = changes[id] as { parentId?: unknown } | null;
+      return n && typeof n === 'object' && typeof n.parentId === 'string' ? n.parentId : null;
+    };
+    const lead = new Set<string>();
+    for (const id of Object.keys(changes)) {
+      if (!replica.record(id)) continue;
+      for (let cur: string | null = id; cur !== null && has(cur) && !lead.has(cur); cur = parentOf(cur)) lead.add(cur);
+    }
+    const portions: string[][] = [treeOrder([...lead], parentOf)];
+    let total = [...lead].reduce((sum, id) => sum + sizeOf(id), 0);
+    for (const id of treeOrder(Object.keys(changes).filter((id) => !lead.has(id)), parentOf)) {
       const s = sizeOf(id);
       if (portions[portions.length - 1].length && total + s > this.portion) [portions[portions.length], total] = [[], 0];
       portions[portions.length - 1].push(id);
