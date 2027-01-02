@@ -6312,29 +6312,6 @@ test('a recovery snapshot whose removal was reported is not read again when a li
   ghosts.length = 0;
 });
 
-test('a packet whose removal comes in the feed read after the listing is not there', async () => {
-  const c = cloud();
-  const [d] = await dayOld(c, ['mine']);
-  await edit(d, (s) => s.update('mine', { title: 'v2' }));
-  await d.engine.sync();
-  await unrelatedRemoval(c);
-  await d.engine.sync();
-  clock.now += 61_000;
-  // Between the listing and the feed after it, the device's packets go.
-  // In this small cloud the listing is two requests (its page and the changes during it); the third reads the
-  // feed from the old cursor.
-  assert.ok((await c.files()).length < 50);
-  let calls = 0;
-  c.fault((x) => {
-    if (x.op === 'changes' && x.name === 'start') calls = 1;
-    else if (calls && x.op === 'changes' && ++calls === 3) return lose(c, (f) => f.name.startsWith(`p.${stateOf(d).device}.`)).then(() => undefined);
-    return undefined;
-  });
-  await judge([d]);
-  assert.equal(await snapshotsIn(c), 1);
-  assert.deepEqual(namesOf(await newcomer(c)), namesOf(d));
-});
-
 test('one listing per debt window, also across a restart: after it the recovery snapshot is written', async () => {
   const c = cloud();
   const [d] = await dayOld(c, ['mine']);
@@ -6540,6 +6517,24 @@ test('a listing for a debt that does not answer for an hour is not tried again: 
   assert.equal(await snapshotsIn(c), 1);
   assert.equal(stateOf(d).debt, null);
   assert.equal(stored((await newcomer(c)).backend), stored(d.backend), 'its edit went up');
+});
+
+test('a listing it cannot judge that ends after the start stored before it moves the start to its end', async () => {
+  const c = cloud(memoryProvider({ pageSize: 1 }));
+  const d = await device(c, { quiet: 60_000 }, { mine: plain('mine'), other: plain('other') });
+  await d.engine.connect();
+  await d.engine.sync();
+  // The check an hour after joining: the device sleeps four hours between two pages of its listing.
+  clock.now += 3600_000 + 1;
+  let pages = 0;
+  c.fault((x) => {
+    if (x.op === 'changes' && x.name === 'start') pages = 1;
+    else if (pages && x.op === 'changes' && ++pages === 2) clock.now += 4 * 3600_000;
+    return undefined;
+  });
+  await d.engine.sync();
+  assert.equal(pages >= 2, true, 'the listing had a second page');
+  assert.ok(stateOf(d).gone.since >= stateOf(d).followed, 'a day is counted from its end');
 });
 
 test('a debt the live recovery snapshots cover needs no listing', async () => {

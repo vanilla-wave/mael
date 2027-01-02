@@ -217,9 +217,8 @@ type Pulled = {
   owed: Clock | null;
   checkAt: number;
   looked: string[];
-  /** This pull's removals; whether the cursor expired; whether the pull found the record of removals lost. */
+  /** This pull's removals; whether the pull found the record of removals lost. */
   removed: string[];
-  expired: boolean;
   forget: boolean;
   /** The names there by this pull's listing, if it can tell (see lone); whether it was made for the debt. */
   there: Set<string> | null;
@@ -1711,7 +1710,8 @@ export class SyncEngine {
     if (!full) await follow();
     // A full listing first, then the feed from the old cursor after it: nothing falls between the two.
     // A listing before the memory answers may show a file removed before it began: the memory answers a day after
-    // the last such listing, stored before it is made (an expired cursor begins the memory anew after it).
+    // the last such listing, stored before it is made. After an expired cursor the commit after the listing stores
+    // it; while that commit fails, the cursor stays and expires again.
     if (full && remembers && !trusted && !expired && !(await this.restart(signal))) return null;
     // One for the debt that answered is not made again in this window; one the line did not answer costs nothing.
     const listing = full ? await this.drain(null, signal, judged ? () => (this.tried = state.debtAt) : undefined).catch((e: unknown) => {
@@ -1821,7 +1821,7 @@ export class SyncEngine {
       device: state.device, cursor: (feeds.length ? feeds[feeds.length - 1] : listing!).cursor, files, packets: [...got.packets.values()],
       listed, snapshot, full: !!listing, error: fail.error, racy: !!listing && listing.removed.length > 0, recs, takes, looked,
       loss: expired || removed.size > 0 || gone.length > 0, owed: owed && Object.keys(owed).length ? owed : null, checkAt: unchecked ? began + HOUR : listing && check ? 0 : state.checkAt,
-      removed: [...removed], expired, forget: looks && !memory, judged, there,
+      removed: [...removed], forget: looks && !memory, judged, there,
     };
   }
 
@@ -1920,7 +1920,7 @@ export class SyncEngine {
     // storage, and an edit it holds would be cleared unsent.
     let kept = false;
     try {
-      // The removals remembered are read only when they change: removals came, or a listing looked at them.
+      // The removals remembered are read only when they change: removals came.
       const memory = pulled.removed.length > 0;
       for (let attempt = 1; ; attempt++) {
         const read = await this.load(signal, [], { ...MERGE, ...(memory ? { records: [STATE, GONE] } : {}), since: written });
@@ -2025,8 +2025,11 @@ export class SyncEngine {
         const elsewhere = (state.place ?? null) !== this.place;
         const now = this.now();
         const { anew, ids } = this.remember(state, pulled, read, memory);
-        const { followed, stepped } = step(state, now, anew);
-        const gone = { cursor: pulled.cursor, since: anew ? followed : state.gone!.since };
+        // A listing the memory could not judge may have ended after the start stored before it: the start is at
+        // least its end.
+        const listed = !anew && pulled.full && !pulled.there;
+        const { followed, stepped } = step(state, now, anew || listed);
+        const gone = { cursor: pulled.cursor, since: anew ? followed : listed ? Math.max(state.gone!.since, followed) : state.gone!.since };
         const next = this.settle({
           ...state, place: elsewhere ? this.place : state.place, cursor: pulled.cursor, snapshot: pulled.snapshot, rejected: [...rejected].sort(), gen, recs: pulled.recs, debt,
           debtSince: opens && !(state.debt && state.debtSince) ? now : state.debtSince, debtAt: opens ? now : state.debtAt, checkAt: pulled.checkAt,
@@ -2077,12 +2080,12 @@ export class SyncEngine {
 
   /**
    * The memory of removals after a pull: whether it begins anew, and the GONE record when it changes. It goes on
-   * from the stored cursor; else (none yet, a feed read by a version without it, an expired cursor, a record lost
+   * from the stored cursor; else (none yet, a feed read by a version without it, a record lost
    * or damaged, more than MAX_GONE removals) it begins anew with this pull. `withRecord`: storage was read with it.
    */
   private remember(state: State, pulled: Pulled, read: SyncRead, withRecord: boolean): { anew: boolean; ids: string[] | null } {
     const stored = withRecord ? parseGone(read.records.find(([key]) => key === GONE)?.[1]) : null;
-    const on = this.remembers(state) && !pulled.expired && !pulled.forget && !(withRecord && !stored);
+    const on = this.remembers(state) && !pulled.forget && !(withRecord && !stored);
     if (!on) return { anew: true, ids: pulled.removed.length <= MAX_GONE ? pulled.removed : [] };
     if (!pulled.removed.length) return { anew: false, ids: null };
     const ids = [...new Set([...stored!, ...pulled.removed])];
