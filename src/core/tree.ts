@@ -10,8 +10,8 @@ type Index = {
   parent: Map<string, string | null>;
   /** Live (not trashed) children per parent, in display order. */
   kids: Map<string | null, string[]>;
-  /** A stored parent link was dropped to break a cycle. */
-  cyclic: boolean;
+  /** Notes whose stored parent link was dropped to break a cycle. */
+  cut: Set<string>;
   /** Notes whose stored parent does not exist (yet). */
   orphans: Set<string>;
 };
@@ -38,7 +38,7 @@ function build(notes: Notes, moved?: Set<string>): Index {
   const ids = Object.keys(notes);
   // 0 = unvisited, 1 = on the current path, 2 = resolved.
   const state = new Map<string, number>();
-  let cyclic = false;
+  const cut = new Set<string>();
   const orphans = new Set<string>();
   for (const start of ids) {
     if (state.get(start) === 2) continue;
@@ -63,12 +63,13 @@ function build(notes: Notes, moved?: Set<string>): Index {
       state.set(id, 2);
     }
     if (cycleAt !== null) {
-      cyclic = true;
       // A previously valid move can close a cycle after another tab reparents a
       // different branch. Drop the local move in preference to a saved edge. Which link goes does not
       // depend on the order of the records, which a reload and a take-in keep differently.
       const loop = path.slice(path.indexOf(cycleAt)).sort();
-      parent.set(loop.find((id) => moved?.has(id)) ?? loop[0], null);
+      const id = loop.find((x) => moved?.has(x)) ?? loop[0];
+      parent.set(id, null);
+      cut.add(id);
     }
   }
   const kids = new Map<string | null, string[]>();
@@ -86,7 +87,7 @@ function build(notes: Notes, moved?: Set<string>): Index {
     list.push(id);
   }
   for (const list of kids.values()) list.sort((a, b) => compareNotes(notes[a], notes[b]));
-  return { ids, parent, kids, cyclic, orphans };
+  return { ids, parent, kids, cut, orphans };
 }
 
 const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
@@ -115,7 +116,7 @@ export function copyNotes(notes: Notes): Notes {
  */
 export function carryIndex(prev: Notes, next: Notes, candidates?: Iterable<string>): void {
   const old = indexes.get(prev);
-  if (!old || old.cyclic || indexes.has(next)) return;
+  if (!old || old.cut.size || indexes.has(next)) return;
   let changed: string[] = [];
   if (candidates) changed = [...new Set(candidates)].filter((id) => next[id] !== prev[id]);
   else {
@@ -193,10 +194,15 @@ export function carryIndex(prev: Notes, next: Notes, candidates?: Iterable<strin
     else kids.delete(key);
   }
   const ids = removed.length || added.length ? [...(removed.length ? old.ids.filter((id) => hasOwn(next, id)) : old.ids), ...added] : old.ids;
-  indexes.set(next, { ids, parent, kids, cyclic: false, orphans });
+  indexes.set(next, { ids, parent, kids, cut: new Set(), orphans });
 }
 
-/** Normalize local edges on a fresh merge before saving or exposing the new snapshot. */
+/**
+ * Normalize local edges on a fresh merge before saving or exposing the new snapshot. A repair of the tree is
+ * shown, never written: a page whose parent is not here yet, or is in the trash, keeps its parentId and
+ * returns under that parent once it is back. Only where a loop of parents is cut is written, for a note of
+ * this tab.
+ */
 export function reconcileParents(notes: Notes, stored: Notes, dirty: Set<string>): void {
   if (!dirty.size) return;
   const moved = new Set([...dirty].filter((id) => notes[id].parentId !== stored[id]?.parentId));
@@ -204,9 +210,8 @@ export function reconcileParents(notes: Notes, stored: Notes, dirty: Set<string>
   const index = indexes.get(notes) ?? build(notes, moved);
   let changed = false;
   for (const id of dirty) {
-    const parentId = index.parent.get(id) ?? null;
-    if (notes[id].parentId === parentId) continue;
-    notes[id] = { ...notes[id], parentId };
+    if (!index.cut.has(id)) continue;
+    notes[id] = { ...notes[id], parentId: null };
     changed = true;
   }
   // An index is kept only for the notes it was worked out from: a link rewritten here (one that closed a

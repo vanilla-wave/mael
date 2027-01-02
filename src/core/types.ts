@@ -61,8 +61,11 @@ export type Store = {
   move(id: string, parentId: string | null, beforeId?: string): void;
   /** Moves a note and its live subtree to the trash. */
   trash(id: string): void;
-  /** Restores a trashed note with the subtree that was trashed with it; goes to the root if its parent is gone. */
-  restore(id: string): void;
+  /**
+   * Restores a trashed note with the subtree that was trashed with it; goes to the root if its parent is in the
+   * trash. `undo`, right after trashing it: it keeps its parent and order, and is shown at the root meanwhile.
+   */
+  restore(id: string, undo?: boolean): void;
   /** Deletes a trashed note and its subtree permanently. Ignored for notes that are not in the trash. */
   purge(id: string): void;
   /** Live notes whose title or text contains every word of the query. */

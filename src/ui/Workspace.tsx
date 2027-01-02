@@ -107,7 +107,7 @@ export default function Workspace({ store }: { store: Store }) {
         showToast(`«${title}» в корзине`, {
           label: 'Отменить',
           run: () => attempt(() => {
-            store.restore(id);
+            store.restore(id, true);
             selectNote(before.selectedId === null || isLive(store.getSnapshot(), before.selectedId) ? before.selectedId : id);
           }, 'Не удалось восстановить заметку'),
         });

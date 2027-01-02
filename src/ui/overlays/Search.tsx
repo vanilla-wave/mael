@@ -49,7 +49,7 @@ export default function Search() {
       const shorter = q && !results.length ? shorterQuery(q) : '';
       // Most hits only need two lines. Reserve a third only when both an
       // ancestor and a matching paragraph can appear under a title.
-      const rowHeight = q && results.some(n => n.parentId && !fold(n.title).includes(q)) ? 64 : 48;
+      const rowHeight = q && results.some(n => parentOf(snapshot, n.id) && !fold(n.title).includes(q)) ? 64 : 48;
       return { results, rowHeight, failed: false, suggestion: shorter && ui.store.search(shorter).length ? shorter : '' };
     } catch {
       return { results: [] as Note[], rowHeight: 48, failed: true, suggestion: '' };
